@@ -26,7 +26,11 @@
 #include <nlohmann/json.hpp>
 
 #include "memory/candidate_store.hpp"
+#include "memory/project_commit.hpp"
 #include "memory/project_memory.hpp"
+#include "memory/topic_store.hpp"
+#include "platform/atomic_write.hpp"
+#include "platform/paths.hpp"
 #include "platform/sha256.hpp"
 #include "sdk/memory_learning_test_hooks.hpp"
 #include "tools/path_utils.hpp"
@@ -50,8 +54,8 @@ using namespace std::chrono_literals;
 std::string Utf8(const fs::path& p) { return lubancode::tools::PathToUtf8(p); }
 
 void WriteText(const fs::path& p, const std::string& content) {
-    fs::create_directories(p.parent_path());
-    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    fs::create_directories(lubancode::platform::FileIoPath(p.parent_path()));
+    std::ofstream out(lubancode::platform::FileIoPath(p), std::ios::binary | std::ios::trunc);
     REQUIRE(out.is_open());
     out << content;
     out.close();
@@ -59,7 +63,7 @@ void WriteText(const fs::path& p, const std::string& content) {
 }
 
 std::string ReadText(const fs::path& p) {
-    std::ifstream in(p, std::ios::binary);
+    std::ifstream in(lubancode::platform::FileIoPath(p), std::ios::binary);
     REQUIRE(in.is_open());
     std::string value{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
     REQUIRE_FALSE(in.bad());
@@ -133,7 +137,7 @@ struct Fixture {
     }
     ~Fixture() {
         std::error_code ec;
-        fs::remove_all(root, ec);
+        fs::remove_all(lubancode::platform::FileIoPath(root), ec);
     }
     sdk::RuntimeOptions Roots() const { return {Utf8(root / "data"), Utf8(root / "resources")}; }
 };
@@ -278,6 +282,8 @@ public:
         (void)sdk::detail::testing::ReplaceLearningWorkerStartHook({});
         (void)sdk::detail::testing::ReplaceLearningWorkerExecutionHook({});
         (void)sdk::detail::testing::ReplaceLearningCandidateStoreHook({});
+        (void)sdk::detail::testing::ReplaceLearningCommitWriteHook({});
+        (void)sdk::detail::testing::ReplaceLearningAutoAdmissionHook({});
     }
     void SetStart(sdk::detail::testing::LearningWorkerStartHook fn) {
         (void)sdk::detail::testing::ReplaceLearningWorkerStartHook(
@@ -290,6 +296,14 @@ public:
     void SetCandidateStore(sdk::detail::testing::LearningCandidateStoreHook fn) {
         (void)sdk::detail::testing::ReplaceLearningCandidateStoreHook(
             std::make_shared<const sdk::detail::testing::LearningCandidateStoreHook>(std::move(fn)));
+    }
+    void SetCommitWrite(sdk::detail::testing::LearningCommitWriteHook fn) {
+        (void)sdk::detail::testing::ReplaceLearningCommitWriteHook(
+            std::make_shared<const sdk::detail::testing::LearningCommitWriteHook>(std::move(fn)));
+    }
+    void SetAutoAdmission(sdk::detail::testing::LearningAutoAdmissionHook fn) {
+        (void)sdk::detail::testing::ReplaceLearningAutoAdmissionHook(
+            std::make_shared<const sdk::detail::testing::LearningAutoAdmissionHook>(std::move(fn)));
     }
 };
 
@@ -403,11 +417,18 @@ TEST_CASE("SDK memory learning: Auto and invalid options rejected") {
     {
         LearningOptions auto_opts;
         auto_opts.mode = LearningMode::Auto;
-        auto_opts.model = "extract-model";
         auto learn_trace = std::make_shared<LearningTrace>();
         auto res = (*runtime)->OpenSession(MakeBaseOptions(fixture, std::make_shared<MainTrace>(), auto_opts, learn_trace));
         REQUIRE_FALSE(res.has_value());
-        CHECK(res.error().code == "sdk.memory_learning.auto_unsupported");
+        CHECK(res.error().code == "sdk.memory_learning.invalid_options");
+    }
+    {
+        LearningOptions auto_missing_backend;
+        auto_missing_backend.mode = LearningMode::Auto;
+        auto_missing_backend.model = "extract-model";
+        auto res = (*runtime)->OpenSession(MakeBaseOptions(fixture, std::make_shared<MainTrace>(), auto_missing_backend));
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == "sdk.memory_learning.missing_backend");
     }
     {
         LearningOptions missing_model;
@@ -1052,4 +1073,1627 @@ TEST_CASE("SDK memory learning: same-ID zero-replay recovery and running recover
     }
 
     PrintPathMarker("same-id-zero-replay-recovery");
+}
+
+TEST_CASE("SDK memory learning: Off mode rejects candidate query, edit, reject, and accept") {
+    Fixture fixture;
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+
+    auto main_trace = std::make_shared<MainTrace>();
+    auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace));
+    REQUIRE(session.has_value());
+
+    const auto list_res = (*session)->ListMemoryCandidates();
+    REQUIRE_FALSE(list_res.has_value());
+    CHECK(list_res.error().code == "sdk.memory_learning.disabled");
+
+    const auto get_res = (*session)->GetMemoryCandidate("cand-1");
+    REQUIRE_FALSE(get_res.has_value());
+    CHECK(get_res.error().code == "sdk.memory_learning.disabled");
+
+    const auto edit_res = (*session)->EditMemoryCandidate("cand-1", "Title", "Content");
+    REQUIRE_FALSE(edit_res.has_value());
+    CHECK(edit_res.error().code == "sdk.memory_learning.disabled");
+
+    const auto reject_res = (*session)->RejectMemoryCandidate("cand-1", "reason");
+    REQUIRE_FALSE(reject_res.has_value());
+    CHECK(reject_res.error().code == "sdk.memory_learning.disabled");
+
+    const auto accept_res = (*session)->AcceptMemoryCandidate("cand-1");
+    REQUIRE_FALSE(accept_res.has_value());
+    CHECK(accept_res.error().code == "sdk.memory_learning.disabled");
+
+    const auto accepted_res = (*session)->GetAcceptedMemoryCandidates();
+    REQUIRE(accepted_res.has_value());
+    CHECK(accepted_res->empty());
+
+    REQUIRE((*session)->Close().has_value());
+    REQUIRE((*runtime)->Shutdown().has_value());
+    PrintPathMarker("candidate-off-mode-rejected");
+}
+
+TEST_CASE("SDK memory learning: candidate query, edit, validation, and reject") {
+    Fixture fixture;
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+
+    auto main_trace = std::make_shared<MainTrace>();
+    auto learn_trace = std::make_shared<LearningTrace>();
+    {
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = ValidExtractionPayload(
+            "Initial Ninja Rule",
+            "Prefer ninja builds",
+            "Use ninja for fast incremental builds.");
+        r.usage = sdk::Usage{19, 13, 5, 1, 2};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-cand-edit";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+    }
+    {
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = ValidExtractionPayload(
+            "Updated Ninja Rule",
+            "Prefer ninja builds always",
+            "Re-suggested after rejection.");
+        r.usage = sdk::Usage{17, 11, 3, 0, 1};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-cand-readd-blocked";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+    }
+
+    LearningOptions learn_opts;
+    learn_opts.mode = LearningMode::Review;
+    learn_opts.model = "extract-model";
+
+    auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+    REQUIRE(session.has_value());
+
+    // Initially empty workspace has no candidates yet.
+    const auto initial_list = (*session)->ListMemoryCandidates();
+    REQUIRE(initial_list.has_value());
+    CHECK(initial_list->empty());
+
+    auto r1 = (*session)->Submit("op-cand-1", DurablePrompt());
+    REQUIRE(r1.has_value());
+    REQUIRE((*session)->WaitResult(r1->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+    const auto rep1 = WaitForLearning(*session, r1->operation_id);
+    REQUIRE(rep1.stage == LearningStage::Completed);
+    REQUIRE(rep1.candidate_ids.size() == 1);
+    const std::string cand_id = rep1.candidate_ids.front();
+
+    // List and Get reflect extracted candidate fields.
+    const auto listed = (*session)->ListMemoryCandidates();
+    REQUIRE(listed.has_value());
+    REQUIRE(listed->size() == 1);
+    CHECK(listed->front().id == cand_id);
+    CHECK(listed->front().kind == "preference");
+    CHECK(listed->front().title == "Initial Ninja Rule");
+    CHECK(listed->front().confidence == "user-stated");
+
+    const auto fetched = (*session)->GetMemoryCandidate(cand_id);
+    REQUIRE(fetched.has_value());
+    CHECK(*fetched == listed->front());
+
+    // Malformed / path-escaping IDs and missing IDs fail cleanly.
+    const auto bad_escape = (*session)->GetMemoryCandidate("../rejected");
+    REQUIRE_FALSE(bad_escape.has_value());
+    CHECK(bad_escape.error().code == "sdk.memory_learning.invalid_input");
+
+    const auto bad_reserved = (*session)->GetMemoryCandidate("rejected");
+    REQUIRE_FALSE(bad_reserved.has_value());
+    CHECK(bad_reserved.error().code == "sdk.memory_learning.invalid_input");
+
+    const auto missing = (*session)->GetMemoryCandidate("cand-does-not-exist");
+    REQUIRE_FALSE(missing.has_value());
+    CHECK(missing.error().code == "sdk.memory_learning.candidate_not_found");
+
+    // Empty edit fails; valid edit updates title and content while keeping topic in inbox.
+    const auto empty_edit = (*session)->EditMemoryCandidate(cand_id, "", "");
+    REQUIRE_FALSE(empty_edit.has_value());
+    CHECK(empty_edit.error().code == "sdk.memory_learning.invalid_input");
+
+    const auto edited = (*session)->EditMemoryCandidate(
+        cand_id, "Updated Ninja Rule", "Always run cmake with Ninja generator.");
+    REQUIRE(edited.has_value());
+    CHECK(edited->id == cand_id);
+    CHECK(edited->title == "Updated Ninja Rule");
+    CHECK(edited->content == "Always run cmake with Ninja generator.");
+    CHECK(edited->kind == "preference");
+    CHECK(edited->confidence == "user-stated");
+
+    const auto after_edit = (*session)->GetMemoryCandidate(cand_id);
+    REQUIRE(after_edit.has_value());
+    CHECK(*after_edit == *edited);
+
+    // Reject removes candidate and blocks re-adding the same topic via rejected.json.
+    const auto rejected = (*session)->RejectMemoryCandidate(cand_id, "obsolete preference");
+    REQUIRE(rejected.has_value());
+    const auto after_reject = (*session)->GetMemoryCandidate(cand_id);
+    REQUIRE_FALSE(after_reject.has_value());
+    CHECK(after_reject.error().code == "sdk.memory_learning.candidate_not_found");
+    CHECK((*session)->ListMemoryCandidates()->empty());
+
+    auto r2 = (*session)->Submit("op-cand-2", DurablePrompt());
+    REQUIRE(r2.has_value());
+    REQUIRE((*session)->WaitResult(r2->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+    const auto rep2 = WaitForLearning(*session, r2->operation_id);
+    CHECK(rep2.stage == LearningStage::Failed);
+    CHECK(rep2.error_code == "sdk.memory_learning.candidate_store_failed");
+    CHECK((*session)->ListMemoryCandidates()->empty());
+
+    REQUIRE((*session)->Close().has_value());
+    REQUIRE((*runtime)->Shutdown().has_value());
+    PrintPathMarker("candidate-query-edit-reject");
+}
+
+TEST_CASE("SDK memory learning: accept preconditions and business rules") {
+    Fixture fixture;
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+
+    // First verify write_disabled rejection when memory_write is not enabled.
+    {
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = ValidExtractionPayload();
+        r.usage = sdk::Usage{15, 11, 2, 0, 1};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-no-write";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+
+        auto rc = (*session)->Submit("op-no-write", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.candidate_ids.size() == 1);
+
+        const auto accept_res = (*session)->AcceptMemoryCandidate(rep.candidate_ids.front());
+        REQUIRE_FALSE(accept_res.has_value());
+        CHECK(accept_res.error().code == "sdk.memory_learning.write_disabled");
+        CHECK((*session)->ListMemoryCandidates()->size() == 1);
+
+        REQUIRE((*session)->Close().has_value());
+    }
+
+    // Second verify business rules with memory_write enabled:
+    // - inferred candidate rejected
+    // - fact candidate without paths rejected
+    // - feedback candidate with confidence != user-stated rejected
+    {
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = Json{
+            {"task_type", "config"},
+            {"summary", "Mixed candidate rule validation"},
+            {"candidates", Json::array({
+                Json{
+                    {"kind", "preference"},
+                    {"title", "Inferred pref"},
+                    {"summary", "Inferred preference"},
+                    {"content", "Should not promote inferred confidence."},
+                    {"keywords", Json::array({"inferred"})},
+                    {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                    {"confidence", "inferred"},
+                },
+                Json{
+                    {"kind", "fact"},
+                    {"title", "Fact missing evidence"},
+                    {"summary", "Fact without paths"},
+                    {"content", "Fact claims file behavior with empty paths."},
+                    {"keywords", Json::array({"missing-paths"})},
+                    {"paths", Json::array()},
+                    {"confidence", "verified"},
+                },
+                Json{
+                    {"kind", "feedback"},
+                    {"title", "Verified feedback"},
+                    {"summary", "Feedback without user-stated"},
+                    {"content", "Feedback requires user-stated confidence."},
+                    {"keywords", Json::array({"feedback"})},
+                    {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                    {"confidence", "verified"},
+                },
+            })},
+            {"retrieval_terms", Json::array({"inferred"})},
+        }.dump();
+        r.usage = sdk::Usage{21, 15, 4, 1, 2};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-rules";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto session = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(session.has_value());
+
+        auto rc = (*session)->Submit("op-rules", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.stage == LearningStage::Completed);
+        const auto cands = (*session)->ListMemoryCandidates();
+        REQUIRE(cands.has_value());
+        REQUIRE(cands->size() >= 3);
+
+        for (const auto& c : *cands) {
+            if (c.confidence == "inferred") {
+                const auto res = (*session)->AcceptMemoryCandidate(c.id);
+                REQUIRE_FALSE(res.has_value());
+                CHECK(res.error().code == "sdk.memory_learning.candidate_inferred");
+            } else if (c.kind == "fact" && c.paths.empty()) {
+                const auto res = (*session)->AcceptMemoryCandidate(c.id);
+                REQUIRE_FALSE(res.has_value());
+                CHECK(res.error().code == "sdk.memory_learning.candidate_missing_evidence");
+            } else if (c.kind == "feedback" && c.confidence != "user-stated") {
+                const auto res = (*session)->AcceptMemoryCandidate(c.id);
+                REQUIRE_FALSE(res.has_value());
+                CHECK(res.error().code == "sdk.memory_learning.candidate_invalid");
+            }
+        }
+        CHECK((*session)->GetAcceptedMemoryCandidates()->empty());
+        REQUIRE((*session)->Close().has_value());
+    }
+
+    REQUIRE((*runtime)->Shutdown().has_value());
+    PrintPathMarker("candidate-accept-validation");
+}
+
+TEST_CASE("SDK memory learning: accept commits through project gate, removes candidate, and recalls cleanly") {
+    Fixture fixture;
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+
+    std::string memory_id;
+    {
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = Json{
+            {"task_type", "config"},
+            {"summary", "CMake ninja build rule fact"},
+            {"candidates", Json::array({
+                Json{
+                    {"kind", "fact"},
+                    {"title", "LubanCore build target fact"},
+                    {"summary", "LubanCore defines the core SDK target"},
+                    {"content", "Always verify cmake/LubanCore.cmake exports when changing Session API."},
+                    {"keywords", Json::array({"LubanCore", "Session", "cmake"})},
+                    {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                    {"confidence", "verified"},
+                },
+            })},
+            {"retrieval_terms", Json::array({"LubanCore", "Session"})},
+        }.dump();
+        r.usage = sdk::Usage{23, 17, 6, 1, 3};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-accept-fact";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto session = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(session.has_value());
+
+        auto rc = (*session)->Submit("op-accept", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.stage == LearningStage::Completed);
+        REQUIRE(rep.candidate_ids.size() == 1);
+        const std::string cand_id = rep.candidate_ids.front();
+
+        const auto accept = (*session)->AcceptMemoryCandidate(cand_id);
+        REQUIRE(accept.has_value());
+        CHECK(accept->state == "committed");
+        CHECK(accept->candidate_id == cand_id);
+        CHECK(accept->session_id == (*session)->id());
+        CHECK_FALSE(accept->workspace_key.empty());
+        CHECK_FALSE(accept->learning_plan_sha256.empty());
+        CHECK_FALSE(accept->write_plan_sha256.empty());
+        CHECK(accept->commit_key.starts_with("sdk-cand-"));
+        CHECK_FALSE(accept->memory_id.empty());
+        CHECK_FALSE(accept->memory_path.empty());
+        CHECK_FALSE(accept->content_sha256.empty());
+        CHECK_FALSE(accept->committed_at.empty());
+        REQUIRE_FALSE(accept->stages.empty());
+        CHECK(accept->stages.back() == sdk::memory::v1::SaveStageReceipt{"result", "durable"});
+        memory_id = accept->memory_id;
+
+        // Candidate was removed cleanly from the review box.
+        const auto after_get = (*session)->GetMemoryCandidate(cand_id);
+        REQUIRE_FALSE(after_get.has_value());
+        CHECK(after_get.error().code == "sdk.memory_learning.candidate_not_found");
+        CHECK((*session)->ListMemoryCandidates()->empty());
+
+        // Duplicate accept of same candidate rejects cleanly without duplicating commit.
+        const auto dup = (*session)->AcceptMemoryCandidate(cand_id);
+        REQUIRE_FALSE(dup.has_value());
+        CHECK(dup.error().code == "sdk.memory_learning.already_committed");
+
+        const auto accepted_list = (*session)->GetAcceptedMemoryCandidates();
+        REQUIRE(accepted_list.has_value());
+        REQUIRE(accepted_list->size() == 1);
+        CHECK(accepted_list->front() == *accept);
+
+        REQUIRE((*session)->Close().has_value());
+    }
+
+    // New session with recall enabled retrieves the committed topic from project memory.
+    {
+        auto main_trace = std::make_shared<MainTrace>();
+        auto opts = MakeBaseOptions(fixture, main_trace);
+        opts.memory = sdk::memory::v1::RecallOptions{};
+        auto recall_session = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(recall_session.has_value());
+
+        auto r = (*recall_session)->Submit("op-recall", "Check cmake/LubanCore.cmake Session exports.");
+        REQUIRE(r.has_value());
+        REQUIRE((*recall_session)->WaitResult(r->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto recall = (*recall_session)->GetMemoryRecall(r->operation_id);
+        REQUIRE(recall.has_value());
+        CHECK(recall->state == "admitted");
+        CHECK(std::any_of(recall->entries.begin(), recall->entries.end(), [&](const auto& entry) {
+            return entry.id == memory_id;
+        }));
+
+        REQUIRE((*recall_session)->Close().has_value());
+    }
+
+    REQUIRE((*runtime)->Shutdown().has_value());
+    PrintPathMarker("candidate-accept-commit-and-recall");
+}
+
+TEST_CASE("SDK memory learning: accept receipt durability, Close, and same-ID recovery") {
+    Fixture fixture;
+    std::string session_id;
+    std::string cand_id;
+    sdk::memory::v1::CandidateAcceptReport expected_accept;
+    fs::path lifecycle_dir;
+    std::string workspace_key;
+
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = ValidExtractionPayload(
+            "Recovery Convention",
+            "Always persist durable receipts",
+            "Verify recovery without replay.");
+        r.usage = sdk::Usage{19, 13, 5, 1, 2};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-accept-recover";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto session = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(session.has_value());
+        session_id = (*session)->id();
+        workspace_key = (*session)->DescribeMemoryLearning()->workspace_key;
+
+        auto rc = (*session)->Submit("op-recover", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.candidate_ids.size() == 1);
+        cand_id = rep.candidate_ids.front();
+
+        const auto accepted = (*session)->AcceptMemoryCandidate(cand_id);
+        REQUIRE(accepted.has_value());
+        REQUIRE(accepted->state == "committed");
+        expected_accept = *accepted;
+        lifecycle_dir = MemoryDir(*session).parent_path() / "lifecycle";
+
+        REQUIRE((*session)->Close().has_value());
+
+        // Post-Close: pure owned receipts and read-only queries remain available; mutators reject.
+        const auto post_close_accepted = (*session)->GetAcceptedMemoryCandidates();
+        REQUIRE(post_close_accepted.has_value());
+        REQUIRE(post_close_accepted->size() == 1);
+        CHECK(post_close_accepted->front() == expected_accept);
+
+        const auto post_close_list = (*session)->ListMemoryCandidates();
+        REQUIRE(post_close_list.has_value());
+        CHECK(post_close_list->empty());
+
+        const auto edit_closed = (*session)->EditMemoryCandidate(cand_id, "X", "Y");
+        REQUIRE_FALSE(edit_closed.has_value());
+        CHECK(edit_closed.error().code == "sdk.session.closed");
+
+        const auto reject_closed = (*session)->RejectMemoryCandidate(cand_id, "reason");
+        REQUIRE_FALSE(reject_closed.has_value());
+        CHECK(reject_closed.error().code == "sdk.session.closed");
+
+        const auto accept_closed = (*session)->AcceptMemoryCandidate(cand_id);
+        REQUIRE_FALSE(accept_closed.has_value());
+        CHECK(accept_closed.error().code == "sdk.session.closed");
+
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Same-ID OpenSession restores accepted receipts with 0 learning model replay.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = session_id;
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto resumed = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(resumed.has_value());
+
+        CHECK(learn_trace->calls.load() == 0);
+        const auto restored = (*resumed)->GetAcceptedMemoryCandidates();
+        REQUIRE(restored.has_value());
+        REQUIRE(restored->size() == 1);
+        CHECK(restored->front() == expected_accept);
+
+        const auto dup = (*resumed)->AcceptMemoryCandidate(cand_id);
+        REQUIRE_FALSE(dup.has_value());
+        CHECK(dup.error().code == "sdk.memory_learning.already_committed");
+
+        REQUIRE((*resumed)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Tampered snapshot or accept receipt is caught on OpenSession resume.
+    {
+        const fs::path snapshot_path =
+            lifecycle_dir / expected_accept.commit_key / "topic.snapshot.md";
+        const std::string original_snapshot = ReadText(snapshot_path);
+        WriteText(snapshot_path, original_snapshot + "\nTAMPERED\n");
+
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = session_id;
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        const auto tampered_open = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE_FALSE(tampered_open.has_value());
+
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("candidate-accept-resume-and-close");
+}
+
+TEST_CASE("SDK memory learning: accept stage failure marks indeterminate, keeps candidate, and stops") {
+    Fixture fixture;
+    ScopedHooks hooks;
+    std::string session_id;
+    std::string cand_topic_fail;
+    std::string cand_result_fail;
+
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        {
+            LearningTrace::Step step;
+            sdk::ModelReply r;
+            r.text = Json{
+                {"task_type", "config"},
+                {"summary", "Two candidates for commit stage tests"},
+                {"candidates", Json::array({
+                    Json{
+                        {"kind", "preference"},
+                        {"title", "Topic Fail Candidate"},
+                        {"summary", "Fails cleanly at Topic stage"},
+                        {"content", "Content for topic stage failure."},
+                        {"keywords", Json::array({"topic-fail"})},
+                        {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                        {"confidence", "user-stated"},
+                    },
+                    Json{
+                        {"kind", "preference"},
+                        {"title", "Result Fail Candidate"},
+                        {"summary", "Fails at Result stage -> Indeterminate"},
+                        {"content", "Content for result stage failure."},
+                        {"keywords", Json::array({"result-fail"})},
+                        {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                        {"confidence", "user-stated"},
+                    },
+                })},
+                {"retrieval_terms", Json::array({"topic-fail"})},
+            }.dump();
+            r.usage = sdk::Usage{23, 17, 5, 1, 2};
+            r.usage_observation = FiveFieldObservation(*r.usage);
+            r.provider_response_id = "learn-stage-fail";
+            step.reply = r;
+            learn_trace->script.push_back(step);
+        }
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto session = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(session.has_value());
+        session_id = (*session)->id();
+
+        auto rc = (*session)->Submit("op-stage-fail", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.candidate_ids.size() == 2);
+        cand_topic_fail = rep.candidate_ids[0];
+        cand_result_fail = rep.candidate_ids[1];
+
+        // 1) Inject Topic failure (NotCommitted): returns not_started, keeps candidate intact, does not stop.
+        hooks.SetCommitWrite([](
+            const fs::path& path,
+            std::string_view content,
+            lubancode::platform::WriteDurability durability)
+                -> std::expected<lubancode::platform::AtomicWriteReceipt, lubancode::platform::AtomicWriteError> {
+            const auto parent = path.parent_path().filename().string();
+            if ((parent == "preferences" || parent == "facts" || parent == "feedback") &&
+                path.extension() == ".md") {
+                return std::unexpected(lubancode::platform::AtomicWriteError{
+                    "atomic.replace_failed",
+                    "simulated topic write failure",
+                    lubancode::platform::WriteOutcome::NotCommitted,
+                    lubancode::platform::WriteFailureKind::Permanent,
+                });
+            }
+            return lubancode::platform::AtomicWriteFile(path, content, durability);
+        });
+
+        const auto topic_res = (*session)->AcceptMemoryCandidate(cand_topic_fail);
+        REQUIRE(topic_res.has_value());
+        CHECK(topic_res->state == "not_started");
+        CHECK_FALSE(topic_res->error_code.empty());
+        CHECK((*session)->GetMemoryCandidate(cand_topic_fail).has_value());
+
+        // 2) Inject Result write failure -> Indeterminate: keeps candidate intact and stops further accepts.
+        hooks.SetCommitWrite([](
+            const fs::path& path,
+            std::string_view content,
+            lubancode::platform::WriteDurability durability)
+                -> std::expected<lubancode::platform::AtomicWriteReceipt, lubancode::platform::AtomicWriteError> {
+            if (path.filename() == "result.json") {
+                return std::unexpected(lubancode::platform::AtomicWriteError{
+                    "atomic.replace_failed",
+                    "simulated result write failure",
+                    lubancode::platform::WriteOutcome::NotCommitted,
+                    lubancode::platform::WriteFailureKind::Permanent,
+                });
+            }
+            return lubancode::platform::AtomicWriteFile(path, content, durability);
+        });
+
+        const auto result_res = (*session)->AcceptMemoryCandidate(cand_result_fail);
+        REQUIRE(result_res.has_value());
+        CHECK(result_res->state == "indeterminate");
+        CHECK((*session)->GetMemoryCandidate(cand_result_fail).has_value());
+
+        // Clear hook; subsequent accepts still refuse cleanly with sdk.memory_learning.stopped.
+        hooks.SetCommitWrite({});
+        const auto stopped = (*session)->AcceptMemoryCandidate(cand_result_fail);
+        REQUIRE_FALSE(stopped.has_value());
+        CHECK(stopped.error().code == "sdk.memory_learning.stopped");
+
+        REQUIRE((*session)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Same-ID recovery preserves the indeterminate stop state across restart.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Review;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = session_id;
+        opts.memory_write = sdk::memory::v1::WriteOptions{true};
+        auto resumed = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(resumed.has_value());
+
+        const auto stopped_resumed = (*resumed)->AcceptMemoryCandidate(cand_result_fail);
+        REQUIRE_FALSE(stopped_resumed.has_value());
+        CHECK(stopped_resumed.error().code == "sdk.memory_learning.stopped");
+
+        REQUIRE((*resumed)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("candidate-accept-indeterminate-stop");
+}
+
+TEST_CASE("SDK memory learning: Auto eligibility gate commits eligible items and routes others to candidate review") {
+    Fixture fixture;
+    std::string session_id;
+    std::string op1_id;
+
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        // Turn 1: verified fact+paths (auto), user-stated feedback (auto), inferred preference (review fallback).
+        {
+            LearningTrace::Step step;
+            sdk::ModelReply r;
+            r.text = Json{
+                {"task_type", "config"},
+                {"summary", "Mixed auto-eligible and fallback candidates"},
+                {"candidates", Json::array({
+                    Json{
+                        {"kind", "fact"},
+                        {"title", "Auto Verified Fact"},
+                        {"summary", "Fact with verified confidence and path"},
+                        {"content", "Verify CMake targets in cmake/LubanCore.cmake."},
+                        {"keywords", Json::array({"cmake", "fact"})},
+                        {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                        {"confidence", "verified"},
+                    },
+                    Json{
+                        {"kind", "feedback"},
+                        {"title", "Auto User Feedback"},
+                        {"summary", "User-stated feedback auto commits"},
+                        {"content", "Never skip ninja checks before submitting patches."},
+                        {"keywords", Json::array({"ninja", "feedback"})},
+                        {"paths", Json::array()},
+                        {"confidence", "user-stated"},
+                    },
+                    Json{
+                        {"kind", "preference"},
+                        {"title", "Fallback Inferred Preference"},
+                        {"summary", "Inferred preference must fall back to review"},
+                        {"content", "Prefer concise build summaries."},
+                        {"keywords", Json::array({"summary"})},
+                        {"paths", Json::array({"cmake/LubanCore.cmake"})},
+                        {"confidence", "inferred"},
+                    },
+                })},
+                {"retrieval_terms", Json::array({"LubanCore", "ninja"})},
+            }.dump();
+            r.usage = sdk::Usage{25, 19, 4, 1, 2};
+            r.usage_observation = FiveFieldObservation(*r.usage);
+            r.provider_response_id = "learn-auto-mix-1";
+            step.reply = r;
+            learn_trace->script.push_back(step);
+        }
+        // Turn 2: verified fact WITHOUT paths (fallback), verified feedback (fallback), verified preference (auto).
+        {
+            LearningTrace::Step step;
+            sdk::ModelReply r;
+            r.text = Json{
+                {"task_type", "config"},
+                {"summary", "Edge eligibility cases"},
+                {"candidates", Json::array({
+                    Json{
+                        {"kind", "fact"},
+                        {"title", "Fallback Fact No Paths"},
+                        {"summary", "Fact without paths cannot auto commit"},
+                        {"content", "Fact missing evidence paths."},
+                        {"keywords", Json::array({"fact"})},
+                        {"paths", Json::array()},
+                        {"confidence", "verified"},
+                    },
+                    Json{
+                        {"kind", "feedback"},
+                        {"title", "Fallback Verified Feedback"},
+                        {"summary", "Feedback with verified instead of user-stated falls back"},
+                        {"content", "Feedback needing user-stated confidence."},
+                        {"keywords", Json::array({"feedback"})},
+                        {"paths", Json::array()},
+                        {"confidence", "verified"},
+                    },
+                    Json{
+                        {"kind", "preference"},
+                        {"title", "Auto Verified Preference"},
+                        {"summary", "Preference with verified confidence auto commits"},
+                        {"content", "Always keep Auto mode scope restricted to project."},
+                        {"keywords", Json::array({"preference"})},
+                        {"paths", Json::array()},
+                        {"confidence", "verified"},
+                    },
+                })},
+                {"retrieval_terms", Json::array({"project"})},
+            }.dump();
+            r.usage = sdk::Usage{21, 15, 3, 1, 1};
+            r.usage_observation = FiveFieldObservation(*r.usage);
+            r.provider_response_id = "learn-auto-mix-2";
+            step.reply = r;
+            learn_trace->script.push_back(step);
+        }
+        // Turn 3: empty confidence preference -> must fall back to review candidate store.
+        {
+            LearningTrace::Step step;
+            sdk::ModelReply r;
+            r.text = Json{
+                {"task_type", "config"},
+                {"summary", "Empty confidence fallback"},
+                {"candidates", Json::array({
+                    Json{
+                        {"kind", "preference"},
+                        {"title", "Fallback Empty Confidence Preference"},
+                        {"summary", "Empty confidence preference falls back"},
+                        {"content", "Candidate with empty confidence string."},
+                        {"keywords", Json::array({"empty"})},
+                        {"paths", Json::array()},
+                        {"confidence", ""},
+                    },
+                })},
+                {"retrieval_terms", Json::array({"empty"})},
+            }.dump();
+            r.usage = sdk::Usage{17, 11, 2, 0, 1};
+            r.usage_observation = FiveFieldObservation(*r.usage);
+            r.provider_response_id = "learn-auto-mix-3";
+            step.reply = r;
+            learn_trace->script.push_back(step);
+        }
+
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+        session_id = (*session)->id();
+        CHECK((*session)->DescribeMemoryLearning()->mode == LearningMode::Auto);
+        CHECK((*session)->DescribeMemoryLearning()->auto_write_enabled);
+
+        auto r1 = (*session)->Submit("op-auto-1", DurablePrompt());
+        REQUIRE(r1.has_value());
+        op1_id = r1->operation_id;
+        REQUIRE((*session)->WaitResult(r1->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep1 = WaitForLearning(*session, r1->operation_id);
+        REQUIRE(rep1.stage == LearningStage::Completed);
+        CHECK(rep1.candidate_ids.size() == 1);
+        REQUIRE(rep1.auto_writes.size() == 3);
+
+        CHECK(rep1.auto_writes[0].queue_stage == "completed");
+        CHECK(rep1.auto_writes[0].worker_stage == "finished");
+        CHECK(rep1.auto_writes[0].admission_stage == "admitted");
+        CHECK(rep1.auto_writes[0].commit_state == "committed");
+        CHECK(rep1.auto_writes[0].commit_key.starts_with("sdk-learn-"));
+        CHECK_FALSE(rep1.auto_writes[0].source_event_ref.empty());
+        CHECK_FALSE(rep1.auto_writes[0].stages.empty());
+        CHECK(rep1.auto_writes[0].stages.back() == sdk::memory::v1::SaveStageReceipt{"result", "durable"});
+
+        CHECK(rep1.auto_writes[1].queue_stage == "completed");
+        CHECK(rep1.auto_writes[1].commit_state == "committed");
+
+        CHECK(rep1.auto_writes[2].queue_stage == "not_queued");
+        CHECK(rep1.auto_writes[2].admission_stage == "denied");
+        CHECK(rep1.auto_writes[2].commit_state == "not_started");
+        CHECK(rep1.auto_writes[2].fallback_candidate_id == rep1.candidate_ids.front());
+
+        auto r2 = (*session)->Submit("op-auto-2", DurablePrompt());
+        REQUIRE(r2.has_value());
+        REQUIRE((*session)->WaitResult(r2->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep2 = WaitForLearning(*session, r2->operation_id);
+        REQUIRE(rep2.stage == LearningStage::Completed);
+        CHECK(rep2.candidate_ids.size() == 2);
+        REQUIRE(rep2.auto_writes.size() == 3);
+        CHECK(rep2.auto_writes[0].queue_stage == "not_queued");
+        CHECK(rep2.auto_writes[0].fallback_candidate_id == rep2.candidate_ids[0]);
+        CHECK(rep2.auto_writes[1].queue_stage == "not_queued");
+        CHECK(rep2.auto_writes[1].fallback_candidate_id == rep2.candidate_ids[1]);
+        CHECK(rep2.auto_writes[2].queue_stage == "completed");
+        CHECK(rep2.auto_writes[2].commit_state == "committed");
+
+        auto r3 = (*session)->Submit("op-auto-3", DurablePrompt());
+        REQUIRE(r3.has_value());
+        REQUIRE((*session)->WaitResult(r3->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep3 = WaitForLearning(*session, r3->operation_id);
+        REQUIRE(rep3.stage == LearningStage::Completed);
+        CHECK(rep3.candidate_ids.size() == 1);
+        REQUIRE(rep3.auto_writes.size() == 1);
+        CHECK(rep3.auto_writes[0].queue_stage == "not_queued");
+        CHECK(rep3.auto_writes[0].fallback_candidate_id == rep3.candidate_ids.front());
+
+        // All 3 committed topics exist in project memory; 4 ineligible candidates live in candidate store.
+        const auto mem_dir = MemoryDir(*session);
+        CHECK(fs::exists(mem_dir / "facts" / "auto-verified-fact.md"));
+        CHECK(fs::exists(mem_dir / "feedback" / "auto-user-feedback.md"));
+        CHECK(fs::exists(mem_dir / "preferences" / "auto-verified-preference.md"));
+
+        const auto cands = (*session)->ListMemoryCandidates();
+        REQUIRE(cands.has_value());
+        CHECK(cands->size() == 4);
+
+        REQUIRE((*session)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Same-ID recovery preserves Auto receipts with zero model replay.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = session_id;
+        auto resumed = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(resumed.has_value());
+        CHECK(learn_trace->calls.load() == 0);
+        const auto rep1 = (*resumed)->GetMemoryLearning(op1_id);
+        REQUIRE(rep1.has_value());
+        CHECK(rep1->stage == LearningStage::Completed);
+        CHECK(rep1->auto_writes.size() == 3);
+        CHECK(rep1->auto_writes[0].commit_state == "committed");
+
+        REQUIRE((*resumed)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("auto-eligibility-and-fallback");
+}
+
+TEST_CASE("SDK memory learning: Auto denied option and mid-flight revocation block commit without candidate fallback") {
+    Fixture fixture;
+    ScopedHooks hooks;
+
+    // 1) Frozen auto_write_enabled = false denies commit after enqueueing without silent fallback.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+        learn_opts.auto_write_enabled = false;
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+
+        auto rc = (*session)->Submit("op-denied", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.stage == LearningStage::Failed);
+        CHECK(rep.error_code == "sdk.memory_learning.auto_write_denied");
+        REQUIRE(rep.auto_writes.size() == 1);
+        CHECK(rep.auto_writes[0].queue_stage == "queued");
+        CHECK(rep.auto_writes[0].worker_stage == "finished");
+        CHECK(rep.auto_writes[0].admission_stage == "denied");
+        CHECK(rep.auto_writes[0].commit_state == "not_started");
+        CHECK(rep.auto_writes[0].fallback_candidate_id.empty());
+        CHECK((*session)->ListMemoryCandidates()->empty());
+        CHECK(rep.candidate_ids.empty());
+
+        // Denial does not leave partial topic mutation, so subsequent Submit succeeds.
+        auto r_next = (*session)->Submit("op-after-deny", "好的");
+        REQUIRE(r_next.has_value());
+        REQUIRE((*session)->WaitResult(r_next->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+
+        REQUIRE((*session)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // 2) Live RevokeAutoMemoryLearning after queue persistence and before commit.
+    std::string revoked_session_id;
+    std::string revoked_op_id;
+    std::string revoked_commit_key;
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+        revoked_session_id = (*session)->id();
+        std::shared_ptr<sdk::Session> raw_session = *session;
+
+        bool saw_queued_file = false;
+        hooks.SetAutoAdmission([&](const std::string& op_id, const std::string& commit_key) {
+            revoked_op_id = op_id;
+            revoked_commit_key = commit_key;
+            const fs::path qpath =
+                SessionDir(raw_session) / "sdk-memory-learning-queue" / (commit_key + ".json");
+            saw_queued_file = fs::exists(lubancode::platform::FileIoPath(qpath));
+            REQUIRE(raw_session->RevokeAutoMemoryLearning("operator_revoked").has_value());
+        });
+
+        auto rc = (*session)->Submit("op-revoke", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        hooks.SetAutoAdmission({});
+        CHECK(revoked_op_id == rc->operation_id);
+
+        CHECK(saw_queued_file);
+        REQUIRE(rep.stage == LearningStage::Failed);
+        CHECK(rep.error_code == "sdk.memory_learning.auto_write_revoked");
+        REQUIRE(rep.auto_writes.size() == 1);
+        CHECK(rep.auto_writes[0].queue_stage == "queued");
+        CHECK(rep.auto_writes[0].worker_stage == "finished");
+        CHECK(rep.auto_writes[0].admission_stage == "revoked");
+        CHECK(rep.auto_writes[0].commit_state == "not_started");
+        CHECK(rep.auto_writes[0].error == "operator_revoked");
+        CHECK(rep.auto_writes[0].fallback_candidate_id.empty());
+        CHECK((*session)->ListMemoryCandidates()->empty());
+        CHECK_FALSE(fs::exists(
+            lubancode::platform::FileIoPath(MemoryDir(*session).parent_path() / "lifecycle" / revoked_commit_key / "intent.json")));
+
+        REQUIRE((*session)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Resume after live revocation: zero replay, keeps revoked state, Submit stays healthy.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = revoked_session_id;
+        auto resumed = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(resumed.has_value());
+        CHECK(learn_trace->calls.load() == 0);
+        const auto rep = (*resumed)->GetMemoryLearning(revoked_op_id);
+        REQUIRE(rep.has_value());
+        CHECK(rep->stage == LearningStage::Failed);
+        REQUIRE(rep->auto_writes.size() == 1);
+        CHECK(rep->auto_writes[0].admission_stage == "revoked");
+        CHECK(rep->auto_writes[0].commit_state == "not_started");
+
+        auto r_next = (*resumed)->Submit("op-post-revoke", "好的");
+        REQUIRE(r_next.has_value());
+        REQUIRE((*resumed)->WaitResult(r_next->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+
+        REQUIRE((*resumed)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("auto-authorization-revocation");
+}
+
+TEST_CASE("SDK memory learning: queued-but-uncommitted crash recovery preserves facts, prevents replay, and fences Submit") {
+    Fixture fixture;
+    ScopedHooks hooks;
+    std::string session_id;
+    std::string crash_op_id;
+    std::string captured_commit_key;
+    std::string crash_queue_bytes;
+    std::string crash_report_bytes;
+    fs::path session_dir;
+    fs::path memory_dir;
+    fs::path lifecycle_dir;
+
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+        session_id = (*session)->id();
+        session_dir = SessionDir(*session);
+        memory_dir = MemoryDir(*session);
+        lifecycle_dir = memory_dir.parent_path() / "lifecycle";
+
+        // Snapshot exact durable bytes right after Enqueue (queue_stage = queued) and before Commit.
+        hooks.SetAutoAdmission([&](const std::string& op_id, const std::string& commit_key) {
+            crash_op_id = op_id;
+            captured_commit_key = commit_key;
+            crash_queue_bytes =
+                ReadText(session_dir / "sdk-memory-learning-queue" / (commit_key + ".json"));
+            crash_report_bytes =
+                ReadText(session_dir / "sdk-memory-learnings" / (op_id + ".json"));
+        });
+
+        auto rc = (*session)->Submit("op-crash", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+        const auto rep = WaitForLearning(*session, rc->operation_id);
+        REQUIRE(rep.stage == LearningStage::Completed);
+        hooks.SetAutoAdmission({});
+
+        REQUIRE((*session)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Restore exact pre-commit crash point on disk (queued + Running report + no lifecycle/topic).
+    REQUIRE_FALSE(crash_op_id.empty());
+    REQUIRE_FALSE(captured_commit_key.empty());
+    WriteText(session_dir / "sdk-memory-learning-queue" / (captured_commit_key + ".json"), crash_queue_bytes);
+    WriteText(session_dir / "sdk-memory-learnings" / (crash_op_id + ".json"), crash_report_bytes);
+    {
+        std::error_code ec;
+        fs::remove_all(lubancode::platform::FileIoPath(lifecycle_dir / captured_commit_key), ec);
+        fs::remove_all(lubancode::platform::FileIoPath(memory_dir), ec);
+    }
+
+    // Reopen with same session ID: zero replay, honest Indeterminate + queued/not_started, Submit fenced.
+    {
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+        opts.resume_session_id = session_id;
+        auto resumed = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE(resumed.has_value());
+        CHECK(main_trace->calls.load() == 0);
+        CHECK(learn_trace->calls.load() == 0);
+
+        const auto rep = (*resumed)->GetMemoryLearning(crash_op_id);
+        REQUIRE(rep.has_value());
+        CHECK(rep->stage == LearningStage::Indeterminate);
+        CHECK(rep->error_code == "sdk.memory_learning.interrupted");
+        REQUIRE(rep->auto_writes.size() == 1);
+        CHECK(rep->auto_writes[0].commit_key == captured_commit_key);
+        CHECK(rep->auto_writes[0].queue_stage == "queued");
+        CHECK(rep->auto_writes[0].worker_stage == "running");
+        CHECK(rep->auto_writes[0].commit_state == "not_started");
+        CHECK((*resumed)->ListMemoryCandidates()->empty());
+        CHECK_FALSE(fs::exists(memory_dir / "preferences" / "project-build-convention.md"));
+
+        const auto fenced = (*resumed)->Submit("op-after-crash", DurablePrompt());
+        REQUIRE_FALSE(fenced.has_value());
+        CHECK(fenced.error().code == "sdk.memory_learning.indeterminate");
+
+        REQUIRE((*resumed)->Close().has_value());
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // Forged committed claim without lifecycle receipt is rejected on OpenSession.
+    {
+        auto forged_doc = Json::parse(ReadText(session_dir / "sdk-memory-learnings" / (crash_op_id + ".json")));
+        auto qdoc = Json::parse(crash_queue_bytes);
+        auto forged_attempt = qdoc.at("attempt");
+        forged_attempt["queueStage"] = "completed";
+        forged_attempt["admissionStage"] = "admitted";
+        forged_attempt["commitState"] = "committed";
+        forged_attempt["memoryId"] = "preference.project-build-convention";
+        forged_doc["stage"] = "completed";
+        forged_doc["autoWrites"] = Json::array({forged_attempt});
+        forged_doc.erase("sha256");
+        forged_doc["sha256"] = lubancode::platform::Sha256Hex(forged_doc.dump());
+        WriteText(session_dir / "sdk-memory-learnings" / (crash_op_id + ".json"), forged_doc.dump());
+
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+        auto opts = MakeBaseOptions(
+            fixture, std::make_shared<MainTrace>(), learn_opts, std::make_shared<LearningTrace>());
+        opts.resume_session_id = session_id;
+        const auto bad = (*runtime)->OpenSession(std::move(opts));
+        REQUIRE_FALSE(bad.has_value());
+
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("auto-queued-crash-recovery");
+}
+
+TEST_CASE("SDK memory learning: Auto CAS conflict does not clobber existing topic and preserves conflict state") {
+    Fixture fixture;
+
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+    auto main_trace = std::make_shared<MainTrace>();
+    auto learn_trace = std::make_shared<LearningTrace>();
+    {
+        LearningTrace::Step step;
+        sdk::ModelReply r;
+        r.text = ValidExtractionPayload(
+            "Shared Slug",
+            "Auto attempt targeting an occupied topic file with different id",
+            "Clobber check content.");
+        r.usage = sdk::Usage{19, 11, 2, 0, 1};
+        r.usage_observation = FiveFieldObservation(*r.usage);
+        r.provider_response_id = "learn-cas-1";
+        step.reply = r;
+        learn_trace->script.push_back(step);
+    }
+
+    LearningOptions learn_opts;
+    learn_opts.mode = LearningMode::Auto;
+    learn_opts.model = "extract-model";
+
+    auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+    REQUIRE(session.has_value());
+
+    // Pre-seed topic file preferences/shared-slug.md with a distinct memory id so PrepareUpsert hits topic_conflict.
+    const fs::path mem_dir = MemoryDir(*session);
+    const fs::path existing_topic = mem_dir / "preferences" / "shared-slug.md";
+    {
+        mem::SaveRequest seed;
+        seed.kind = mem::MemoryKind::Preference;
+        seed.id = "preference.other-owner-id";
+        seed.title = "Other Owner";
+        seed.summary = "Existing occupied topic file";
+        seed.content = "Original existing body.";
+        seed.confidence = "user-stated";
+        seed.source_session = (*session)->id();
+        seed.scope.level = "project";
+        seed.scope.kind = "project";
+        const mem::ProjectCommitContext seed_gate{
+            fixture.root / "repo",
+            mem_dir,
+            mem_dir.parent_path() / "lifecycle",
+            (*session)->DescribeMemoryLearning()->workspace_key,
+            "seed-other-owner",
+            (*session)->id(),
+            "seed-other-owner",
+        };
+        REQUIRE(mem::CommitProjectUpsert(seed_gate, seed).state == mem::ProjectCommitState::Committed);
+        fs::rename(mem_dir / "preferences" / "other-owner-id.md", existing_topic);
+        REQUIRE(mem::RebuildMemoryIndex(mem_dir).has_value());
+    }
+    const std::string original_content = ReadText(existing_topic);
+
+    auto rc = (*session)->Submit("op-cas", DurablePrompt());
+    REQUIRE(rc.has_value());
+    REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+    const auto rep = WaitForLearning(*session, rc->operation_id);
+
+    REQUIRE(rep.stage == LearningStage::Failed);
+    CHECK(rep.error_code == "memory.commit.topic_conflict");
+    REQUIRE(rep.auto_writes.size() == 1);
+    CHECK(rep.auto_writes[0].queue_stage == "failed");
+    CHECK(rep.auto_writes[0].admission_stage == "admitted");
+    CHECK(rep.auto_writes[0].commit_state == "not_started");
+    CHECK(rep.auto_writes[0].error_code == "memory.commit.topic_conflict");
+    CHECK(ReadText(existing_topic) == original_content);
+    CHECK((*session)->ListMemoryCandidates()->empty());
+
+    REQUIRE((*session)->Close().has_value());
+    REQUIRE((*runtime)->Shutdown().has_value());
+
+    PrintPathMarker("auto-cas-conflict");
+}
+
+TEST_CASE("SDK memory learning: Auto exercises and validates all 7 ProjectCommitStage failures") {
+    struct StageCase {
+        const char* name;
+        bool expect_indeterminate;
+        bool seed_rename_source;
+    };
+    const std::array<StageCase, 7> cases{{
+        {"intent", false, false},
+        {"snapshot", false, false},
+        {"topic", false, false},
+        {"cleanup", true, true},
+        {"catalog", true, false},
+        {"index", true, false},
+        {"result", true, false},
+    }};
+
+    for (const auto& sc : cases) {
+        CAPTURE(sc.name);
+        Fixture fixture;
+        ScopedHooks hooks;
+        std::string session_id;
+
+        {
+            auto runtime = sdk::Runtime::Create(fixture.Roots());
+            REQUIRE(runtime.has_value());
+            auto main_trace = std::make_shared<MainTrace>();
+            auto learn_trace = std::make_shared<LearningTrace>();
+            {
+                LearningTrace::Step step;
+                sdk::ModelReply r;
+                r.text = ValidExtractionPayload(
+                    std::string("Stage Target ") + sc.name,
+                    std::string("Testing failure at stage ") + sc.name,
+                    "Stage test body.");
+                r.usage = sdk::Usage{19, 11, 2, 0, 1};
+                r.usage_observation = FiveFieldObservation(*r.usage);
+                r.provider_response_id = std::string("learn-stage-") + sc.name;
+                step.reply = r;
+                learn_trace->script.push_back(step);
+            }
+
+            LearningOptions learn_opts;
+            learn_opts.mode = LearningMode::Auto;
+            learn_opts.model = "extract-model";
+
+            auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+            REQUIRE(session.has_value());
+            session_id = (*session)->id();
+            const fs::path mem_dir = MemoryDir(*session);
+
+            if (sc.seed_rename_source) {
+                mem::SaveRequest seed;
+                seed.kind = mem::MemoryKind::Preference;
+                seed.id = "preference.stage-target-cleanup";
+                seed.title = "Legacy Cleanup Source";
+                seed.summary = "Old topic file to trigger cleanup unlink";
+                seed.content = "Old topic content.";
+                seed.confidence = "user-stated";
+                seed.source_session = session_id;
+                seed.scope.level = "project";
+                seed.scope.kind = "project";
+                const mem::ProjectCommitContext seed_gate{
+                    fixture.root / "repo",
+                    mem_dir,
+                    mem_dir.parent_path() / "lifecycle",
+                    (*session)->DescribeMemoryLearning()->workspace_key,
+                    "seed-cleanup-source",
+                    session_id,
+                    "seed-cleanup-source",
+                };
+                REQUIRE(mem::CommitProjectUpsert(seed_gate, seed).state == mem::ProjectCommitState::Committed);
+                fs::rename(
+                    mem_dir / "preferences" / "stage-target-cleanup.md",
+                    mem_dir / "preferences" / "legacy-cleanup-source.md");
+                REQUIRE(mem::RebuildMemoryIndex(mem_dir).has_value());
+            }
+
+            const std::string fail_stage = sc.name;
+            hooks.SetCommitWrite([fail_stage](
+                const fs::path& path,
+                std::string_view content,
+                lubancode::platform::WriteDurability durability)
+                    -> std::expected<lubancode::platform::AtomicWriteReceipt, lubancode::platform::AtomicWriteError> {
+                const auto fname = path.filename().string();
+                const auto parent = path.parent_path().filename().string();
+                bool match = false;
+                if (fail_stage == "intent") match = (fname == "intent.json");
+                else if (fail_stage == "snapshot") match = (fname == "topic.snapshot.md");
+                else if (fail_stage == "topic") {
+                    match = ((parent == "preferences" || parent == "facts" || parent == "feedback") &&
+                             path.extension() == ".md");
+                } else if (fail_stage == "cleanup") match = (fname == ".memory-commit-cleanup.json");
+                else if (fail_stage == "catalog") match = (fname == "catalog.json");
+                else if (fail_stage == "index") match = (fname == "index.md");
+                else if (fail_stage == "result") match = (fname == "result.json");
+                if (match) {
+                    return std::unexpected(lubancode::platform::AtomicWriteError{
+                        "atomic.replace_failed",
+                        "simulated failure at stage " + fail_stage,
+                        lubancode::platform::WriteOutcome::NotCommitted,
+                        lubancode::platform::WriteFailureKind::Permanent,
+                    });
+                }
+                return lubancode::platform::AtomicWriteFile(path, content, durability);
+            });
+
+            auto rc = (*session)->Submit(std::string("op-stage-") + sc.name, DurablePrompt());
+            REQUIRE(rc.has_value());
+            REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+            const auto rep = WaitForLearning(*session, rc->operation_id);
+            hooks.SetCommitWrite({});
+
+            REQUIRE(rep.auto_writes.size() == 1);
+            if (sc.expect_indeterminate) {
+                CHECK(rep.stage == LearningStage::Indeterminate);
+                CHECK(rep.auto_writes[0].commit_state == "indeterminate");
+                CHECK(rep.auto_writes[0].queue_stage == "indeterminate");
+                const auto fenced = (*session)->Submit("op-after-indet", "好的");
+                REQUIRE_FALSE(fenced.has_value());
+                CHECK(fenced.error().code == "sdk.memory_learning.indeterminate");
+            } else {
+                CHECK(rep.stage == LearningStage::Failed);
+                CHECK(rep.auto_writes[0].commit_state == "not_started");
+                CHECK(rep.auto_writes[0].queue_stage == "failed");
+            }
+            CHECK((*session)->ListMemoryCandidates()->empty());
+
+            REQUIRE((*session)->Close().has_value());
+            REQUIRE((*runtime)->Shutdown().has_value());
+        }
+
+        // Same-ID recovery preserves outcome across restart without replay.
+        {
+            auto runtime = sdk::Runtime::Create(fixture.Roots());
+            REQUIRE(runtime.has_value());
+            auto main_trace = std::make_shared<MainTrace>();
+            auto learn_trace = std::make_shared<LearningTrace>();
+            LearningOptions learn_opts;
+            learn_opts.mode = LearningMode::Auto;
+            learn_opts.model = "extract-model";
+            auto opts = MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace);
+            opts.resume_session_id = session_id;
+            auto resumed = (*runtime)->OpenSession(std::move(opts));
+            REQUIRE(resumed.has_value());
+            CHECK(learn_trace->calls.load() == 0);
+
+            if (sc.expect_indeterminate) {
+                const auto fenced = (*resumed)->Submit("op-after-restart", "好的");
+                REQUIRE_FALSE(fenced.has_value());
+                CHECK(fenced.error().code == "sdk.memory_learning.indeterminate");
+            }
+            REQUIRE((*resumed)->Close().has_value());
+            REQUIRE((*runtime)->Shutdown().has_value());
+        }
+    }
+
+    PrintPathMarker("auto-all-stage-failures");
+}
+
+TEST_CASE("SDK memory learning: duplicate commit key confirms without rewriting topic") {
+    Fixture fixture;
+    ScopedHooks hooks;
+
+    auto runtime = sdk::Runtime::Create(fixture.Roots());
+    REQUIRE(runtime.has_value());
+    auto main_trace = std::make_shared<MainTrace>();
+    auto learn_trace = std::make_shared<LearningTrace>();
+
+    LearningOptions learn_opts;
+    learn_opts.mode = LearningMode::Auto;
+    learn_opts.model = "extract-model";
+
+    auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+    REQUIRE(session.has_value());
+    const fs::path sdir = SessionDir(*session);
+    const fs::path mem_dir = MemoryDir(*session);
+    const fs::path lifecycle_dir = mem_dir.parent_path() / "lifecycle";
+    const std::string wk = (*session)->DescribeMemoryLearning()->workspace_key;
+    const std::string sid = (*session)->id();
+
+    // Before committer runs, pre-commit the identical commit_key and saveRequest directly so
+    // the worker hits an already-committed duplicate commit key without rewriting the topic.
+    bool precommitted = false;
+    hooks.SetAutoAdmission([&](const std::string&, const std::string& commit_key) {
+        if (!precommitted) {
+            precommitted = true;
+            const auto qdoc = Json::parse(ReadText(sdir / "sdk-memory-learning-queue" / (commit_key + ".json")));
+            auto parsed_req = mem::store::ParseUpsertJob(qdoc.at("saveRequest"), true);
+            REQUIRE(parsed_req.has_value());
+            const std::string source_ref = qdoc.at("attempt").at("sourceEventRef").get<std::string>();
+            const mem::ProjectCommitContext gate{
+                fixture.root / "repo", mem_dir, lifecycle_dir, wk, commit_key, sid, source_ref};
+            const auto pre = mem::CommitProjectUpsert(gate, *parsed_req);
+            REQUIRE(pre.state == mem::ProjectCommitState::Committed);
+        }
+    });
+
+    auto rc = (*session)->Submit("op-dup", DurablePrompt());
+    REQUIRE(rc.has_value());
+    REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+    const auto rep = WaitForLearning(*session, rc->operation_id);
+    hooks.SetAutoAdmission({});
+    CHECK(precommitted);
+
+    REQUIRE(rep.stage == LearningStage::Completed);
+    REQUIRE(rep.auto_writes.size() == 1);
+    CHECK(rep.auto_writes[0].commit_state == "committed");
+    CHECK(rep.auto_writes[0].queue_stage == "completed");
+    CHECK(rep.auto_writes[0].duplicate);
+    CHECK(rep.auto_writes[0].stages.back() == sdk::memory::v1::SaveStageReceipt{"result", "durable"});
+
+    // Duplicate Submit key also returns duplicate receipt without re-running learning.
+    auto dup_submit = (*session)->Submit("op-dup", DurablePrompt());
+    REQUIRE(dup_submit.has_value());
+    CHECK(dup_submit->duplicate);
+    CHECK(learn_trace->calls.load() == 1);
+
+    REQUIRE((*session)->Close().has_value());
+    REQUIRE((*runtime)->Shutdown().has_value());
+    PrintPathMarker("auto-duplicate-commit-key");
+}
+
+TEST_CASE("SDK memory learning: Auto handles queued and mid-commit Close races without blocking queries") {
+    // 1) Queued-before-commit Close() cancellation keeps queue_stage=queued, worker_stage=cancelled, no topic write.
+    {
+        Fixture fixture;
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool queued_reached = false;
+        bool close_dispatched = false;
+        ScopedHooks hooks;
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+        std::shared_ptr<sdk::Session> raw_session = *session;
+        const fs::path mem_dir = MemoryDir(*session);
+
+        hooks.SetAutoAdmission([&](const std::string&, const std::string&) {
+            {
+                std::lock_guard lock(sync_mu);
+                queued_reached = true;
+            }
+            sync_cv.notify_all();
+            {
+                std::unique_lock lock(sync_mu);
+                sync_cv.wait_for(lock, 15s, [&] { return close_dispatched; });
+            }
+            while (true) {
+                auto probe = raw_session->Submit("probe-closing-1", "x");
+                if (!probe && probe.error().code == "sdk.session.closed") break;
+                std::this_thread::sleep_for(5ms);
+            }
+            std::this_thread::sleep_for(50ms);
+        });
+
+        auto rc = (*session)->Submit("op-cancel-queued", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+
+        {
+            std::unique_lock lock(sync_mu);
+            REQUIRE(sync_cv.wait_for(lock, 15s, [&] { return queued_reached; }));
+        }
+
+        sdk::Result<void> close_result;
+        std::thread closer([&] {
+            {
+                std::lock_guard lock(sync_mu);
+                close_dispatched = true;
+            }
+            sync_cv.notify_all();
+            close_result = raw_session->Close();
+        });
+        closer.join();
+        hooks.SetAutoAdmission({});
+        REQUIRE(close_result.has_value());
+
+        const auto post_close = (*session)->GetMemoryLearning(rc->operation_id);
+        REQUIRE(post_close.has_value());
+        CHECK(post_close->stage == LearningStage::Cancelled);
+        REQUIRE(post_close->auto_writes.size() == 1);
+        CHECK(post_close->auto_writes[0].queue_stage == "queued");
+        CHECK(post_close->auto_writes[0].worker_stage == "cancelled");
+        CHECK(post_close->auto_writes[0].commit_state == "not_started");
+        CHECK_FALSE(fs::exists(mem_dir / "preferences" / "project-build-convention.md"));
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    // 2) Concurrent Close() interrupting mid-commit after Snapshot before Topic cleanly stops before Topic.
+    {
+        Fixture fixture;
+        std::mutex sync_mu;
+        std::condition_variable sync_cv;
+        bool snapshot_reached = false;
+        bool close_dispatched = false;
+        ScopedHooks hooks;
+
+        auto runtime = sdk::Runtime::Create(fixture.Roots());
+        REQUIRE(runtime.has_value());
+        auto main_trace = std::make_shared<MainTrace>();
+        auto learn_trace = std::make_shared<LearningTrace>();
+        LearningOptions learn_opts;
+        learn_opts.mode = LearningMode::Auto;
+        learn_opts.model = "extract-model";
+
+        auto session = (*runtime)->OpenSession(MakeBaseOptions(fixture, main_trace, learn_opts, learn_trace));
+        REQUIRE(session.has_value());
+        std::shared_ptr<sdk::Session> raw_session = *session;
+
+        hooks.SetCommitWrite([&](
+            const fs::path& path,
+            std::string_view content,
+            lubancode::platform::WriteDurability durability) {
+            if (path.filename() == "topic.snapshot.md") {
+                {
+                    std::lock_guard lock(sync_mu);
+                    snapshot_reached = true;
+                }
+                sync_cv.notify_all();
+                {
+                    std::unique_lock lock(sync_mu);
+                    sync_cv.wait_for(lock, 15s, [&] { return close_dispatched; });
+                }
+                while (true) {
+                    auto probe = raw_session->Submit("probe-closing-2", "x");
+                    if (!probe && probe.error().code == "sdk.session.closed") break;
+                    std::this_thread::sleep_for(5ms);
+                }
+                std::this_thread::sleep_for(50ms);
+            }
+            return lubancode::platform::AtomicWriteFile(path, content, durability);
+        });
+
+        auto rc = (*session)->Submit("op-close-midcommit", DurablePrompt());
+        REQUIRE(rc.has_value());
+        REQUIRE((*session)->WaitResult(rc->operation_id, 15s)->state == sdk::OperationState::Succeeded);
+
+        {
+            std::unique_lock lock(sync_mu);
+            REQUIRE(sync_cv.wait_for(lock, 15s, [&] { return snapshot_reached; }));
+        }
+
+        sdk::Result<void> close_result;
+        std::thread closer([&] {
+            {
+                std::lock_guard lock(sync_mu);
+                close_dispatched = true;
+            }
+            sync_cv.notify_all();
+            close_result = raw_session->Close();
+        });
+        closer.join();
+        hooks.SetCommitWrite({});
+        REQUIRE(close_result.has_value());
+
+        const auto post_close = (*session)->GetMemoryLearning(rc->operation_id);
+        REQUIRE(post_close.has_value());
+        CHECK(post_close->stage == LearningStage::Cancelled);
+        REQUIRE(post_close->auto_writes.size() == 1);
+        CHECK(post_close->auto_writes[0].commit_state == "not_started");
+        CHECK(post_close->auto_writes[0].queue_stage == "queued");
+        CHECK(post_close->auto_writes[0].worker_stage == "cancelled");
+        CHECK_FALSE(fs::exists(MemoryDir(*session) / "preferences" / "project-build-convention.md"));
+
+        REQUIRE((*runtime)->Shutdown().has_value());
+    }
+
+    PrintPathMarker("auto-close-races");
 }

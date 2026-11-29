@@ -187,11 +187,11 @@ struct SessionOptions {
     // Requires explicit builtin_tools selection of web_search and a credential.
     // Fresh on every opening, including resume; never saved in session plans.
     std::optional<web_search::v1::Options> web_search;
-    // Automatic memory learning (Slice 1 supports Off and Review; Auto is
-    // explicitly rejected). Omitted defaults to Off on new Sessions, and inherits
-    // the frozen plan on resume; explicit resume options must match. When
-    // Review is active, provide exclusively one of memory_learning_backend or
-    // memory_learning_connection (never borrows the main Session Backend).
+    // Automatic memory learning (Off, Review, or Auto). Omitted defaults to Off
+    // on new Sessions, and inherits the frozen plan on resume; explicit resume
+    // options must match. When Review or Auto is active, provide exclusively one
+    // of memory_learning_backend or memory_learning_connection (never borrows
+    // the main Session Backend).
     std::optional<memory::v1::LearningOptions> memory_learning;
     std::unique_ptr<Backend> memory_learning_backend;
     std::optional<Connection> memory_learning_connection;
@@ -284,6 +284,27 @@ public:
     Result<std::vector<memory::v1::SaveReport>> GetMemorySaves(const std::string& operation_id) const;
     Result<memory::v1::LearningSnapshot> DescribeMemoryLearning() const;
     Result<memory::v1::LearningReport> GetMemoryLearning(const std::string& operation_id) const;
+
+    // Candidate review-box queries bound to this Session's admitted workspace and
+    // active learning plan; remain readable as pure owned values after Close.
+    Result<std::vector<memory::v1::LearningCandidate>> ListMemoryCandidates() const;
+    Result<memory::v1::LearningCandidate> GetMemoryCandidate(const std::string& candidate_id) const;
+    // Candidate mutators bound to this Session's admitted workspace and active
+    // learning plan; reject after Close with sdk.session.closed.
+    Result<memory::v1::LearningCandidate> EditMemoryCandidate(
+        const std::string& candidate_id,
+        const std::string& title,
+        const std::string& content);
+    Result<void> RejectMemoryCandidate(
+        const std::string& candidate_id,
+        const std::string& reason = {});
+    Result<memory::v1::CandidateAcceptReport> AcceptMemoryCandidate(const std::string& candidate_id);
+    // Pure owned accept receipts for this Session, including after Close and OpenSession recovery.
+    Result<std::vector<memory::v1::CandidateAcceptReport>> GetAcceptedMemoryCandidates() const;
+    // Revokes live Auto memory writeback admission for this Session without
+    // modifying the frozen opening plan; queued-before-commit items re-checked
+    // after revocation record admission_stage = "revoked" and never commit.
+    Result<void> RevokeAutoMemoryLearning(const std::string& reason = {});
     // Rejects new work, cancels/wakes pending work, joins worker, then closes files.
     // Cooperative custom tools/backends MUST return after cancellation; Close waits
     // for them and never destroys live borrowed state or pretends a timeout stopped it.
