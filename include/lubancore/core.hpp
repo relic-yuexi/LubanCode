@@ -50,39 +50,6 @@ struct ModelRequest {
     // provider-specific effort names are forwarded without a whitelist.
     std::string reasoning_effort;
 };
-struct Usage {
-    std::int64_t input_tokens = 0;
-    std::int64_t output_tokens = 0;
-    std::int64_t cache_read_tokens = 0;
-    std::int64_t cache_creation_tokens = 0;
-    std::int64_t output_reasoning_tokens = 0;
-};
-struct UsageSummary {
-    Usage total;
-    ::lubancore::usage::v1::Coverage coverage;
-};
-inline constexpr std::size_t kMaxUsageAttempts = 1024;
-struct UsageAttempt {
-    Usage usage;
-    std::string trajectory_request_id, provider_response_id, model;
-    std::string step_id, turn_id, purpose;
-    int cache_epoch = 0;
-    bool subordinate = false, incomplete = false;
-    bool reported_by_provider = false;
-    std::optional<::lubancore::usage::v1::Observation> observation;
-    std::string source_session_id, source_run_id;
-};
-struct OperationUsage {
-    // Separate direct and forwarded subordinate observations; never charge a
-    // child's forwarded totals to the direct request count. Samples are reports,
-    // not a claim about hidden provider retries or durable failed-attempt ACK.
-    UsageSummary direct;
-    UsageSummary subordinate;
-    // A complete list covers these admitted observations, not hidden network
-    // retries or a durable failed-attempt ACK. Legacy summaries remain unknown.
-    std::vector<UsageAttempt> attempts;
-    bool attempts_complete = false;
-};
 struct ModelReply {
     std::string text;
     std::vector<ToolCall> tool_calls;
@@ -220,6 +187,14 @@ struct SessionOptions {
     // Requires explicit builtin_tools selection of web_search and a credential.
     // Fresh on every opening, including resume; never saved in session plans.
     std::optional<web_search::v1::Options> web_search;
+    // Automatic memory learning (Off, Review, or Auto). Omitted defaults to Off
+    // on new Sessions, and inherits the frozen plan on resume; explicit resume
+    // options must match. When Review or Auto is active, provide exclusively one
+    // of memory_learning_backend or memory_learning_connection (never borrows
+    // the main Session Backend).
+    std::optional<memory::v1::LearningOptions> memory_learning;
+    std::unique_ptr<Backend> memory_learning_backend;
+    std::optional<Connection> memory_learning_connection;
 };
 // operation_id is Session scoped; external callers address (session_id, operation_id).
 struct Receipt { std::string operation_id; std::string input_id; bool duplicate = false; };
@@ -307,6 +282,29 @@ public:
     Result<lua::v1::Snapshot> DescribeLua() const;
     // Pure owned values after operation completion, including after Close.
     Result<std::vector<memory::v1::SaveReport>> GetMemorySaves(const std::string& operation_id) const;
+    Result<memory::v1::LearningSnapshot> DescribeMemoryLearning() const;
+    Result<memory::v1::LearningReport> GetMemoryLearning(const std::string& operation_id) const;
+
+    // Candidate review-box queries bound to this Session's admitted workspace and
+    // active learning plan; remain readable as pure owned values after Close.
+    Result<std::vector<memory::v1::LearningCandidate>> ListMemoryCandidates() const;
+    Result<memory::v1::LearningCandidate> GetMemoryCandidate(const std::string& candidate_id) const;
+    // Candidate mutators bound to this Session's admitted workspace and active
+    // learning plan; reject after Close with sdk.session.closed.
+    Result<memory::v1::LearningCandidate> EditMemoryCandidate(
+        const std::string& candidate_id,
+        const std::string& title,
+        const std::string& content);
+    Result<void> RejectMemoryCandidate(
+        const std::string& candidate_id,
+        const std::string& reason = {});
+    Result<memory::v1::CandidateAcceptReport> AcceptMemoryCandidate(const std::string& candidate_id);
+    // Pure owned accept receipts for this Session, including after Close and OpenSession recovery.
+    Result<std::vector<memory::v1::CandidateAcceptReport>> GetAcceptedMemoryCandidates() const;
+    // Revokes live Auto memory writeback admission for this Session without
+    // modifying the frozen opening plan; queued-before-commit items re-checked
+    // after revocation record admission_stage = "revoked" and never commit.
+    Result<void> RevokeAutoMemoryLearning(const std::string& reason = {});
     // Rejects new work, cancels/wakes pending work, joins worker, then closes files.
     // Cooperative custom tools/backends MUST return after cancellation; Close waits
     // for them and never destroys live borrowed state or pretends a timeout stopped it.

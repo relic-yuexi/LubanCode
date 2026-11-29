@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #include "agent/agent.hpp"
 #include "mcp/mcp_tool.hpp"
@@ -48,6 +49,7 @@
 #include "sdk/memory_blobs.hpp"
 #include "sdk/named_results.hpp"
 #include "sdk/memory_write.hpp"
+#include "sdk/memory_learning.hpp"
 #include "sdk/lua.hpp"
 #include "sdk/operation_ledger.hpp"
 #include "sdk/prepare_journal.hpp"
@@ -293,6 +295,8 @@ struct Session::Impl final : rt::InteractionBroker {
     std::map<std::string, Result<memory::v1::RecallReport>> memory_reports;
     std::shared_ptr<detail::SessionMemoryWrite> memory_write_module;
     memory::v1::WriteSnapshot memory_write_snapshot;
+    std::shared_ptr<detail::SessionMemoryLearning> memory_learning_module;
+    memory::v1::LearningSnapshot memory_learning_snapshot;
     lua::v1::Snapshot lua_snapshot;
     std::map<std::string, Result<std::vector<memory::v1::SaveReport>>> memory_saves;
     bool memory_write_indeterminate = false; // protected by mutex after publication
@@ -317,6 +321,7 @@ struct Session::Impl final : rt::InteractionBroker {
     bool closing = false;
     bool closed = false;
     std::size_t close_signals_inflight = 0;
+    std::size_t candidate_ops_inflight = 0;
     bool broken = false;
     std::optional<Error> close_error;
     std::shared_ptr<CloseErrors> close_errors;
@@ -461,16 +466,24 @@ struct Session::Impl final : rt::InteractionBroker {
         // later identity/ledger/Agent failures can likewise release the candidate
         // resources before the SDK-owned inline tool callback sources retire.
         std::shared_ptr<Backend> initialization_backend;
+        bool init_committed = false;
         struct SourceScope {
             SessionOptions& options;
+            std::shared_ptr<detail::SessionMemoryLearning>& learning;
+            bool& committed;
             ~SourceScope() {
                 // Other initialization locals retire first, under the same TLS
                 // lifecycle guard. Clear the actual sources before the backend
                 // anchor declared above, including std::function SBO copies.
                 options.custom_tools.clear();
                 options.extensions.clear();
+                if (!committed) {
+                    if (learning) learning->ReleaseBackend();
+                    learning.reset();
+                    options.memory_learning_backend.reset();
+                }
             }
-        } source_scope{options};
+        } source_scope{options, memory_learning_module, init_committed};
         initialization_backend = detail::OwnBackend(options.backend);
 #if defined(LUBANCORE_PRIVATE_OPENING_TEST_HOOKS)
         detail::testing::ObserveBackendOwner(initialization_backend);
@@ -508,6 +521,11 @@ struct Session::Impl final : rt::InteractionBroker {
             lubancode::tools::Utf8ToPath(roots.data_root), *identity, options.resume_session_id);
         if (!write_candidate) return std::unexpected(write_candidate.error());
         memory_write_module = std::move(*write_candidate);
+        auto learning_candidate = detail::SessionMemoryLearning::Prepare(
+            options.memory_learning, options.memory_learning_backend, options.memory_learning_connection,
+            lubancode::tools::Utf8ToPath(roots.data_root), *identity, options.resume_session_id);
+        if (!learning_candidate) return std::unexpected(learning_candidate.error());
+        memory_learning_module = std::move(*learning_candidate);
         auto lua_module = detail::SessionLua::Prepare(options.lua,
             lubancode::tools::Utf8ToPath(roots.data_root), identity->workspace_key,
             options.resume_session_id, prepare_journal);
@@ -696,12 +714,14 @@ struct Session::Impl final : rt::InteractionBroker {
         auto skills_opening = (*skill_module)->OpeningParticipant();
         auto memory_opening = memory_module->OpeningParticipant();
         auto write_opening = memory_write_module->OpeningParticipant();
+        auto learning_opening = memory_learning_module->OpeningParticipant();
         auto child_opening = (*child_plan)->OpeningParticipant();
         auto lua_opening = (*lua_module)->OpeningParticipant();
         auto action_gate = (*action_opening)->OpeningParticipant();
         auto jobs_opening = (*job_plan)->OpeningParticipant();
         launch.v3_opening_participant = [skills_opening = std::move(skills_opening), memory_opening = std::move(memory_opening),
-                                       write_opening = std::move(write_opening), child_opening = std::move(child_opening),
+                                       write_opening = std::move(write_opening), learning_opening = std::move(learning_opening),
+                                       child_opening = std::move(child_opening),
                                        lua_opening = std::move(lua_opening), action_gate = std::move(action_gate),
                                        jobs_opening = std::move(jobs_opening), recovery_limits,
                                        children_enabled = (*child_plan)->enabled()]
@@ -720,11 +740,13 @@ struct Session::Impl final : rt::InteractionBroker {
                 if (!memory) return std::unexpected(memory.error());
                 auto writes = write_opening(context);
                 if (!writes) return std::unexpected(writes.error());
+                auto learnings = learning_opening(context);
+                if (!learnings) return std::unexpected(learnings.error());
                 auto children = child_opening(context);
                 if (!children) return std::unexpected(children.error());
                 auto scripts = lua_opening(context);
                 if (!scripts) return std::unexpected(scripts.error());
-                for (const auto* part : {&*memory, &*writes, &*children, &*scripts, &*actions, &*jobs}) if (part->contains("hostBindings")) {
+                for (const auto* part : {&*memory, &*writes, &*learnings, &*children, &*scripts, &*actions, &*jobs}) if (part->contains("hostBindings")) {
                     if (!skills->contains("hostBindings")) (*skills)["hostBindings"] = Json::object();
                     for (auto it = (*part)["hostBindings"].begin(); it != (*part)["hostBindings"].end(); ++it)
                         (*skills)["hostBindings"][it.key()] = it.value();
@@ -741,6 +763,7 @@ struct Session::Impl final : rt::InteractionBroker {
             service->launch_error().find("sdk.skill.") != std::string::npos ? "sdk.skill.open_failed" :
             service->launch_error().find("sdk.memory.") != std::string::npos ? "sdk.memory.open_failed" :
             service->launch_error().find("sdk.memory_write.") != std::string::npos ? "sdk.memory_write.open_failed" :
+            service->launch_error().find("sdk.memory_learning.") != std::string::npos ? "sdk.memory_learning.open_failed" :
             service->launch_error().find("sdk.subagent.") != std::string::npos ? "sdk.subagent.open_failed" :
             service->launch_error().find("sdk.action.") != std::string::npos ? "sdk.action.open_failed" :
             service->launch_error().find("sdk.lua.") != std::string::npos ? "sdk.lua.open_failed" :
@@ -752,6 +775,7 @@ struct Session::Impl final : rt::InteractionBroker {
         if (!named_result_reader) return std::unexpected(Failure("sdk.result.owner_missing"));
         memory_snapshot = memory_module->Describe();
         memory_write_snapshot = memory_write_module->Describe();
+        memory_learning_snapshot = memory_learning_module->Describe();
         lua_snapshot = (*lua_module)->Describe();
         if (!options.resume_session_id.empty() && session_id != options.resume_session_id) {
             return std::unexpected(Failure("sdk.resume.identity_changed"));
@@ -831,6 +855,7 @@ struct Session::Impl final : rt::InteractionBroker {
         extensions = module_ptr;
         subagent_module = child_module_ptr;
         skills_snapshot = (*skill_module)->Describe();
+        init_committed = true;
         return {};
     }
 
@@ -1006,6 +1031,13 @@ struct Session::Impl final : rt::InteractionBroker {
                 if (!children && operation.result_persisted) return std::unexpected(children.error());
             }
             subagent_reports.insert_or_assign(id, std::move(children));
+            if (memory_learning_module) {
+                auto loaded_learning = memory_learning_module->LoadOperationReport(
+                    id, operation, ledger ? &*ledger : nullptr, operation.result_persisted);
+                if (!loaded_learning && operation.result_persisted) {
+                    return std::unexpected(loaded_learning.error());
+                }
+            }
         }
         return {};
     }
@@ -1076,7 +1108,8 @@ struct Session::Impl final : rt::InteractionBroker {
         return true;
     }
 
-    const Operation& Complete(Operation candidate, const std::vector<std::string>& refs, bool usage_reported, bool ledger_ok = true) {
+    const Operation& Complete(Operation candidate, const std::vector<std::string>& refs, bool usage_reported, bool ledger_ok = true,
+        std::optional<detail::SessionMemoryLearning::PreparedDispatch> learning_dispatch = std::nullopt) {
 #if defined(LUBANCORE_PRIVATE_OPENING_TEST_HOOKS)
         detail::testing::SetAllocationPhase(detail::testing::AllocationPhase::Completion);
 #endif
@@ -1241,6 +1274,13 @@ struct Session::Impl final : rt::InteractionBroker {
         // Freeze identities before making the terminal operation visible. Readers
         // use this snapshot, so another turn may append V3 without a read race.
         CacheToolResults(operation, ledger_ok && recorded, verified_memory ? &*verified_memory : nullptr);
+        if (memory_learning_module) {
+            if (learning_dispatch) {
+                memory_learning_module->SettleOrStartOperation(operation, std::move(*learning_dispatch), *service->trajectory());
+            } else {
+                memory_learning_module->PopulateNotAttempted(operation.operation_id, operation.turn_id);
+            }
+        }
         {
             std::lock_guard lock(mutex);
             operations[operation.operation_id] = operation;
@@ -1666,6 +1706,33 @@ struct Session::Impl final : rt::InteractionBroker {
             named_uncertain ? kNamedPublicationUnconfirmed : "sdk.side_effect.indeterminate";
         if (effect_uncertain && outcome && !outcome->side_effect_error.empty()) uncertain_error += ": " + outcome->side_effect_error;
         else if (!action_receipt_error.empty()) uncertain_error += ": " + action_receipt_error;
+        std::optional<detail::SessionMemoryLearning::PreparedDispatch> learning_dispatch;
+        if (memory_learning_module && memory_learning_snapshot.mode != memory::v1::LearningMode::Off) {
+            const bool limit_reached = outcome && (outcome->hit_step_limit || outcome->hit_time_budget || outcome->hit_token_budget || outcome->hit_turn_limit);
+            detail::SessionMemoryLearning::TurnMaterials materials;
+            materials.operation_id = input.operation_id;
+            materials.turn_id = operation.turn_id;
+            materials.turn_succeeded = outcome.has_value() && !uncertain && !turn_cancelled && !limit_reached;
+            materials.turn_mutated = memory_write_module && memory_write_module->HasCommittedForOperation(input.operation_id);
+            materials.user_text = pre.prompt;
+            const auto& live_history = agent.history();
+            for (std::size_t idx = history_before; idx < live_history.size(); ++idx) {
+                const auto& msg = live_history[idx];
+                materials.turn_messages.push_back(msg);
+                for (const auto& blk : msg.content) {
+                    if (msg.role == api::Role::Assistant) {
+                        if (const auto* txt = std::get_if<api::TextBlock>(&blk)) materials.assistant_text += txt->text + "\n";
+                    }
+                    if (const auto* use = std::get_if<api::ToolUseBlock>(&blk)) {
+                        materials.tool_names.push_back(use->name);
+                        materials.has_tool_evidence = true;
+                    } else if (std::get_if<api::ToolResultBlock>(&blk) != nullptr) {
+                        materials.has_tool_evidence = true;
+                    }
+                }
+            }
+            learning_dispatch.emplace(memory_learning_module->PrepareTurnDispatch(materials, *service->trajectory()));
+        }
         bridge->EndTurn(outcome.has_value() && !uncertain, turn_cancelled && !uncertain,
             uncertain ? uncertain_error : outcome ? "" : outcome.error());
         if (subagent_module) subagent_module->ClearTurn();
@@ -1693,7 +1760,8 @@ struct Session::Impl final : rt::InteractionBroker {
         }
         // Durable operation final precedes its public completion notification.
         const Operation& completed = Complete(std::move(operation), refs, usage_reported,
-                                             bridge->recent_errors().empty() && context_healthy && middleware_healthy());
+                                             bridge->recent_errors().empty() && context_healthy && middleware_healthy(),
+                                             std::move(learning_dispatch));
         events.Finish(completed.state == OperationState::Succeeded ? rt::Outcome::Succeeded :
                       completed.state == OperationState::Cancelled ? rt::Outcome::Cancelled : rt::Outcome::Failed,
                       completed.error);
@@ -1715,11 +1783,14 @@ struct Session::Impl final : rt::InteractionBroker {
             bool skip = false;
             {
                 std::unique_lock lock(mutex);
-                const auto ready = [&] { return closing || broken || memory_write_indeterminate || NamedPublicationUnconfirmed() ||
+                const auto ready = [&] { return closing || broken || memory_write_indeterminate ||
+                    (memory_learning_module && memory_learning_module->HasIndeterminate()) || NamedPublicationUnconfirmed() ||
                     (command_jobs && command_jobs->indeterminate()) || service->pending_input_count() > 0; };
                 if (command_jobs && command_jobs->HasPending()) cv.wait_for(lock, std::chrono::milliseconds(10), ready);
                 else cv.wait(lock, ready);
-                if (broken || memory_write_indeterminate || NamedPublicationUnconfirmed() || (command_jobs && command_jobs->indeterminate()) ||
+                if (broken || memory_write_indeterminate ||
+                    (memory_learning_module && memory_learning_module->HasIndeterminate()) ||
+                    NamedPublicationUnconfirmed() || (command_jobs && command_jobs->indeterminate()) ||
                     (closing && service->pending_input_count() == 0)) break;
                 if (service->pending_input_count() == 0 && command_jobs) {
                     lock.unlock(); command_jobs->PumpAndPublish(); continue;
@@ -1801,6 +1872,7 @@ struct Session::Impl final : rt::InteractionBroker {
             cv.notify_all();
         }
         if (command_jobs) command_jobs->RequestClose();
+        if (memory_learning_module) memory_learning_module->RequestClose();
         approvals.Close();
         if (event_delivery) event_delivery->BeginClose();
     }
@@ -1855,6 +1927,11 @@ struct Session::Impl final : rt::InteractionBroker {
             const auto joined = command_jobs->Finalize();
             if (!joined && !close_error) close_error = joined.error();
         }
+        if (memory_learning_module) memory_learning_module->JoinAndSettle();
+        {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return candidate_ops_inflight == 0; });
+        }
         if (service && service->runtime()) {
             const auto outcome = service->Close("sdk_close");
             if (!outcome.error_code.empty() && !close_error) close_error = Failure(outcome.error_code, outcome.message);
@@ -1896,8 +1973,10 @@ struct Session::Impl final : rt::InteractionBroker {
             // backend in options. Retire it under the same lifecycle guard,
             // after every tool/Agent, rather than during Impl member teardown.
             options.backend.reset();
+            options.memory_learning_backend.reset();
             memory_module.reset();
             memory_write_module.reset();
+            if (memory_learning_module) memory_learning_module->ReleaseBackend();
             memory_blob_factory.reset();
             named_result_factory.reset(); // Read handle retains only its Store/provider, never this Service.
         }
@@ -1966,6 +2045,175 @@ Result<std::vector<memory::v1::SaveReport>> Session::GetMemorySaves(const std::s
     if (found == impl_->memory_saves.end()) return std::unexpected(Failure("sdk.memory_write.report_not_ready"));
     return found->second;
 }
+Result<memory::v1::LearningSnapshot> Session::DescribeMemoryLearning() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->memory_learning_snapshot;
+}
+Result<memory::v1::LearningReport> Session::GetMemoryLearning(const std::string& operation_id) const {
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto operation = impl_->operations.find(operation_id);
+        if (operation == impl_->operations.end()) return std::unexpected(Failure("sdk.operation.not_found"));
+        if (!Terminal(operation->second.state)) return std::unexpected(Failure("sdk.memory_learning.report_not_ready"));
+    }
+    if (!impl_->memory_learning_module) return std::unexpected(Failure("sdk.memory_learning.report_not_ready"));
+    return impl_->memory_learning_module->GetReport(operation_id);
+}
+namespace {
+struct CandidateMutatorAdmission {
+    std::shared_ptr<detail::SessionMemoryLearning> module;
+    bool write_enabled = false;
+    std::string write_plan_sha256;
+    bool write_indeterminate = false;
+};
+struct CandidateOpGuard {
+    std::mutex* mutex = nullptr;
+    std::condition_variable* cv = nullptr;
+    std::size_t* count = nullptr;
+    CandidateOpGuard(const CandidateOpGuard&) = delete;
+    CandidateOpGuard& operator=(const CandidateOpGuard&) = delete;
+    CandidateOpGuard(CandidateOpGuard&& other) noexcept
+        : mutex(std::exchange(other.mutex, nullptr)),
+          cv(std::exchange(other.cv, nullptr)),
+          count(std::exchange(other.count, nullptr)) {}
+    CandidateOpGuard(std::mutex* m, std::condition_variable* c, std::size_t* n)
+        : mutex(m), cv(c), count(n) {}
+    ~CandidateOpGuard() {
+        if (!mutex || !cv || !count) return;
+        std::lock_guard lock(*mutex);
+        --(*count);
+        cv->notify_all();
+    }
+};
+std::expected<std::pair<CandidateMutatorAdmission, CandidateOpGuard>, Error> EnterCandidateMutator(
+    std::mutex& mutex,
+    std::condition_variable& cv,
+    std::size_t& inflight,
+    bool closing,
+    bool closed,
+    const std::shared_ptr<std::atomic<bool>>& runtime_stopping,
+    const std::shared_ptr<detail::SessionMemoryLearning>& learning_module,
+    const memory::v1::LearningSnapshot& learning_snapshot,
+    const memory::v1::WriteSnapshot& write_snapshot,
+    bool write_indeterminate) {
+    std::lock_guard lock(mutex);
+    if (closing || closed || (runtime_stopping && runtime_stopping->load())) {
+        return std::unexpected(Failure("sdk.session.closed"));
+    }
+    if (!learning_module || learning_snapshot.mode == memory::v1::LearningMode::Off) {
+        return std::unexpected(Failure("sdk.memory_learning.disabled"));
+    }
+    ++inflight;
+    return std::pair<CandidateMutatorAdmission, CandidateOpGuard>{
+        CandidateMutatorAdmission{
+            learning_module,
+            write_snapshot.enabled,
+            write_snapshot.plan_sha256,
+            write_indeterminate,
+        },
+        CandidateOpGuard{&mutex, &cv, &inflight},
+    };
+}
+} // namespace
+
+Result<std::vector<memory::v1::LearningCandidate>> Session::ListMemoryCandidates() const {
+    std::shared_ptr<detail::SessionMemoryLearning> module;
+    {
+        std::lock_guard lock(impl_->mutex);
+        module = impl_->memory_learning_module;
+    }
+    if (!module) return std::unexpected(Failure("sdk.memory_learning.disabled"));
+    return module->ListCandidates();
+}
+
+Result<memory::v1::LearningCandidate> Session::GetMemoryCandidate(const std::string& candidate_id) const {
+    std::shared_ptr<detail::SessionMemoryLearning> module;
+    {
+        std::lock_guard lock(impl_->mutex);
+        module = impl_->memory_learning_module;
+    }
+    if (!module) return std::unexpected(Failure("sdk.memory_learning.disabled"));
+    return module->GetCandidate(candidate_id);
+}
+
+Result<memory::v1::LearningCandidate> Session::EditMemoryCandidate(
+    const std::string& candidate_id,
+    const std::string& title,
+    const std::string& content) {
+    auto entered = EnterCandidateMutator(
+        impl_->mutex,
+        impl_->cv,
+        impl_->candidate_ops_inflight,
+        impl_->closing,
+        impl_->closed,
+        impl_->runtime_stopping,
+        impl_->memory_learning_module,
+        impl_->memory_learning_snapshot,
+        impl_->memory_write_snapshot,
+        impl_->memory_write_indeterminate);
+    if (!entered) return std::unexpected(entered.error());
+    return entered->first.module->EditCandidate(candidate_id, title, content);
+}
+
+Result<void> Session::RejectMemoryCandidate(
+    const std::string& candidate_id,
+    const std::string& reason) {
+    auto entered = EnterCandidateMutator(
+        impl_->mutex,
+        impl_->cv,
+        impl_->candidate_ops_inflight,
+        impl_->closing,
+        impl_->closed,
+        impl_->runtime_stopping,
+        impl_->memory_learning_module,
+        impl_->memory_learning_snapshot,
+        impl_->memory_write_snapshot,
+        impl_->memory_write_indeterminate);
+    if (!entered) return std::unexpected(entered.error());
+    return entered->first.module->RejectCandidate(candidate_id, reason);
+}
+
+Result<memory::v1::CandidateAcceptReport> Session::AcceptMemoryCandidate(const std::string& candidate_id) {
+    auto entered = EnterCandidateMutator(
+        impl_->mutex,
+        impl_->cv,
+        impl_->candidate_ops_inflight,
+        impl_->closing,
+        impl_->closed,
+        impl_->runtime_stopping,
+        impl_->memory_learning_module,
+        impl_->memory_learning_snapshot,
+        impl_->memory_write_snapshot,
+        impl_->memory_write_indeterminate);
+    if (!entered) return std::unexpected(entered.error());
+    return entered->first.module->AcceptCandidate(
+        candidate_id,
+        entered->first.write_enabled,
+        entered->first.write_plan_sha256,
+        entered->first.write_indeterminate);
+}
+
+Result<std::vector<memory::v1::CandidateAcceptReport>> Session::GetAcceptedMemoryCandidates() const {
+    std::shared_ptr<detail::SessionMemoryLearning> module;
+    {
+        std::lock_guard lock(impl_->mutex);
+        module = impl_->memory_learning_module;
+    }
+    if (!module) return std::vector<memory::v1::CandidateAcceptReport>{};
+    return module->GetAcceptedCandidates();
+}
+Result<void> Session::RevokeAutoMemoryLearning(const std::string& reason) {
+    std::shared_ptr<detail::SessionMemoryLearning> module;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->closing || impl_->closed || impl_->runtime_stopping->load()) {
+            return std::unexpected(Failure("sdk.session.closed"));
+        }
+        module = impl_->memory_learning_module;
+    }
+    if (!module) return std::unexpected(Failure("sdk.memory_learning.disabled"));
+    return module->RevokeAutoWrite(reason);
+}
 Result<Receipt> Session::Submit(std::string key, std::string text) {
     if (key.empty()) return std::unexpected(Failure("sdk.operation.key_required"));
     if (!lubancode::platform::IsValidUtf8(key) || !lubancode::platform::IsValidUtf8(text)) {
@@ -1976,6 +2224,10 @@ Result<Receipt> Session::Submit(std::string key, std::string text) {
     if (impl_->NamedPublicationUnconfirmed()) return std::unexpected(Failure(kNamedPublicationUnconfirmed));
     if (impl_->memory_write_indeterminate) return std::unexpected(Failure("sdk.memory_write.indeterminate",
         "A previous project write needs explicit inspection; this Session cannot continue automatically"));
+    if (impl_->memory_learning_module && impl_->memory_learning_module->HasIndeterminate()) {
+        return std::unexpected(Failure("sdk.memory_learning.indeterminate",
+            "A previous memory learning write needs explicit inspection; this Session cannot continue automatically"));
+    }
     if (impl_->broken) return std::unexpected(Failure("sdk.storage.broken"));
     if (impl_->command_jobs && impl_->command_jobs->indeterminate())
         return std::unexpected(Failure("sdk.job.indeterminate"));
@@ -2033,6 +2285,7 @@ Result<void> Session::Cancel(std::string id) {
         impl_->CancelApprovals();
     }
     if (impl_->command_jobs) impl_->command_jobs->StopParent(id, "parent_cancelled");
+    if (impl_->memory_learning_module) impl_->memory_learning_module->CancelOperation(id);
     return {};
 }
 Result<std::vector<jobs::v1::JobView>> Session::ListJobs(std::optional<std::string> parent) const {

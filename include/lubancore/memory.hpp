@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 
+#include <lubancore/usage.hpp>
+
 namespace lubancore::memory::v1 {
 
 // Trusted local project recall only. No learning, writes or background workers.
@@ -72,6 +74,8 @@ struct SaveStage {
     std::string outcome; // not_committed | visible | unconfirmed | durable
     bool operator==(const SaveStage&) const = default;
 };
+
+using SaveStageReceipt = SaveStage;
 // Owned metadata for one actual tool action. operation_id is Session scoped.
 // request_sha256 includes the gate target/source; save_request_sha256 identifies
 // the normalized SaveRequest before its requested-event reference exists.
@@ -99,6 +103,123 @@ struct SaveReport {
     bool duplicate = false;
     std::string error_code;
     std::string error;
+};
+
+// Automatic memory learning owner (Off, Review, or Auto durable writeback).
+enum class LearningMode { Off, Review, Auto };
+struct LearningOptions {
+    LearningMode mode = LearningMode::Off;
+    std::string model;
+    std::string reasoning_effort;
+    int timeout_secs = 45;
+    std::size_t max_candidates = 3;
+    std::size_t max_transcript_bytes = 8192;
+    bool auto_write_enabled = true;
+    bool operator==(const LearningOptions&) const = default;
+};
+struct LearningSnapshot {
+    LearningMode mode = LearningMode::Off;
+    std::string session_id;
+    std::string workspace_key;
+    std::string memory_directory;
+    std::string model;
+    std::string reasoning_effort;
+    int timeout_secs = 45;
+    std::size_t max_candidates = 3;
+    std::size_t max_transcript_bytes = 8192;
+    bool auto_write_enabled = true;
+    std::string plan_sha256;
+};
+enum class LearningStage {
+    NotAttempted,
+    Skipped,
+    BusyDropped,
+    StartFailed,
+    Running,
+    Failed,
+    Cancelled,
+    Completed,
+    Indeterminate,
+};
+struct LearningWriteAttempt {
+    std::string commit_key;
+    std::string source_event_ref;
+    std::string save_request_sha256;
+    std::string request_sha256;
+    std::string queue_stage = "not_queued";      // not_queued | queued | completed | cancelled | failed | indeterminate
+    std::string worker_stage = "not_started";    // not_started | running | finished | cancelled | failed | indeterminate
+    std::string admission_stage = "not_checked"; // not_checked | admitted | denied | revoked | indeterminate
+    std::string commit_state = "not_started";    // not_started | committed | indeterminate
+    std::string fallback_candidate_id;
+    std::string memory_id;
+    std::string memory_path;
+    std::string content_sha256;
+    std::string committed_at;
+    std::vector<SaveStageReceipt> stages;
+    bool duplicate = false;
+    std::string error_code;
+    std::string error;
+    bool operator==(const LearningWriteAttempt&) const = default;
+};
+
+// Owned per-operation automatic learning receipt. Retained as pure values after Close.
+// turn_id names the triggering main turn; learning_turn_id names the bypass turn when called.
+struct LearningReport {
+    LearningMode mode = LearningMode::Off;
+    std::string session_id;
+    std::string operation_id;
+    std::string turn_id;
+    std::string learning_turn_id;
+    std::string workspace_key;
+    std::string plan_sha256;
+    LearningStage stage = LearningStage::NotAttempted;
+    std::string skip_reason;
+    std::string task_type;
+    std::string model;
+    std::vector<std::string> candidate_ids;
+    std::vector<std::string> retrieval_hints;
+    std::vector<LearningWriteAttempt> auto_writes;
+    std::string error_code;
+    std::string error;
+    OperationUsage usage;
+    bool model_called = false;
+};
+
+struct LearningCandidate {
+    std::string id;
+    std::string kind; // fact | preference | feedback
+    std::string title;
+    std::string summary;
+    std::string content;
+    std::vector<std::string> keywords;
+    std::vector<std::string> paths;
+    std::string confidence;
+    std::string task_type;
+    std::string created_at;
+    std::string occurred_at;
+    bool operator==(const LearningCandidate&) const = default;
+};
+
+struct CandidateAcceptReport {
+    std::string session_id;
+    std::string candidate_id;
+    std::string workspace_key;
+    std::string learning_plan_sha256;
+    std::string write_plan_sha256;
+    std::string commit_key;
+    std::string source_event_ref;
+    std::string save_request_sha256;
+    std::string request_sha256;
+    std::string state = "not_started"; // not_started | committed | indeterminate
+    std::string memory_id;
+    std::string memory_path;
+    std::string content_sha256;
+    std::string committed_at;
+    std::vector<SaveStageReceipt> stages;
+    bool duplicate = false;
+    std::string error_code;
+    std::string error;
+    bool operator==(const CandidateAcceptReport&) const = default;
 };
 
 } // namespace lubancore::memory::v1
