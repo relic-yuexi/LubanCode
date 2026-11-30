@@ -1,0 +1,420 @@
+{
+  "version": "0.26.282",
+  "docs": [
+    {
+      "path": "README.md",
+      "title": "LubanCode 文档",
+      "section": "overview"
+    },
+    {
+      "path": "getting-started/quickstart.md",
+      "title": "三分钟跑完第一场任务",
+      "section": "getting-started"
+    },
+    {
+      "path": "getting-started/troubleshooting.md",
+      "title": "排错手册",
+      "section": "getting-started"
+    },
+    {
+      "path": "getting-started/why-lubancode.md",
+      "title": "为什么是 LubanCode",
+      "section": "getting-started"
+    },
+    {
+      "path": "features/README.md",
+      "title": "功能目录",
+      "section": "features"
+    },
+    {
+      "path": "features/app-server/README.md",
+      "title": "app-server:无界面后台协议",
+      "section": "features"
+    },
+    {
+      "path": "features/assistant-web/README.md",
+      "title": "常驻助理 Web 主界面(W0/W1/W2/W3/W4)",
+      "section": "features"
+    },
+    {
+      "path": "features/context/compaction.md",
+      "title": "上下文压缩机制",
+      "section": "features"
+    },
+    {
+      "path": "features/evolution/README.md",
+      "title": "自进化闭环（Evolution）",
+      "section": "features"
+    },
+    {
+      "path": "features/extensions/README.md",
+      "title": "扩展 LubanCode",
+      "section": "features"
+    },
+    {
+      "path": "features/hooks/README.md",
+      "title": "Lua Hook(中间件体系)",
+      "section": "features"
+    },
+    {
+      "path": "features/hooks/hook-points.md",
+      "title": "挂点手册",
+      "section": "features"
+    },
+    {
+      "path": "features/hooks/host-api.md",
+      "title": "Host API 手册(Lua 侧 luban.*)",
+      "section": "features"
+    },
+    {
+      "path": "features/hooks/middleware-config.md",
+      "title": "中间件配置手册",
+      "section": "features"
+    },
+    {
+      "path": "features/extensions/hooks.md",
+      "title": "Hooks:生命周期与信任协议",
+      "section": "features"
+    },
+    {
+      "path": "features/project-instructions/README.md",
+      "title": "项目指令",
+      "section": "features"
+    },
+    {
+      "path": "features/providers/catalog.md",
+      "title": "Provider 目录",
+      "section": "features"
+    },
+    {
+      "path": "features/providers/vllm.md",
+      "title": "vLLM 兼容手册（本地端点）",
+      "section": "features"
+    },
+    {
+      "path": "features/sessions/README.md",
+      "title": "会话、上下文与存档",
+      "section": "features"
+    },
+    {
+      "path": "features/terminal/README.md",
+      "title": "终端交互",
+      "section": "features"
+    },
+    {
+      "path": "features/tools/ptc.md",
+      "title": "PTC:Programmatic Tool Calling(程序化工具调用)",
+      "section": "features"
+    },
+    {
+      "path": "features/workflows/README.md",
+      "title": "Workflow",
+      "section": "features"
+    },
+    {
+      "path": "features/workflows/designing-workflows.md",
+      "title": "Workflow 设计指南",
+      "section": "features"
+    },
+    {
+      "path": "reference/README.md",
+      "title": "参考手册",
+      "section": "reference"
+    },
+    {
+      "path": "reference/agents.md",
+      "title": "Agent 与 Prompt Profile 契约",
+      "section": "reference"
+    },
+    {
+      "path": "reference/commands.md",
+      "title": "命令与按键参考",
+      "section": "reference"
+    },
+    {
+      "path": "reference/configuration.md",
+      "title": "LubanCode 配置",
+      "section": "reference"
+    },
+    {
+      "path": "reference/feature-index.md",
+      "title": "功能全览",
+      "section": "reference"
+    },
+    {
+      "path": "reference/packages.md",
+      "title": "Package 与组件挂载",
+      "section": "reference"
+    },
+    {
+      "path": "reference/browser-runtime.md",
+      "title": "BrowserRuntime 与内嵌浏览器边界",
+      "section": "reference"
+    },
+    {
+      "path": "reference/app-server-external-client.md",
+      "title": "app-server 外部客户端固定版本兼容记录",
+      "section": "reference"
+    },
+    {
+      "path": "reference/capability-contract.md",
+      "title": "能力裁剪与工具扩展冻结合同",
+      "section": "reference"
+    },
+    {
+      "path": "reference/tools.md",
+      "title": "工具参考",
+      "section": "reference"
+    },
+    {
+      "path": "reference/workflow-schema.md",
+      "title": "Workflow Schema 参考",
+      "section": "reference"
+    },
+    {
+      "path": "architecture/README.md",
+      "title": "LubanCode 架构",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/agent-loop/reliability.md",
+      "title": "Agent Loop、重试与恢复深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/README.md",
+      "title": "渠道接入架构：ChannelPlugin 与 Channel Runtime",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/bridge-protocol.md",
+      "title": "Channel Bridge v1 冻结",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/channel-manifest.md",
+      "title": "channel.yaml schema 1 冻结",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/configuration.md",
+      "title": "配置层级冻结：项目只能收窄",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/message-contracts.md",
+      "title": "消息合同冻结：ChannelInboundEvent、ReplyAction、MessageProvenance",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/channels/security.md",
+      "title": "渠道威胁模型与数据保留",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/context/compaction.md",
+      "title": "Context 压缩算法深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/context/v3-action-summary.md",
+      "title": "新 action 整批预算与摘要",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/context/v3-capacity-recovery.md",
+      "title": "v3 容量恢复：新 action 结果与旧 step 摘要",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/extensions/plugin-runtime.md",
+      "title": "进程内插件系统深挖：Lua 与 C ABI",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/extensions/tool-extension.md",
+      "title": "工具协议与扩展运行时深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/hooks-flow.md",
+      "title": "Hooks 运行流程",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/memory/context.md",
+      "title": "上下文、长文本与记忆深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/memory/design.md",
+      "title": "项目记忆",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/memory/flow.md",
+      "title": "项目记忆系统流程",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/providers/schema.md",
+      "title": "模型、Provider 与 JSON Schema 深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/query-data-flow.md",
+      "title": "一条 Query 怎样走完一个 Turn",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/sandbox-platform-design.md",
+      "title": "LubanCode 沙箱平台接入设计",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/session-orchestration.md",
+      "title": "会话装配与控制边界",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/trajectory-v3-schema.md",
+      "title": "session 轨迹 v3 schema(冻结稿)",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/session-v3.md",
+      "title": "Session v3：当前实现与边界",
+      "section": "architecture"
+    },
+    {
+      "path": "development/v3-legacy-audit.md",
+      "title": "v3 旧设计清理清单",
+      "section": "development"
+    },
+    {
+      "path": "architecture/tool-calling-flow.md",
+      "title": "工具调用流程",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/tools/file-commands.md",
+      "title": "文件读取与命令执行深挖",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/workflow-runtime.md",
+      "title": "Workflow 运行时",
+      "section": "architecture"
+    },
+    {
+      "path": "development/README.md",
+      "title": "开发手册",
+      "section": "development"
+    },
+    {
+      "path": "development/build-and-release.md",
+      "title": "开发指南",
+      "section": "development"
+    },
+    {
+      "path": "development/documentation.md",
+      "title": "文档规范",
+      "section": "development"
+    },
+    {
+      "path": "development/encoding.md",
+      "title": "UTF-8 编码关口(字节问题防反复)",
+      "section": "development"
+    },
+    {
+      "path": "development/harness-validation.md",
+      "title": "Harness 验证记录与失败复盘",
+      "section": "development"
+    },
+    {
+      "path": "development/i18n.md",
+      "title": "界面多语言(i18n)",
+      "section": "development"
+    },
+    {
+      "path": "development/naming.md",
+      "title": "命名与计数规范",
+      "section": "development"
+    },
+    {
+      "path": "development/search-ripgrep-migration.md",
+      "title": "search 内置 Ripgrep 后端迁移:P0-1 冻结旧合同与差分语料",
+      "section": "development"
+    },
+    {
+      "path": "development/security.md",
+      "title": "安全模型",
+      "section": "development"
+    },
+    {
+      "path": "development/testing.md",
+      "title": "测试指南",
+      "section": "development"
+    },
+    {
+      "path": "development/tui_style.md",
+      "title": "TUI 排版约定:frame / 列对齐 / 键提示",
+      "section": "development"
+    },
+    {
+      "path": "development/tui-write-paths.md",
+      "title": "TUI 写屏入口清单(正文/footer/审批/Hook/异常/最终统计)",
+      "section": "development"
+    },
+    {
+      "path": "development/v3-consumer-inventory.md",
+      "title": "v3 消费者清册与测试分类(T00/T16 基线)",
+      "section": "development"
+    },
+    {
+      "path": "architecture/gateway/README.md",
+      "title": "持久 Agent Gateway：总装合同",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/gateway/contracts.md",
+      "title": "Gateway 冻结合同",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/gateway/audit-write-map.md",
+      "title": "G0 现状冻结审计与真实写盘图（2026-09-01 工作树）",
+      "section": "architecture"
+    },
+    {
+      "path": "architecture/gateway/runbook.md",
+      "title": "Gateway 服务安装与常驻运维手册(V4 runbook)",
+      "section": "architecture"
+    },
+    {
+      "path": "development/workspace-storage-v2/P0-0-contracts.md",
+      "title": "Workspace 统一存储 P0-0 冻结合同:schema、版本与错误码",
+      "section": "development"
+    },
+    {
+      "path": "development/workspace-storage-v2/P0-0-inventory.md",
+      "title": "Workspace 统一存储 P0-0 盘点:旧写口与身份钥匙对照表",
+      "section": "development"
+    },
+    {
+      "path": "development/workspace-storage-v2/scale-baseline.md",
+      "title": "Workspace 量级基线(收官验收实测)",
+      "section": "development"
+    },
+    {
+      "path": "features/telemetry/collector.md",
+      "title": "遥测与本地 Collector",
+      "section": "features"
+    },
+    {
+      "path": "features/qq-assistant.md",
+      "title": "QQ 助手：会话、工具、附件与菜单",
+      "section": "features"
+    }
+  ]
+}

@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LubanCode · Lightweight C++23 Local Coding Agent Harness</title>
+  <meta name="description" content="A lightweight local Agent Harness written in C++23. Inspect code, edit files, run guarded commands, and record replayable v3 sessions across 68+ LLM providers.">
+
+  <!-- Open Graph / Social Preview -->
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://relic-yuexi.github.io/LubanCode/">
+  <meta property="og:title" content="LubanCode · Native C++23 Local Coding Agent Harness">
+  <meta property="og:description" content="Measure first, cut second, and show the work. Provider-neutral coding agent harness for Windows, Linux, and macOS.">
+  <meta property="og:image" content="https://relic-yuexi.github.io/LubanCode/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="LubanCode · Native C++23 Local Coding Agent Harness">
+  <meta name="twitter:description" content="Inspect code, edit files, run guarded commands, and record replayable sessions with the LLM protocol and endpoint you choose.">
+  <meta name="twitter:image" content="https://relic-yuexi.github.io/LubanCode/assets/social-preview.png">
+
+  <link rel="icon" type="image/png" href="assets/lubancode-mark.png">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      var saved = params.get("lang") || localStorage.getItem("lubancode_lang");
+      var lang = saved || ((navigator.language || "").toLowerCase().indexOf("zh") === 0 ? "zh" : "en");
+      document.documentElement.setAttribute("data-lang", lang === "zh" ? "zh" : "en");
+      document.documentElement.setAttribute("lang", lang === "zh" ? "zh-CN" : "en");
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <img src="assets/lubancode-mark.png" alt="LubanCode">
+        <span>LubanCode</span>
+        <span class="brand-version">v0.26.282</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#install" class="nav-hide-mobile">
+          <span data-i18n="en">Install</span><span data-i18n="zh">安装</span>
+        </a>
+        <a href="#capabilities" class="nav-hide-mobile">
+          <span data-i18n="en">Capabilities</span><span data-i18n="zh">能力</span>
+        </a>
+        <a href="#comparison" class="nav-hide-mobile">
+          <span data-i18n="en">Comparison</span><span data-i18n="zh">同类对照</span>
+        </a>
+        <a href="docs.html">
+          <span data-i18n="en">Docs</span><span data-i18n="zh">在线文档</span>
+        </a>
+        <a href="https://github.com/relic-yuexi/LubanCode/releases" target="_blank" rel="noopener" class="nav-hide-mobile">Releases</a>
+        <a href="https://github.com/relic-yuexi/LubanCode" target="_blank" rel="noopener">GitHub</a>
+        <button type="button" class="lang-btn" id="lang-toggle" aria-label="Switch language">中文 / EN</button>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="banner-frame">
+          <img src="assets/lubancode-banner.png" alt="LubanCode banner">
+        </div>
+
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span data-i18n="en">NATIVE C++23 · WINDOWS · LINUX · MACOS · APACHE-2.0</span>
+          <span data-i18n="zh">原生 C++23 · WINDOWS · LINUX · MACOS · APACHE-2.0</span>
+        </div>
+
+        <h1 data-i18n="en">A lightweight local Agent Harness for the terminal.</h1>
+        <h1 data-i18n="zh">C++23 写成的轻量本地 Agent Harness。</h1>
+
+        <p class="hero-lead" data-i18n="en">
+          LubanCode connects the model and endpoint you choose to a native local execution harness. It inspects code, edits files with diff approval, runs commands, delegates sub-agents, calls MCP and LSP tools, and commits every turn to a replayable v3 session journal.
+        </p>
+        <p class="hero-lead" data-i18n="zh">
+          读代码，改文件，跑命令，派子代理；模型与端点都由你选。LubanCode 原生支持 Anthropic Messages、OpenAI Responses、Chat Completions 与 Gemini 四大协议，内置 68 家 Provider 预设并支持本地 vLLM 端点，每轮会话、轨迹与用量完整落盘。
+        </p>
+
+        <div class="hero-motto" data-i18n="en">
+          Named after Lu Ban, the master craftsman: measure first, cut second, and always show the work.
+        </div>
+        <div class="hero-motto" data-i18n="zh">
+          鲁班造物，先正绳墨，再下斧凿：先看清，再动手；改了什么，明明白白摆给你看。
+        </div>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" href="docs.html#getting-started/quickstart.md">
+            <span data-i18n="en">Quickstart in 3 Minutes</span>
+            <span data-i18n="zh">三分钟跑完第一场任务</span>
+          </a>
+          <a class="btn" href="docs.html">
+            <span data-i18n="en">Browse Documentation</span>
+            <span data-i18n="zh">阅读完整文档</span>
+          </a>
+          <a class="btn" href="https://github.com/relic-yuexi/LubanCode/releases/latest" target="_blank" rel="noopener">
+            <span data-i18n="en">Download Native Binaries</span>
+            <span data-i18n="zh">下载预编译发行包</span>
+          </a>
+          <a class="btn" href="https://github.com/relic-yuexi/LubanCode" target="_blank" rel="noopener">
+            <span data-i18n="en">View on GitHub</span>
+            <span data-i18n="zh">访问 GitHub 仓库</span>
+          </a>
+        </div>
+
+        <div class="install-panel" id="install">
+          <div class="install-tabs">
+            <div class="tab-group" role="tablist">
+              <button type="button" class="tab-btn active" data-tab="win">Windows (PowerShell)</button>
+              <button type="button" class="tab-btn" data-tab="unix">Linux / macOS</button>
+              <button type="button" class="tab-btn" data-tab="source">Build from Source</button>
+            </div>
+            <button type="button" class="copy-btn" id="copy-install">Copy</button>
+          </div>
+          <div class="install-body">
+            <pre id="install-code">irm https://raw.githubusercontent.com/relic-yuexi/LubanCode/main/scripts/install.ps1 | iex</pre>
+          </div>
+          <div class="install-note">
+            <span data-i18n="en">Zero Node.js or Python runtime required. Release archives bundle <code>rg</code>, official Skills, and documentation out of the box.</span>
+            <span data-i18n="zh">无需安装 Node.js 或 Python。发行包自带 <code>rg</code>、官方 Skills 与离线文档，解压安装开箱即用。</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">REAL TERMINAL CAPTURES</div>
+          <h2 data-i18n="en">Built for real terminal sessions</h2>
+          <h2 data-i18n="zh">真机终端界面实拍</h2>
+          <p class="section-desc" data-i18n="en">
+            Captured directly from the Windows Release binary connected to a local test provider. Keep typing while the main agent runs, queue follow-up tasks, watch sub-agents, and read incremental Markdown and diffs in place.
+          </p>
+          <p class="section-desc" data-i18n="zh">
+            由 Windows Release 二进制接本地测试 Provider 实机截取。主代理工作时照样输入下一条指令，子代理状态、消息队列、Markdown 表格与代码块同屏呈现。
+          </p>
+        </div>
+
+        <div class="pipeline-box">
+          <span data-i18n="en">task -&gt; project instructions -&gt; model -&gt; guarded tools / sub-agents / workflows -&gt; verification -&gt; v3 session + trajectory</span>
+          <span data-i18n="zh">任务输入 -&gt; 项目指令 -&gt; 模型推理 -&gt; 权限门工具 / 子代理 / Workflow -&gt; 验收检查 -&gt; v3 会话账 + 运行轨迹</span>
+        </div>
+
+        <div class="grid-2">
+          <figure class="shot-card">
+            <img src="assets/screenshots/agent-queue.png" alt="LubanCode agent queue and sub-agents in terminal" loading="lazy">
+            <figcaption class="shot-caption">
+              <span data-i18n="en">Sub-agent dock, active composer, queued input, and status bar on one screen.</span>
+              <span data-i18n="zh">主代理运行时继续排队输入，前台子代理与底部状态栏同屏可控。</span>
+            </figcaption>
+          </figure>
+          <figure class="shot-card">
+            <img src="assets/screenshots/markdown-session.png" alt="LubanCode rendering Markdown tables and code in terminal" loading="lazy">
+            <figcaption class="shot-caption">
+              <span data-i18n="en">Headings, tables, diffs, and syntax blocks render directly inside the terminal.</span>
+              <span data-i18n="zh">Markdown 标题、表格与代码块直接在终端内增量排版渲染。</span>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="capabilities">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">ARCHITECTURE &amp; CAPABILITIES</div>
+          <h2 data-i18n="en">Where LubanCode spends its effort</h2>
+          <h2 data-i18n="zh">力气花在哪儿</h2>
+        </div>
+
+        <div class="grid-3">
+          <div class="card">
+            <span class="card-tag">PROTOCOLS &amp; PROVIDERS</span>
+            <h3 data-i18n="en">Provider-Neutral Model Access</h3>
+            <h3 data-i18n="zh">多协议与自建端点一等公民</h3>
+            <p data-i18n="en">Native support for Anthropic Messages, OpenAI Responses, Chat Completions, and Gemini Generate Content, with 68 built-in provider presets and first-class vLLM compatibility.</p>
+            <p data-i18n="zh">原生对接 Anthropic Messages、OpenAI Responses、Chat Completions 与 Gemini 四种协议，内置 68 家 Provider 目录，自建 vLLM 与自定义端点同样顺手。</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag">NATIVE C++23 RUNTIME</span>
+            <h3 data-i18n="en">Direct OS &amp; Process Control</h3>
+            <h3 data-i18n="zh">原生单进程管理终端与子进程</h3>
+            <p data-i18n="en">Windows Job Objects and UTF-16 paths alongside POSIX process groups and poll. LSP servers and MCP tools load on demand and stay quiet when idle.</p>
+            <p data-i18n="zh">直接管理流式 I/O、Windows Job Object、POSIX 进程组与取消令牌。LSP 按需拉起闲时退出，MCP 工具按索引装载，不背多余运行时。</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag">DURABLE RECORDS</span>
+            <h3 data-i18n="en">v3 Session Journal &amp; Trajectories</h3>
+            <h3 data-i18n="zh">可回放、可核查的 v3 会话账</h3>
+            <p data-i18n="en">Messages, tool calls, runtime events, token usage, and large artifacts persist with explicit schemas for resume, compaction, export, and harness research.</p>
+            <p data-i18n="zh">v3 会话账统一落盘消息与运行事件，配合独立 token 用量账与大产物存储，支持续接、上下文压缩、轨迹导出与 Harness 评测复盘。</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag">PROMPTS &amp; MEMORY</span>
+            <h3 data-i18n="en">Separate Law from Soul</h3>
+            <h3 data-i18n="zh">法与魂分离 + 仓库级记忆</h3>
+            <p data-i18n="en"><code>system_prompt.md</code> governs execution rules while <code>SOUL.md</code> shapes tone. Main and linked git worktrees share one reviewable repository memory via <code>/memory</code>.</p>
+            <p data-i18n="zh"><code>system_prompt.md</code> 管行为规矩，<code>SOUL.md</code> 管说话口吻。主工作树与 linked worktree 共享仓库级记忆，通过 <code>/memory</code> 审阅读写。</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag">EXTENSIBILITY</span>
+            <h3 data-i18n="en">Typed Workflows, App-Server &amp; Plugins</h3>
+            <h3 data-i18n="zh">多层次扩展与无头服务</h3>
+            <p data-i18n="en">Extend through Skills, typed Workflows, MCP stdio, LSP, Lua hooks, process plugins, C ABI native plugins, or embed via the headless app-server.</p>
+            <p data-i18n="zh">支持 Skills、强类型 Workflow、MCP、LSP、Lua 脚本、进程插件与 C ABI 原生插件，也可通过无头 app-server 接入自有前端。</p>
+          </div>
+
+          <div class="card">
+            <span class="card-tag">LOCALIZATION</span>
+            <h3 data-i18n="en">Live CLI Interface i18n</h3>
+            <h3 data-i18n="zh">界面级多语言实时切换</h3>
+            <p data-i18n="en">Menus, approvals, status lines, and errors localize independently of model prompts. Switch live with <code>/language</code> or drop JSON packs into <code>~/.lubancode/languages/</code>.</p>
+            <p data-i18n="zh">菜单、权限审批、状态栏与报错均走独立 i18n，不篡改系统提示词。内置简中与英文，会话内敲 <code>/language</code> 当场切换，也支持外部 JSON 语言包。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="comparison">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">POSITIONING</div>
+          <h2 data-i18n="en">How it differs from Claude Code, Codex CLI, and Pi</h2>
+          <h2 data-i18n="zh">与 Claude Code、Codex CLI、Pi 的定位差异</h2>
+          <p class="section-desc" data-i18n="en">
+            All four read code, edit files, and run commands. LubanCode is built for users who want no single model-vendor lock-in and a native, inspectable execution path.
+          </p>
+          <p class="section-desc" data-i18n="zh">
+            四款工具都能读代码、改文件、跑命令。LubanCode 不绑定单一模型厂商，专注提供可跨协议切换、可顺着源码与本地账核验的原生执行底座。
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th><span data-i18n="en">Tool</span><span data-i18n="zh">工具</span></th>
+                <th><span data-i18n="en">Center of Gravity</span><span data-i18n="zh">核心重心</span></th>
+                <th><span data-i18n="en">Best Fit</span><span data-i18n="zh">适用场景</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Claude Code</strong></td>
+                <td>
+                  <span data-i18n="en">Claude product ecosystem across terminal, IDE, desktop, web, and team workflows.</span>
+                  <span data-i18n="zh">Claude 产品体系，贯通终端、IDE、桌面、Web 与团队协作面。</span>
+                </td>
+                <td>
+                  <span data-i18n="en">Teams invested in Claude wanting a unified cross-surface product.</span>
+                  <span data-i18n="zh">深耕 Claude 生态、追求成熟跨端协同体验的团队。</span>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Codex CLI</strong></td>
+                <td>
+                  <span data-i18n="en">OpenAI Codex in the local terminal with native sandboxing, approvals, and OpenAI cloud/desktop ties.</span>
+                  <span data-i18n="zh">OpenAI Codex 本地终端体验、原生沙箱审批及 OpenAI 多端联动。</span>
+                </td>
+                <td>
+                  <span data-i18n="en">OpenAI users prioritizing its native sandbox and product ecosystem.</span>
+                  <span data-i18n="zh">主力使用 OpenAI 模型并看重其沙箱模型的用户。</span>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Pi</strong></td>
+                <td>
+                  <span data-i18n="en">Deliberately small core shaped rapidly via TypeScript extensions, skills, prompts, and themes.</span>
+                  <span data-i18n="zh">极简核心加 TypeScript 扩展、Skills、提示词与主题生态。</span>
+                </td>
+                <td>
+                  <span data-i18n="en">Builders who want to customize their harness quickly in TypeScript.</span>
+                  <span data-i18n="zh">希望用 TypeScript 快速改造自己工作台的开发者。</span>
+                </td>
+              </tr>
+              <tr class="highlight-row">
+                <td><strong>LubanCode</strong></td>
+                <td>
+                  <span data-i18n="en">Provider-neutral C++23 execution harness with replayable local records across CLI, workflows, app-server, and plugins.</span>
+                  <span data-i18n="zh">Provider 中立的 C++23 执行骨架与可回放本地账，CLI、Workflow、app-server 与插件共用同一契约。</span>
+                </td>
+                <td>
+                  <span data-i18n="en">Multi-protocol or self-hosted vLLM users, harness researchers, and native systems builders.</span>
+                  <span data-i18n="zh">需要接入多协议或自建模型端点、研究 Agent Harness 或看重原生可控性的开发者。</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="docs">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-kicker">DOCUMENTATION</div>
+          <h2 data-i18n="en">Explore the manual</h2>
+          <h2 data-i18n="zh">文档导览</h2>
+        </div>
+
+        <div class="grid-3">
+          <a class="card card-link" href="docs.html#getting-started/quickstart.md">
+            <span class="card-tag">GETTING STARTED</span>
+            <h3 data-i18n="en">Three-Minute Quickstart</h3>
+            <h3 data-i18n="zh">三分钟上手</h3>
+            <p data-i18n="en">Configure your first provider, run a task, review diffs, and resume sessions.</p>
+            <p data-i18n="zh">配置第一个模型连接，跑通首场任务、权限审批与会话恢复。</p>
+          </a>
+
+          <a class="card card-link" href="docs.html#getting-started/why-lubancode.md">
+            <span class="card-tag">DESIGN RATIONALE</span>
+            <h3 data-i18n="en">Why LubanCode &amp; C++ Trade-offs</h3>
+            <h3 data-i18n="zh">为什么是 LubanCode</h3>
+            <p data-i18n="en">Engineering boundaries, C++ costs and benefits, and detailed CLI comparison.</p>
+            <p data-i18n="zh">工程取舍、C++ 边界与同类编码 CLI 的详尽对照。</p>
+          </a>
+
+          <a class="card card-link" href="docs.html#features/providers/catalog.md">
+            <span class="card-tag">MODELS</span>
+            <h3 data-i18n="en">Providers &amp; Local vLLM</h3>
+            <h3 data-i18n="zh">Provider 目录与自建 vLLM</h3>
+            <p data-i18n="en">Connect 68 preset providers, multi-protocol endpoints, and local model deployments.</p>
+            <p data-i18n="zh">接入 68 家内置预设、四大协议与自建 vLLM 服务兼容指南。</p>
+          </a>
+
+          <a class="card card-link" href="docs.html#reference/commands.md">
+            <span class="card-tag">REFERENCE</span>
+            <h3 data-i18n="en">CLI Flags &amp; Slash Commands</h3>
+            <h3 data-i18n="zh">命令与参数手册</h3>
+            <p data-i18n="en">Authoritative contract for startup options, interactive slash commands, and subcommands.</p>
+            <p data-i18n="zh">启动参数、交互式 slash 命令与子命令的完整契约。</p>
+          </a>
+
+          <a class="card card-link" href="docs.html#architecture/README.md">
+            <span class="card-tag">INTERNALS</span>
+            <h3 data-i18n="en">Architecture &amp; v3 Session Journal</h3>
+            <h3 data-i18n="zh">系统架构与 v3 会话账</h3>
+            <p data-i18n="en">Query data flow, tool execution state machines, compaction, and trajectory v3 schema.</p>
+            <p data-i18n="zh">请求数据流、工具状态机、上下文压缩与 Trajectory v3 结构说明。</p>
+          </a>
+
+          <a class="card card-link" href="docs.html#reference/feature-index.md">
+            <span class="card-tag">INDEX</span>
+            <h3 data-i18n="en">Complete Feature Index</h3>
+            <h3 data-i18n="zh">功能总账与全站文档</h3>
+            <p data-i18n="en">Browse every documented capability, extension interface, and development guide.</p>
+            <p data-i18n="zh">按模块查阅全部特性、扩展接口与编译测试指南。</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>LubanCode</strong> · Apache-2.0 License ·
+        <span data-i18n="en">Source of truth:</span><span data-i18n="zh">源码仓库：</span>
+        <a href="https://github.com/relic-yuexi/LubanCode" target="_blank" rel="noopener">relic-yuexi/LubanCode</a>
+      </div>
+      <div>
+        <a href="docs.html"><span data-i18n="en">Documentation</span><span data-i18n="zh">在线文档</span></a> ·
+        <a href="https://github.com/relic-yuexi/LubanCode/releases" target="_blank" rel="noopener">Releases</a> ·
+        <a href="https://github.com/relic-yuexi/LubanCode/issues" target="_blank" rel="noopener">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var toggle = document.getElementById("lang-toggle");
+      toggle.addEventListener("click", function () {
+        var cur = document.documentElement.getAttribute("data-lang") === "zh" ? "en" : "zh";
+        document.documentElement.setAttribute("data-lang", cur);
+        document.documentElement.setAttribute("lang", cur === "zh" ? "zh-CN" : "en");
+        localStorage.setItem("lubancode_lang", cur);
+      });
+
+      var snippets = {
+        win: "irm https://raw.githubusercontent.com/relic-yuexi/LubanCode/main/scripts/install.ps1 | iex",
+        unix: "# Download matching archive from GitHub Releases, extract, then run:\n./install.sh",
+        source: "cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release\ncmake --build build\n./build/lubancode --version"
+      };
+
+      var codeEl = document.getElementById("install-code");
+      var tabs = document.querySelectorAll(".tab-btn");
+      tabs.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          tabs.forEach(function (b) { b.classList.remove("active"); });
+          btn.classList.add("active");
+          codeEl.textContent = snippets[btn.getAttribute("data-tab")] || snippets.win;
+        });
+      });
+
+      var copyBtn = document.getElementById("copy-install");
+      copyBtn.addEventListener("click", function () {
+        navigator.clipboard.writeText(codeEl.textContent).then(function () {
+          copyBtn.textContent = "Copied";
+          setTimeout(function () { copyBtn.textContent = "Copy"; }, 1600);
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

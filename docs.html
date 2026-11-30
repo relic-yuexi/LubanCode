@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LubanCode Documentation · 在线文档</title>
+  <meta name="description" content="Official documentation for LubanCode: quickstart, providers, CLI reference, workflows, and C++23 Agent Harness architecture.">
+  <meta property="og:title" content="LubanCode Documentation">
+  <meta property="og:description" content="Quickstart, CLI commands, configuration, workflows, and C++23 Agent Harness architecture.">
+  <meta property="og:image" content="https://relic-yuexi.github.io/LubanCode/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/lubancode-mark.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <img src="assets/lubancode-mark.png" alt="LubanCode">
+        <span>LubanCode</span>
+        <span class="brand-version">v0.26.282</span>
+      </a>
+      <nav class="nav-links">
+        <a href="./">Home</a>
+        <a href="docs.html" class="active">Docs</a>
+        <a href="https://github.com/relic-yuexi/LubanCode/releases" target="_blank" rel="noopener" class="nav-hide-mobile">Releases</a>
+        <a href="https://github.com/relic-yuexi/LubanCode" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar">
+      <input type="search" id="doc-search" class="docs-search" placeholder="Search docs / 搜索文档...">
+      <div id="doc-nav"></div>
+    </aside>
+
+    <main class="docs-main">
+      <div class="doc-meta-bar">
+        <span id="doc-path-label">docs/README.md</span>
+        <a id="doc-gh-link" href="https://github.com/relic-yuexi/LubanCode/blob/main/docs/README.md" target="_blank" rel="noopener">View on GitHub</a>
+      </div>
+      <article id="doc-content" class="md-body">Loading documentation...</article>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var SECTION_LABELS = {
+        "overview": "Overview · 总览",
+        "getting-started": "Getting Started · 上手",
+        "features": "Features · 功能",
+        "reference": "Reference · 参考手册",
+        "architecture": "Architecture · 架构",
+        "development": "Development · 开发"
+      };
+      var SECTION_ORDER = ["overview", "getting-started", "features", "reference", "architecture", "development"];
+
+      var catalog = [];
+      var navContainer = document.getElementById("doc-nav");
+      var contentEl = document.getElementById("doc-content");
+      var pathLabel = document.getElementById("doc-path-label");
+      var ghLink = document.getElementById("doc-gh-link");
+      var searchInput = document.getElementById("doc-search");
+
+      function escapeHtml(s) {
+        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      }
+
+      function normalizePath(baseDir, relTarget) {
+        var clean = relTarget.split("#")[0].split("?")[0];
+        var hash = relTarget.indexOf("#") >= 0 ? relTarget.slice(relTarget.indexOf("#")) : "";
+        if (!clean) return { path: null, hash: hash };
+        var parts = (baseDir ? baseDir + "/" + clean : clean).split("/");
+        var stack = [];
+        for (var i = 0; i < parts.length; i++) {
+          var p = parts[i];
+          if (!p || p === ".") continue;
+          if (p === "..") {
+            stack.pop();
+          } else {
+            stack.push(p);
+          }
+        }
+        return { path: stack.join("/"), hash: hash };
+      }
+
+      function resolveHref(currentDoc, rawHref) {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref) || rawHref.indexOf("#") === 0) {
+          return { href: rawHref, external: rawHref.indexOf("http") === 0 };
+        }
+        // Base is inside docs/<dir>
+        var fullCurrent = "docs/" + currentDoc;
+        var baseDir = fullCurrent.slice(0, fullCurrent.lastIndexOf("/"));
+        var resolved = normalizePath(baseDir, rawHref);
+        if (!resolved.path) return { href: rawHref, external: false };
+
+        if (resolved.path.indexOf("docs/") === 0 && resolved.path.slice(-3) === ".md") {
+          return { href: "#" + resolved.path.slice(5), external: false };
+        }
+        if (resolved.path === "README.md" || resolved.path === "README.zh-CN.md" || resolved.path === "CHANGELOG.md") {
+          return { href: "#../" + resolved.path, external: false };
+        }
+        return {
+          href: "https://github.com/relic-yuexi/LubanCode/blob/main/" + resolved.path + resolved.hash,
+          external: true
+        };
+      }
+
+      function resolveImgSrc(currentDoc, rawSrc) {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawSrc)) return rawSrc;
+        var fullCurrent = currentDoc.indexOf("../") === 0 ? currentDoc.slice(3) : "docs/" + currentDoc;
+        var baseDir = fullCurrent.indexOf("/") >= 0 ? fullCurrent.slice(0, fullCurrent.lastIndexOf("/")) : "";
+        return normalizePath(baseDir, rawSrc).path || rawSrc;
+      }
+
+      function renderInline(text, currentDoc) {
+        var stash = [];
+        // Protect inline code spans first
+        var s = text.replace(/`([^`]+)`/g, function (_, code) {
+          var idx = stash.length;
+          stash.push("<code>" + escapeHtml(code) + "</code>");
+          return "\u0000CODE" + idx + "\u0000";
+        });
+        s = escapeHtml(s);
+        // Images
+        s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, function (_, alt, src) {
+          return '<img src="' + escapeHtml(resolveImgSrc(currentDoc, src.trim())) + '" alt="' + alt + '" loading="lazy">';
+        });
+        // Links
+        s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_, label, href) {
+          var r = resolveHref(currentDoc, href.trim());
+          var ext = r.external ? ' target="_blank" rel="noopener"' : "";
+          return '<a href="' + escapeHtml(r.href) + '"' + ext + ">" + label + "</a>";
+        });
+        // Bold & italic
+        s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+        // Restore code spans
+        s = s.replace(/\u0000CODE(\d+)\u0000/g, function (_, idx) {
+          return stash[Number(idx)];
+        });
+        return s;
+      }
+
+      function renderMarkdown(md, currentDoc) {
+        var lines = md.replace(/\r\n/g, "\n").split("\n");
+        var out = [];
+        var i = 0;
+        while (i < lines.length) {
+          var line = lines[i];
+          var trimmed = line.trim();
+
+          if (!trimmed) { i++; continue; }
+
+          // Fenced code block
+          var fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+          if (fenceMatch) {
+            var fence = fenceMatch[1];
+            var codeLines = [];
+            i++;
+            while (i < lines.length && lines[i].trim().indexOf(fence) !== 0) {
+              codeLines.push(lines[i]);
+              i++;
+            }
+            i++;
+            out.push("<pre><code>" + escapeHtml(codeLines.join("\n")) + "</code></pre>");
+            continue;
+          }
+
+          // Pass through simple HTML paragraphs/headings used in root README
+          if (/^<(p|h1|h2|div|img)\b/i.test(trimmed)) {
+            var htmlBlock = [];
+            while (i < lines.length && lines[i].trim() !== "") {
+              htmlBlock.push(lines[i]);
+              i++;
+            }
+            out.push(htmlBlock.join("\n"));
+            continue;
+          }
+
+          // Headings
+          var hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+          if (hMatch) {
+            var level = hMatch[1].length;
+            out.push("<h" + level + ">" + renderInline(hMatch[2].trim(), currentDoc) + "</h" + level + ">");
+            i++;
+            continue;
+          }
+
+          // Table
+          if (line.indexOf("|") >= 0 && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+            var parseRow = function (r) {
+              var c = r.trim();
+              if (c.charAt(0) === "|") c = c.slice(1);
+              if (c.charAt(c.length - 1) === "|") c = c.slice(0, -1);
+              return c.split("|").map(function (cell) { return cell.trim(); });
+            };
+            var headers = parseRow(line);
+            i += 2;
+            var rows = [];
+            while (i < lines.length && lines[i].indexOf("|") >= 0 && lines[i].trim() !== "") {
+              rows.push(parseRow(lines[i]));
+              i++;
+            }
+            var ths = headers.map(function (h) { return "<th>" + renderInline(h, currentDoc) + "</th>"; }).join("");
+            var trs = rows.map(function (r) {
+              return "<tr>" + r.map(function (cell) { return "<td>" + renderInline(cell, currentDoc) + "</td>"; }).join("") + "</tr>";
+            }).join("");
+            out.push('<div class="table-wrap"><table><thead><tr>' + ths + "</tr></thead><tbody>" + trs + "</tbody></table></div>");
+            continue;
+          }
+
+          // Blockquote
+          if (trimmed.indexOf(">") === 0) {
+            var qLines = [];
+            while (i < lines.length && lines[i].trim().indexOf(">") === 0) {
+              qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+              i++;
+            }
+            out.push("<blockquote><p>" + renderInline(qLines.join(" "), currentDoc) + "</p></blockquote>");
+            continue;
+          }
+
+          // Lists
+          if (/^(\s*[-*+]|\s*\d+\.)\s+/.test(line)) {
+            var ordered = /^\s*\d+\.\s+/.test(line);
+            var tag = ordered ? "ol" : "ul";
+            var items = [];
+            while (i < lines.length && /^(\s*[-*+]|\s*\d+\.)\s+/.test(lines[i])) {
+              items.push("<li>" + renderInline(lines[i].replace(/^(\s*[-*+]|\s*\d+\.)\s+/, ""), currentDoc) + "</li>");
+              i++;
+            }
+            out.push("<" + tag + ">" + items.join("") + "</" + tag + ">");
+            continue;
+          }
+
+          // Paragraph
+          var pLines = [];
+          while (
+            i < lines.length &&
+            lines[i].trim() !== "" &&
+            !/^(#{1,4}\s+|`{3,}|~{3,}|>\s?|\s*[-*+]\s+|\s*\d+\.\s+)/.test(lines[i])
+          ) {
+            pLines.push(lines[i].trim());
+            i++;
+          }
+          out.push("<p>" + renderInline(pLines.join(" "), currentDoc) + "</p>");
+        }
+        return out.join("\n");
+      }
+
+      function renderSidebar(filterText) {
+        var q = (filterText || "").toLowerCase().trim();
+        var current = getCurrentDoc();
+        var grouped = {};
+        catalog.forEach(function (item) {
+          if (q && item.title.toLowerCase().indexOf(q) < 0 && item.path.toLowerCase().indexOf(q) < 0) {
+            return;
+          }
+          var sec = SECTION_LABELS[item.section] ? item.section : "overview";
+          if (!grouped[sec]) grouped[sec] = [];
+          grouped[sec].push(item);
+        });
+
+        var html = [];
+        SECTION_ORDER.forEach(function (sec) {
+          var list = grouped[sec];
+          if (!list || !list.length) return;
+          html.push('<div class="nav-section"><div class="nav-section-title">' + SECTION_LABELS[sec] + "</div>");
+          list.forEach(function (item) {
+            var active = item.path === current ? " active" : "";
+            html.push('<a class="doc-nav-item' + active + '" href="#' + escapeHtml(item.path) + '">' + escapeHtml(item.title) + "</a>");
+          });
+          html.push("</div>");
+        });
+        navContainer.innerHTML = html.join("");
+      }
+
+      function getCurrentDoc() {
+        var raw = decodeURIComponent(window.location.hash.replace(/^#/, "")).trim();
+        return raw || "README.md";
+      }
+
+      function loadDoc() {
+        var docPath = getCurrentDoc();
+        var fetchUrl = docPath.indexOf("../") === 0 ? docPath.slice(3) : "docs/" + docPath;
+        var repoRel = docPath.indexOf("../") === 0 ? docPath.slice(3) : "docs/" + docPath;
+        pathLabel.textContent = repoRel;
+        ghLink.href = "https://github.com/relic-yuexi/LubanCode/blob/main/" + repoRel;
+        renderSidebar(searchInput.value);
+
+        fetch(fetchUrl)
+          .then(function (r) {
+            if (!r.ok) throw new Error("Document not found: " + repoRel);
+            return r.text();
+          })
+          .then(function (md) {
+            contentEl.innerHTML = renderMarkdown(md, docPath);
+            window.scrollTo(0, 0);
+          })
+          .catch(function (err) {
+            contentEl.innerHTML = "<p>" + escapeHtml(err.message) + '</p><p><a href="#README.md">Back to docs overview</a></p>';
+          });
+      }
+
+      fetch("docs-index.json")
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          catalog = data.docs || [];
+          renderSidebar("");
+          loadDoc();
+        });
+
+      window.addEventListener("hashchange", loadDoc);
+      searchInput.addEventListener("input", function () {
+        renderSidebar(searchInput.value);
+      });
+    })();
+  </script>
+</body>
+</html>
