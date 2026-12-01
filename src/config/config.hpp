@@ -232,6 +232,11 @@ struct ProviderConfig {
     // (BuildRequestJson,src/api/anthropic/client.cpp)。chat_completions 没有
     // 统一的内置搜索形状,靠 extra_body。按 provider 各自开关。
     bool native_web_search = false;
+    // prompt_caching:Anthropic Messages 协议端是否注入显式前缀缓存断点
+    // (cache_control: {"type": "ephemeral"})。待遇同 native_web_search:切
+    // provider 时从目录/配置镜像,默认 false(部分兼容端不认块数组 system 或
+    // cache_control);原生 Anthropic、百炼 Anthropic 兼容端等置真。
+    bool prompt_caching = false;
     // stream_usage:该端支持 Chat 流式 stream_options.include_usage(在
     // [DONE] 前多回一只完整 usage chunk)。待遇同 native_web_search:切
     // provider 时从目录镜像,默认 false(有些兼容端不认这个字段)。用户
@@ -612,6 +617,9 @@ struct Config {
     // 不走独立的配置文件/环境变量四级合并(provider 才是唯一来源),默认
     // false。
     bool native_web_search = false;
+    // prompt_caching:同 native_web_search 待遇——/provider switch 时从
+    // ProviderConfig::prompt_caching 镜像,默认 false。见 ProviderConfig 注释。
+    bool prompt_caching = false;
     // stream_usage:同 native_web_search 的待遇——/provider switch 时从
     // ProviderConfig::stream_usage 镜像,默认 false。见 ProviderConfig 注释。
     bool stream_usage = false;
@@ -1136,6 +1144,7 @@ bool ApplyConfiguredActiveProvider(ConfigResult& result);
 // 要扩展别的可设字段(比如 model_reasoning_effort),照这个函数抄一份或者
 // 改成传字段名 + 一个 mutate 回调都行。
 bool SetProviderNativeWebSearch(std::vector<ProviderConfig>& providers, const std::string& name, bool enabled);
+bool SetProviderPromptCaching(std::vector<ProviderConfig>& providers, const std::string& name, bool enabled);
 
 // 纯函数,不摸文件:跟 SetProviderNativeWebSearch 同一个套路,把 name 对应
 // 那条 provider 的 extra_body 整个替换成 body(不是合并——/provider set
@@ -1374,6 +1383,9 @@ std::expected<ProviderCommitReceipt, std::string> RemoveProviderFromGlobalConfig
 // native_web_search 改掉再原样落盘(SetProviderNativeWebSearch 做实际改
 // 字段那一步)。找不到这个 provider 名字就报错、不碰文件。
 std::expected<ProviderCommitReceipt, std::string> SetProviderNativeWebSearchInGlobalConfig(
+    const std::string& name, bool enabled);
+
+std::expected<ProviderCommitReceipt, std::string> SetProviderPromptCachingInGlobalConfig(
     const std::string& name, bool enabled);
 
 // /provider set extra_body 用:整段替换全局配置里对应 provider 的

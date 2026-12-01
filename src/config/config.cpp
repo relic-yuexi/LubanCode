@@ -402,6 +402,7 @@ void ApplyProviderToRuntimeConfig(Config& config, const ProviderConfig& provider
     config.model = provider.model;
     config.context_window_tokens = provider.context_window_tokens;
     config.native_web_search = provider.native_web_search;
+    config.prompt_caching = provider.prompt_caching;
     config.stream_usage = provider.stream_usage;
     config.reasoning_replay = provider.reasoning_replay;
     config.reasoning_delta_field = provider.reasoning_delta_field;
@@ -432,6 +433,7 @@ std::string ProviderConnectionFingerprint(const ProviderConfig& provider) {
     fingerprint["model"] = provider.model;
     fingerprint["context_window_tokens"] = provider.context_window_tokens;
     fingerprint["native_web_search"] = provider.native_web_search;
+    fingerprint["prompt_caching"] = provider.prompt_caching;
     fingerprint["stream_usage"] = provider.stream_usage;
     fingerprint["stream_usage_declared"] = provider.stream_usage_declared;
     fingerprint["reasoning_replay"] = provider.reasoning_replay;
@@ -508,6 +510,7 @@ bool ApplyConfiguredActiveProvider(ConfigResult& result) {
     }
     if (!environment_unbound) {
         result.config.native_web_search = provider->native_web_search;
+        result.config.prompt_caching = provider->prompt_caching;
         result.config.stream_usage = provider->stream_usage;
         result.config.reasoning_replay = provider->reasoning_replay;
         result.config.reasoning_delta_field = provider->reasoning_delta_field;
@@ -524,6 +527,7 @@ bool ApplyConfiguredActiveProvider(ConfigResult& result) {
         // 这枚 ConfigResult 也可能被调用方重复套用。既已脱钩，旧 provider
         // 的镜像值须当场倒干净，不能仗着“启动时多半是默认值”碰运气。
         result.config.native_web_search = false;
+        result.config.prompt_caching = false;
         result.config.stream_usage = false;
         result.config.reasoning_replay.clear();
         result.config.reasoning_delta_field.clear();
@@ -542,6 +546,16 @@ bool SetProviderNativeWebSearch(std::vector<ProviderConfig>& providers, const st
     for (ProviderConfig& provider : providers) {
         if (provider.name == name) {
             provider.native_web_search = enabled;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SetProviderPromptCaching(std::vector<ProviderConfig>& providers, const std::string& name, bool enabled) {
+    for (ProviderConfig& provider : providers) {
+        if (provider.name == name) {
+            provider.prompt_caching = enabled;
             return true;
         }
     }
@@ -1353,6 +1367,12 @@ std::expected<std::vector<ProviderConfig>, std::string> ParseProvidersConfig(
                 return std::unexpected(prefix + " 里的 native_web_search 字段必须是布尔值");
             }
             provider.native_web_search = item["native_web_search"].get<bool>();
+        }
+        if (item.contains("prompt_caching")) {
+            if (!item["prompt_caching"].is_boolean()) {
+                return std::unexpected(prefix + " 里的 prompt_caching 字段必须是布尔值");
+            }
+            provider.prompt_caching = item["prompt_caching"].get<bool>();
         }
         if (item.contains("stream_usage")) {
             if (!item["stream_usage"].is_boolean()) {
@@ -3917,6 +3937,9 @@ nlohmann::json ProvidersToJson(const std::vector<ProviderConfig>& providers) {
         if (provider.native_web_search) {
             item["native_web_search"] = provider.native_web_search;
         }
+        if (provider.prompt_caching) {
+            item["prompt_caching"] = provider.prompt_caching;
+        }
         // stream_usage:declared 就落键——显式 false 是一份有效声明,写回不许
         // 降级成"未声明"(见 ProviderConfig::stream_usage_declared)。
         if (provider.stream_usage_declared) {
@@ -4112,6 +4135,27 @@ std::expected<ProviderCommitReceipt, std::string> SetProviderNativeWebSearchInGl
         return std::unexpected(providers.error());
     }
     if (!SetProviderNativeWebSearch(*providers, name, enabled)) {
+        return std::unexpected("provider 不存在: " + name);
+    }
+    return UpdateProvidersInConfigFile(path, *providers);
+}
+
+std::expected<ProviderCommitReceipt, std::string> SetProviderPromptCachingInGlobalConfig(
+    const std::string& name, bool enabled) {
+    const auto config_path = GlobalConfigFilePath();
+    if (!config_path.has_value()) {
+        return std::unexpected("找不到用户主目录,也没设 LUBANCODE_HOME,没法更新 provider 配置");
+    }
+    const std::string path = *config_path;
+    auto root = ReadConfigObjectForUpdate(path);
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+    auto providers = ProvidersInConfigObject(*root, path);
+    if (!providers.has_value()) {
+        return std::unexpected(providers.error());
+    }
+    if (!SetProviderPromptCaching(*providers, name, enabled)) {
         return std::unexpected("provider 不存在: " + name);
     }
     return UpdateProvidersInConfigFile(path, *providers);

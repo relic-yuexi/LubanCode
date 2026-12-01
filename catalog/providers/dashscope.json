@@ -292,6 +292,7 @@
       "key_env": "DASHSCOPE_API_KEY",
       "default_model": "qwen3.7-plus",
       "native_web_search": true,
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",

@@ -33,9 +33,15 @@ namespace lubancode::api::anthropic {
 // 在所有内置逻辑(thinking/native_web_search/messages/tools)拼完之后、
 // 返回之前,键冲突时 extra_body 的值整个覆盖掉前面算出来的值,不做深合并。
 // 默认空 object,等于不合并任何东西,现状行为零变化。
+// prompt_caching:该端(ProviderConfig::prompt_caching 镜像到
+// Config::prompt_caching)是否启用 Anthropic 显式前缀缓存断点
+// (cache_control: {"type": "ephemeral"})。默认 false,保持纯字符串 system 与
+// 无断点 messages,兼容不认 cache_control 的第三方端点与既有单测;置 true 时
+// 在非空 system 与对话历史尾部/上轮边界打至多 3 枚断点(不超协议 4 枚上限)。
 nlohmann::json BuildRequestJson(const Request& request, bool native_web_search = false,
                                  const nlohmann::json& extra_body = nlohmann::json::object(),
-                                 WireMessageMap* wire_map = nullptr);
+                                 WireMessageMap* wire_map = nullptr,
+                                 bool prompt_caching = false);
 
 // 内部消息序 -> wire messages 序的拍平对照(轨迹 v3 差距清单 §8.2 第 7
 // 条)。与 BuildRequestJson 同一条拼装路产出(第四参传指针即得,不另写
@@ -72,13 +78,16 @@ public:
     // Config::native_web_search)是否声明协议原生联网搜索,默认 false。
     // extra_body/extra_headers:同上,从 Config 同名字段传进来,默认都是
     // 空(不合并/不加任何东西)。
+    // prompt_caching:从 Config::prompt_caching 传入,控制是否注入显式
+    // cache_control 断点,默认 false。
     AnthropicBackend(std::string base_url, std::string auth_token,
                       int connect_timeout_ms = config::kDefaultConnectTimeoutMs,
                       int stream_idle_timeout_secs = config::kDefaultStreamIdleTimeoutSecs,
                       bool native_web_search = false,
                       nlohmann::json extra_body = nlohmann::json::object(),
                       std::map<std::string, std::string> extra_headers = {},
-                      int request_hard_timeout_secs = config::kDefaultRequestHardTimeoutSecs);
+                      int request_hard_timeout_secs = config::kDefaultRequestHardTimeoutSecs,
+                      bool prompt_caching = false);
 
     std::expected<void, Error> send_stream(
         const Request& request,
@@ -108,6 +117,7 @@ private:
     nlohmann::json extra_body_;
     std::map<std::string, std::string> extra_headers_;
     int request_hard_timeout_secs_;
+    bool prompt_caching_;
 };
 
 }  // namespace lubancode::api::anthropic

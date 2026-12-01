@@ -51,7 +51,8 @@ std::unique_ptr<lubancode::api::Backend> BuildBackend(const lubancode::config::C
     }
     return std::make_unique<lubancode::api::anthropic::AnthropicBackend>(
         config.base_url, config.auth_token, config.connect_timeout_ms, config.stream_idle_timeout_secs,
-        config.native_web_search, config.extra_body, headers, config.request_hard_timeout_secs);
+        config.native_web_search, config.extra_body, headers, config.request_hard_timeout_secs,
+        config.prompt_caching);
 }
 
 RebuildableBackend::RebuildableBackend(const lubancode::config::Config& config) { Rebuild(config); }

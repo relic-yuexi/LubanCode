@@ -4209,3 +4209,46 @@ TEST_CASE("MergeConfig: project_doc_fallback_filenames 项目级压全局,没配
     CHECK(none->config.project_doc_fallback_filenames.empty());
     CHECK(none->sources.project_doc_fallback_filenames == config::Source::Default);
 }
+
+TEST_CASE("ProviderConfig prompt_caching: 解析校验、按需落盘、激活端镜像与连接指纹全闭环") {
+    const auto parsed = config::ParseFileConfigJson(
+        R"({"active_provider":"bailian","providers":[)"
+        R"({"name":"bailian","base_url":"https://dashscope.aliyuncs.com/apps/anthropic","wire":"anthropic","prompt_caching":true},)"
+        R"({"name":"local","base_url":"http://localhost:8001","wire":"anthropic"}]})",
+        "test.json");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->providers.has_value());
+    REQUIRE(parsed->providers->size() == 2);
+    CHECK(parsed->providers->at(0).prompt_caching);
+    CHECK_FALSE(parsed->providers->at(1).prompt_caching);
+
+    const auto bad = config::ParseFileConfigJson(
+        R"({"providers":[{"name":"p","base_url":"https://a.test","wire":"anthropic","prompt_caching":"yes"}]})",
+        "test.json");
+    REQUIRE_FALSE(bad.has_value());
+    CHECK(bad.error().find("prompt_caching") != std::string::npos);
+
+    const auto merged = config::MergeConfig(EmptyLubancodeEnv(), std::optional(*parsed), std::nullopt);
+    REQUIRE(merged.has_value());
+    CHECK(merged->config.prompt_caching);
+
+    config::ProviderConfig p_off = parsed->providers->at(0);
+    p_off.prompt_caching = false;
+    CHECK(config::ProviderConnectionFingerprint(parsed->providers->at(0)) !=
+          config::ProviderConnectionFingerprint(p_off));
+
+    std::vector<config::ProviderConfig> list = *parsed->providers;
+    CHECK(config::SetProviderPromptCaching(list, "local", true));
+    CHECK(list[1].prompt_caching);
+    CHECK(config::SetProviderPromptCaching(list, "bailian", false));
+    CHECK_FALSE(list[0].prompt_caching);
+    CHECK_FALSE(config::SetProviderPromptCaching(list, "missing", true));
+
+    TempCwdDir cwd;
+    const std::filesystem::path path = std::filesystem::path(cwd.Path()) / ".lubancode" / "config.json";
+    cwd.WriteFile(".lubancode/config.json", R"({"providers":[]})");
+    REQUIRE(config::UpdateProvidersInConfigFile(path.string(), list).has_value());
+    const nlohmann::json written = nlohmann::json::parse(cwd.ReadFile(".lubancode/config.json"));
+    CHECK_FALSE(written["providers"][0].contains("prompt_caching"));
+    CHECK(written["providers"][1]["prompt_caching"] == true);
+}

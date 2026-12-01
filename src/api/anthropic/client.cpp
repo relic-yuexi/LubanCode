@@ -171,6 +171,95 @@ std::optional<json> BuildThinkingJson(const Request& request) {
     return json{{"type", "enabled"}, {"budget_tokens", budget}};
 }
 
+// 显式前缀缓存断点判定(Anthropic / 百炼 Messages 兼容规范):
+//   - 允许挂 cache_control 的消息内容块:非空 text、tool_result、tool_use;
+//   - 严禁挂 cache_control 的块:thinking / redacted_thinking(官方 400)、
+//     空字符串 text(官方 400)、server_tool_use / tool_search_tool_result
+//     (服务端自管块)、image(部分兼容端 schema 不收,且紧随其后的 user/
+//     tool_result 断点一样能把前序图片卷进缓存前缀)。
+bool IsCacheableMessageBlock(const json& block) {
+    if (!block.is_object() || block.contains("cache_control")) {
+        return false;
+    }
+    const std::string type = block.value("type", std::string());
+    if (type == "text") {
+        return !block.value("text", std::string()).empty();
+    }
+    return type == "tool_result" || type == "tool_use";
+}
+
+std::optional<std::pair<std::size_t, std::size_t>> FindLastCacheableBlock(const json& messages,
+                                                                          std::size_t end_exclusive) {
+    if (!messages.is_array()) {
+        return std::nullopt;
+    }
+    const std::size_t bound = std::min(end_exclusive, messages.size());
+    for (std::size_t i = bound; i > 0; --i) {
+        const std::size_t msg_idx = i - 1;
+        const auto& msg = messages[msg_idx];
+        if (!msg.is_object()) {
+            continue;
+        }
+        const auto content_it = msg.find("content");
+        if (content_it == msg.end() || !content_it->is_array()) {
+            continue;
+        }
+        for (std::size_t j = content_it->size(); j > 0; --j) {
+            const std::size_t blk_idx = j - 1;
+            if (IsCacheableMessageBlock((*content_it)[blk_idx])) {
+                return std::pair{msg_idx, blk_idx};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// 注入 Anthropic 显式前缀缓存断点(cache_control: {"type": "ephemeral"}):
+//   1) system 非空时升格为单元素 text 块数组并挂断点(同时把前序 eager tools
+//      一并封进首段缓存前缀,不直接碰 tools 数组,与 defer_loading 零冲突);
+//   2) messages 至多挂两枚断点:
+//      - 尾部断点:整段 messages 最后一个可缓存块,供下一轮请求命中;
+//      - 上轮边界断点:若尾部断点前存在 assistant 消息,取最后一条 assistant
+//        之前的最后一个可缓存块(精确对齐上一轮请求写下的尾部断点,兼容不自
+//        动回溯 20 块的显式缓存实现);若尚无 assistant(如双消息固定前缀探
+//        针),取尾部消息之前的最后一个可缓存块。
+//   全请求至多 1 + 2 = 3 枚断点,严格低于协议 4 枚上限。
+void ApplyPromptCaching(json& body) {
+    const json ephemeral{{"type", "ephemeral"}};
+    if (auto sys_it = body.find("system");
+        sys_it != body.end() && sys_it->is_string() && !sys_it->get<std::string>().empty()) {
+        std::string sys_text = sys_it->get<std::string>();
+        *sys_it = json::array({json{
+            {"type", "text"},
+            {"text", std::move(sys_text)},
+            {"cache_control", ephemeral},
+        }});
+    }
+
+    auto msgs_it = body.find("messages");
+    if (msgs_it == body.end() || !msgs_it->is_array() || msgs_it->empty()) {
+        return;
+    }
+    json& messages = *msgs_it;
+    const auto tail_pos = FindLastCacheableBlock(messages, messages.size());
+    if (!tail_pos.has_value()) {
+        return;
+    }
+    messages[tail_pos->first]["content"][tail_pos->second]["cache_control"] = ephemeral;
+
+    std::size_t prev_search_end = tail_pos->first;
+    for (std::size_t i = tail_pos->first; i > 0; --i) {
+        const std::size_t idx = i - 1;
+        if (messages[idx].is_object() && messages[idx].value("role", std::string()) == "assistant") {
+            prev_search_end = idx;
+            break;
+        }
+    }
+    if (const auto prev_pos = FindLastCacheableBlock(messages, prev_search_end); prev_pos.has_value()) {
+        messages[prev_pos->first]["content"][prev_pos->second]["cache_control"] = ephemeral;
+    }
+}
+
 }  // namespace
 
 // 拼出 Anthropic Messages API 的请求体(stream: true 恒开,M1 只走流式)。
@@ -178,7 +267,7 @@ std::optional<json> BuildThinkingJson(const Request& request) {
 // wire_map 非空时,消息拍平的下标对照(差距清单 §8.2 第 7 条)随拼装
 // 同路产出——只观察、不影响出口 JSON 一个字节。
 json BuildRequestJson(const Request& request, bool native_web_search, const json& extra_body,
-                      WireMessageMap* wire_map) {
+                      WireMessageMap* wire_map, bool prompt_caching) {
     json body;
     body["model"] = request.model;
     // max_tokens 是 anthropic 协议的必填字段:unset 时落公开兜底
@@ -318,6 +407,10 @@ json BuildRequestJson(const Request& request, bool native_web_search, const json
         body["tools"] = tools;
     }
 
+    if (prompt_caching) {
+        ApplyPromptCaching(body);
+    }
+
     // extra_body 永远在最后合并:所有内置逻辑(thinking/native_web_search/
     // messages/tools)都拼完了,extra_body 里的值才浅合并进来、键冲突时
     // 整个覆盖掉前面算出来的值——这样用户才能靠它压过内置的 thinking 字段
@@ -422,7 +515,7 @@ void AnthropicBackend::ForceMaxOutputTokensOverride(Request& request, int tokens
 AnthropicBackend::AnthropicBackend(std::string base_url, std::string auth_token, int connect_timeout_ms,
                                     int stream_idle_timeout_secs, bool native_web_search,
                                     nlohmann::json extra_body, std::map<std::string, std::string> extra_headers,
-                                    int request_hard_timeout_secs)
+                                    int request_hard_timeout_secs, bool prompt_caching)
     : base_url_(std::move(base_url)),
       auth_token_(std::move(auth_token)),
       connect_timeout_ms_(connect_timeout_ms),
@@ -430,7 +523,8 @@ AnthropicBackend::AnthropicBackend(std::string base_url, std::string auth_token,
       native_web_search_(native_web_search),
       extra_body_(std::move(extra_body)),
       extra_headers_(std::move(extra_headers)),
-      request_hard_timeout_secs_(request_hard_timeout_secs) {}
+      request_hard_timeout_secs_(request_hard_timeout_secs),
+      prompt_caching_(prompt_caching) {}
 
 std::expected<void, Error> AnthropicBackend::send_stream(
     const Request& request,
@@ -548,7 +642,7 @@ PreparedWireRequest AnthropicBackend::PrepareWireRequest(const Request& request)
     SanitizeRequest(sanitized_request);
     PreparedWireRequest prepared;
     WireMessageMap map;
-    prepared.body = BuildRequestJson(sanitized_request, native_web_search_, extra_body_, &map);
+    prepared.body = BuildRequestJson(sanitized_request, native_web_search_, extra_body_, &map, prompt_caching_);
     // 容器被 extra_body 覆盖时 BuildRequestJson 把 map 置空(container 空
     // 串)——不可得,不冒充。
     if (!map.container.empty()) {

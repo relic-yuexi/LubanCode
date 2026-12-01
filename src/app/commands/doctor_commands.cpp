@@ -1110,7 +1110,9 @@ void RunCacheProbe(const DoctorContext& context, int rounds) {
             if (config.wire == lubancode::config::Wire::GoogleGenerateContent) {
                 return lubancode::api::gemini::BuildRequestJson(request, config.extra_body).dump();
             }
-            return lubancode::api::anthropic::BuildRequestJson(request, false, config.extra_body).dump();
+            return lubancode::api::anthropic::BuildRequestJson(
+                       request, config.native_web_search, config.extra_body, nullptr, config.prompt_caching)
+                .dump();
         };
         std::size_t common = probes.designed_prefix_bytes;  // 上限:设计前缀
         std::string previous = dump_request(probes.requests[0]);

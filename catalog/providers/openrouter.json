@@ -1558,6 +1558,7 @@
       "base_url": "https://openrouter.ai/api",
       "key_env": "OPENROUTER_API_KEY",
       "default_model": "openai/gpt-5.4",
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",

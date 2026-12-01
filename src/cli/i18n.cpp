@@ -1806,6 +1806,7 @@ const Entry kZhCN[] = {
      "  /provider switch <名字> [模型]\n"
      "  /provider remove <名字>\n"
      "  /provider set <名字> native_web_search on|off   开关服务端原生联网搜索(也认 true/false、1/0)\n"
+     "  /provider set <名字> prompt_caching on|off      开关 Anthropic 显式前缀缓存断点(cache_control)\n"
      "  /provider set <名字> extra_body <JSON object>   设置该端每次请求要附带的额外顶层字段(浅合并,"
      "覆盖内置字段;传 {} 或空清掉)\n"
      "  /provider set <名字> extra_header <头名> <值>    设置该端每次请求要附带的额外 HTTP 头(同名覆盖"
@@ -1818,6 +1819,7 @@ const Entry kZhCN[] = {
     {"cmd.provider.extra_api_key", "; api_key={0}"},
     {"cmd.provider.extra_effort", "; effort={0}"},
     {"cmd.provider.extra_web_search", "; native_web_search=on"},
+    {"cmd.provider.extra_prompt_caching", "; prompt_caching=on"},
     {"cmd.provider.extra_body_hint", "; extra_body={0}键"},
     {"cmd.provider.extra_headers_hint", "; extra_headers={0}条"},
     {"cmd.provider.added", "已添 provider {0},写进全局配置 {1}。"},
@@ -1853,7 +1855,7 @@ const Entry kZhCN[] = {
      "用法: /provider add [名字](进向导),或 /provider add <名字> <base_url> <anthropic|responses|chat_"
      "completions> [--key-env 变量名] [--key 明文key] [--model 模型] [--effort 档位] [--window 大小]"},
     {"cmd.provider.usage_short.remove", "用法: /provider remove <名字>"},
-    {"cmd.provider.usage_short.set", "用法: /provider set <名字> <字段> <值>(字段: auth、native_web_search、extra_body、extra_header)"},
+    {"cmd.provider.usage_short.set", "用法: /provider set <名字> <字段> <值>(字段: auth、native_web_search、prompt_caching、extra_body、extra_header)"},
     {"cmd.provider.usage_short.edit", "用法: /provider edit <名字>(裸敲开选择列表)"},
 
     // ---- /provider edit(容错单) ----
@@ -1916,7 +1918,7 @@ const Entry kZhCN[] = {
     {"cmd.provider.set_failed", "设置 provider 失败: {0}"},
     {"cmd.provider.commit_unconfirmed",
      "注意: {0} 的新内容已写进文件并可见,但断电耐久未确认(目录刷盘失败)——按已提交处理,不回滚。"},
-    {"cmd.provider.set_unknown_field", "不认得的字段: {0}(眼下只认 native_web_search、extra_body、extra_header、auth)"},
+    {"cmd.provider.set_unknown_field", "不认得的字段: {0}(眼下只认 native_web_search、prompt_caching、extra_body、extra_header、auth)"},
     {"cmd.provider.set_active_applied", "provider {0} 正在用，已立即生效，不用再 /provider switch。"},
     {"cmd.provider.extra_body_invalid_json", "extra_body 不是合法 JSON: {0}"},
     {"cmd.provider.extra_body_not_object", "extra_body 得是一个 JSON object(花括号包着的键值对),不是别的类型。"},
@@ -3729,6 +3731,7 @@ const Entry kEn[] = {
      "  /provider remove <name>\n"
      "  /provider set <name> native_web_search on|off   toggle server-side native web search "
      "(also accepts true/false, 1/0)\n"
+     "  /provider set <name> prompt_caching on|off      toggle Anthropic explicit prompt caching breakpoints\n"
      "  /provider set <name> extra_body <JSON object>   extra top-level request fields to attach on every "
      "request (shallow merge, overrides built-in fields; pass {} or empty to clear)\n"
      "  /provider set <name> extra_header <Header-Name> <value>   extra HTTP header to attach on every request "
@@ -3741,6 +3744,7 @@ const Entry kEn[] = {
     {"cmd.provider.extra_api_key", "; api_key={0}"},
     {"cmd.provider.extra_effort", "; effort={0}"},
     {"cmd.provider.extra_web_search", "; native_web_search=on"},
+    {"cmd.provider.extra_prompt_caching", "; prompt_caching=on"},
     {"cmd.provider.extra_body_hint", "; extra_body={0} key(s)"},
     {"cmd.provider.extra_headers_hint", "; extra_headers={0} entr(y/ies)"},
     {"cmd.provider.added", "Added provider {0} and saved it to global config {1}."},
@@ -3783,7 +3787,7 @@ const Entry kEn[] = {
      "[--window SIZE]"},
     {"cmd.provider.usage_short.remove", "Usage: /provider remove <name>"},
     {"cmd.provider.usage_short.set",
-     "Usage: /provider set <name> <field> <value> (fields: auth, native_web_search, extra_body, extra_header)"},
+     "Usage: /provider set <name> <field> <value> (fields: auth, native_web_search, prompt_caching, extra_body, extra_header)"},
     {"cmd.provider.usage_short.edit", "Usage: /provider edit <name> (bare opens a picker)"},
 
     // ---- /provider edit (typo unit) ----
@@ -3848,8 +3852,8 @@ const Entry kEn[] = {
     {"cmd.provider.commit_unconfirmed",
      "Note: the new content of {0} is written and visible, but power-loss durability is unconfirmed (directory "
      "flush failed) - treated as committed, not rolled back."},
-    {"cmd.provider.set_unknown_field", "Unknown field: {0} (only native_web_search, extra_body, extra_header, "
-                                        "auth are supported for now)"},
+    {"cmd.provider.set_unknown_field", "Unknown field: {0} (only native_web_search, prompt_caching, extra_body, "
+                                        "extra_header, auth are supported for now)"},
     {"cmd.provider.set_active_applied",
      "Provider {0} is currently active; the change took effect immediately, no need to /provider switch."},
     {"cmd.provider.extra_body_invalid_json", "extra_body is not valid JSON: {0}"},
