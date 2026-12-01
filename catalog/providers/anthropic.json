@@ -673,6 +673,54 @@
             "server_tool_search": "regex"
           }
         },
+        "claude-opus-5-5": {
+          "name": "Claude Opus 5.5",
+          "context_window": 1000000,
+          "max_output": 128000,
+          "default_think": "high",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "toggle": "thinking_type",
+              "toggle_on": "adaptive",
+              "effort_path": "output_config.effort",
+              "budget_path": "none",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://openrouter.ai/api/v1/models",
+            "checked": "2026-10-04",
+            "kind": "official-api",
+            "note": "窗口与能力对齐 OpenRouter 官方目录；推理方言沿用 Claude 5 adaptive effort，标未验证。"
+          }
+        },
         "claude-opus-5-fast": {
           "name": "Claude Opus 5 (Fast)",
           "context_window": 1000000,
@@ -911,6 +959,58 @@
             "dialect": {
               "effort_path": "output_config.effort"
             }
+          }
+        },
+        "claude-sonnet-5-5": {
+          "name": "Claude Sonnet 5.5",
+          "context_window": 1000000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              },
+              {
+                "kind": "toggle"
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "none"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "toggle": "thinking_type",
+              "toggle_on": "adaptive",
+              "effort_path": "output_config.effort",
+              "budget_path": "none",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://openrouter.ai/api/v1/models",
+            "checked": "2026-10-04",
+            "kind": "official-api",
+            "note": "窗口与能力对齐 OpenRouter 官方目录；推理方言沿用 Claude 5 adaptive effort，标未验证。"
           }
         },
         "claude-sonnet-latest": {

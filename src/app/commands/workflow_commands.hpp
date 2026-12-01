@@ -158,6 +158,7 @@ struct WorkflowExecutorContext {
     std::string provider;                       // active_provider
     std::string model;                          // *current_model
     std::string effort;                         // *current_think
+    std::optional<lubancode::config::Wire> wire;  // 当前会话 wire(跨家推理档案收口)
     const lubancode::config::ModelCatalog* model_catalog = nullptr;  // reasoning 档;可空
     lubancode::agent::AgentRuntimeProfile agent_profile;  // main_agent 的运行档案副本
     lubancode::runtime::EventSink* event_sink = nullptr;  // 会话 fanout;可空

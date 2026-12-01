@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -339,16 +340,147 @@ const ModelCatalogEntry* ModelCatalog::FindBySlug(const std::string& slug) const
     return nullptr;
 }
 
+namespace {
+
+// 第三方 Anthropic 兼容端(kiro/OpenRouter/反代网关)常把 Claude 模型写成点号
+// 版本号(claude-sonnet-5.5 / claude-sonnet-4.6)、挂厂商前缀(anthropic/...)或带
+// 发布日期后缀(-20261004),而 Anthropic 官方目录使用连字符(claude-sonnet-5-5)。
+// 只对 ASCII "claude-" 前缀做确定性归一,绝不触碰其他厂商模型名。
+std::string CanonicalClaudeCatalogSlug(std::string_view slug) {
+    if (!slug.empty() && slug.front() == '~') {
+        slug.remove_prefix(1);
+    }
+    constexpr std::string_view kVendorPrefix = "anthropic/";
+    if (slug.size() > kVendorPrefix.size() && slug.substr(0, kVendorPrefix.size()) == kVendorPrefix) {
+        slug.remove_prefix(kVendorPrefix.size());
+    }
+    constexpr std::string_view kClaudePrefix = "claude-";
+    if (slug.size() <= kClaudePrefix.size() || slug.substr(0, kClaudePrefix.size()) != kClaudePrefix) {
+        return {};
+    }
+    std::string normalized(slug);
+    for (std::size_t i = 1; i + 1 < normalized.size(); ++i) {
+        if (normalized[i] == '.' &&
+            std::isdigit(static_cast<unsigned char>(normalized[i - 1])) != 0 &&
+            std::isdigit(static_cast<unsigned char>(normalized[i + 1])) != 0) {
+            normalized[i] = '-';
+        }
+    }
+    if (normalized.size() > 9) {
+        const std::size_t suffix = normalized.size() - 9;
+        if (normalized[suffix] == '-' && normalized[suffix + 1] == '2' && normalized[suffix + 2] == '0') {
+            bool all_digits = true;
+            for (std::size_t i = suffix + 3; i < normalized.size(); ++i) {
+                if (std::isdigit(static_cast<unsigned char>(normalized[i])) == 0) {
+                    all_digits = false;
+                    break;
+                }
+            }
+            if (all_digits) {
+                normalized.resize(suffix);
+            }
+        }
+    }
+    return normalized;
+}
+
+void InheritMissingCatalogFields(ModelCatalogEntry& target, const ModelCatalogEntry& base) {
+    if (target.display_name.empty()) {
+        target.display_name = base.display_name;
+    }
+    if (target.description.empty()) {
+        target.description = base.description;
+    }
+    if (target.default_think.empty()) {
+        target.default_think = base.default_think;
+    }
+    if (target.supported_think_levels.empty() && target.reasoning.empty()) {
+        target.supported_think_levels = base.supported_think_levels;
+        target.reasoning = base.reasoning;
+    } else if (!base.reasoning.empty()) {
+        // models.json 没有 dialect/wireDialect 语法:用户只手写了档位表时,
+        // 仍补齐内置落线方言与开关能力,不让 output_config.effort 退回旧预算表。
+        if (target.reasoning.dialect.empty()) {
+            target.reasoning.dialect = base.reasoning.dialect;
+        }
+        if (target.reasoning.wire_dialect.empty()) {
+            target.reasoning.wire_dialect = base.reasoning.wire_dialect;
+        }
+        if (!target.supported_think_levels.empty()) {
+            target.reasoning.supports_effort = true;
+        } else if (!target.reasoning.supports_effort) {
+            target.reasoning.supports_effort = base.reasoning.supports_effort;
+        }
+        if (!target.reasoning.supports_toggle) {
+            target.reasoning.supports_toggle = base.reasoning.supports_toggle;
+        }
+        if (!target.reasoning.budget_min.has_value()) {
+            target.reasoning.budget_min = base.reasoning.budget_min;
+        }
+        if (!target.reasoning.budget_max.has_value()) {
+            target.reasoning.budget_max = base.reasoning.budget_max;
+        }
+    }
+    if (target.base_instructions.empty()) {
+        target.base_instructions = base.base_instructions;
+    }
+    if (!target.context_window_tokens.has_value()) {
+        target.context_window_tokens = base.context_window_tokens;
+    }
+    if (!target.max_output_tokens.has_value()) {
+        target.max_output_tokens = base.max_output_tokens;
+    }
+    for (const auto& [key, val] : base.capabilities) {
+        target.capabilities.try_emplace(key, val);
+    }
+    if (!target.deferred_tools.declared &&
+        (target.provider_id.empty() || target.provider_id == base.provider_id)) {
+        target.deferred_tools = base.deferred_tools;
+    }
+}
+
+}  // namespace
+
 const ModelCatalogEntry* ModelCatalog::FindByProviderAndSlug(const std::string& provider,
                                                               const std::string& slug) const {
     // 用户目录条目没有 provider_id，照旧压过内置档案。
     for (const auto& entry : models) {
         if (entry.provider_id.empty() && entry.slug == slug) return &entry;
     }
+    const ModelCatalogEntry* exact_provider = nullptr;
     for (const auto& entry : models) {
-        if (entry.provider_id == provider && entry.slug == slug) return &entry;
+        if (entry.provider_id == provider && entry.slug == slug) {
+            exact_provider = &entry;
+            break;
+        }
     }
-    return FindBySlug(slug);
+    if (exact_provider != nullptr &&
+        (!exact_provider->reasoning.empty() || !exact_provider->supported_think_levels.empty())) {
+        return exact_provider;
+    }
+    const ModelCatalogEntry* exact_slug = exact_provider != nullptr ? exact_provider : FindBySlug(slug);
+    if (exact_slug != nullptr &&
+        (!exact_slug->reasoning.empty() || !exact_slug->supported_think_levels.empty())) {
+        return exact_slug;
+    }
+    const std::string canonical = CanonicalClaudeCatalogSlug(slug);
+    if (!canonical.empty() && canonical != slug) {
+        for (const auto& entry : models) {
+            if (entry.provider_id.empty() && entry.slug == canonical) return &entry;
+        }
+        if (!provider.empty()) {
+            for (const auto& entry : models) {
+                if (entry.provider_id == provider && entry.slug == canonical) return &entry;
+            }
+        }
+        for (const auto& entry : models) {
+            if (entry.provider_id == "anthropic" && entry.slug == canonical) return &entry;
+        }
+        if (const auto* by_canonical = FindBySlug(canonical); by_canonical != nullptr) {
+            return by_canonical;
+        }
+    }
+    return exact_slug;
 }
 
 std::optional<std::string> ModelCatalogPath() {
@@ -396,6 +528,36 @@ ModelCatalog ParseModelCatalogJson(const std::string& json_text, const std::stri
     return catalog;
 }
 
+ModelCatalog MergeUserAndBuiltinModelCatalog(ModelCatalog user, const ModelCatalog& builtin) {
+    // 1. 用户条目缺省的能力字段(尤其是 RememberModelChoiceInCatalog 落的
+    //    {"slug","provider_id","display_name"} 最小落痕)从内置条目补齐,
+    //    显式写过的字段保持优先,不让选型落痕把推理方言与档位表冲成空白。
+    for (auto& user_entry : user.models) {
+        if (const auto* base = builtin.FindByProviderAndSlug(user_entry.provider_id, user_entry.slug);
+            base != nullptr) {
+            InheritMissingCatalogFields(user_entry, *base);
+        }
+    }
+    // 2. 全局用户条目(provider_id 空)压过所有同名内置条目;带 provider_id 的
+    //    用户条目只覆盖同一 (provider_id, slug),保留其他 provider 的内置条目。
+    const std::size_t user_count = user.models.size();
+    for (const auto& entry : builtin.models) {
+        bool overridden = false;
+        for (std::size_t i = 0; i < user_count; ++i) {
+            const auto& u = user.models[i];
+            if (u.slug == entry.slug && (u.provider_id.empty() || u.provider_id == entry.provider_id)) {
+                overridden = true;
+                break;
+            }
+        }
+        if (!overridden) {
+            user.models.push_back(entry);
+        }
+    }
+    user.warnings.insert(user.warnings.end(), builtin.warnings.begin(), builtin.warnings.end());
+    return user;
+}
+
 ModelCatalog LoadModelCatalog() {
     ModelCatalog builtin = BuiltinModelsFromProviderCatalog();
     const auto path = ModelCatalogPath();
@@ -416,12 +578,7 @@ ModelCatalog LoadModelCatalog() {
     std::ostringstream buffer;
     buffer << file.rdbuf();
     ModelCatalog user = ParseModelCatalogJson(buffer.str(), *path);
-    // 用户 models.json 优先；同 slug 的用户条目压过各家内置条目。
-    for (const auto& entry : builtin.models) {
-        if (user.FindBySlug(entry.slug) == nullptr) user.models.push_back(entry);
-    }
-    user.warnings.insert(user.warnings.end(), builtin.warnings.begin(), builtin.warnings.end());
-    return user;
+    return MergeUserAndBuiltinModelCatalog(std::move(user), builtin);
 }
 
 std::expected<void, std::string> RememberModelChoiceInCatalog(const std::string& models_json_path,
@@ -523,6 +680,9 @@ CatalogApplication ComputeCatalogApplication(const ModelCatalog& catalog, const 
                                               bool window_explicitly_configured) {
     CatalogApplication out;
     const ModelCatalogEntry* entry = catalog.FindBySlug(slug);
+    if (entry == nullptr) {
+        entry = catalog.FindByProviderAndSlug(std::string(), slug);
+    }
     if (entry == nullptr) {
         return out;  // 不在目录:什么都不应用,base_instructions 空串 = 该清掉
     }

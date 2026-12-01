@@ -237,6 +237,11 @@ lubancode::tools::DetachedAgentBackend SessionStack::BuildDetachedBackend() cons
     out.provider = active_provider;
     out.request_profile.model = *current_model;
     out.request_profile.reasoning_effort = *current_think;
+    if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, *current_model);
+        entry != nullptr) {
+        out.request_profile.reasoning =
+            lubancode::config::AdaptReasoningForWire(entry->reasoning, config_result.config.wire);
+    }
     // 跨轮保留选择随后台快照走(P1):派出那一刻抄一份,与 effort 同一套
     // 覆盖规矩——后台任务不该中途被会话层的 /think history 改了形状。
     out.request_profile.reasoning_history = *current_think_history;
@@ -266,9 +271,16 @@ std::function<lubancode::tools::DetachedAgentBackend()> SessionStack::BuildFroze
     const std::string model = *current_model;
     const std::string think = *current_think;
     const auto history = *current_think_history;
+    lubancode::api::ReasoningConfig reasoning;
+    if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, model);
+        entry != nullptr) {
+        const lubancode::config::Wire wire =
+            config != nullptr ? config->wire : config_result.config.wire;
+        reasoning = lubancode::config::AdaptReasoningForWire(entry->reasoning, wire);
+    }
     const std::string instructions = *current_model_instructions;
     const auto soul = soul_session;
-    return [config, provider, model, think, history, instructions, soul]()
+    return [config, provider, model, think, history, reasoning = std::move(reasoning), instructions, soul]()
                -> lubancode::tools::DetachedAgentBackend {
         lubancode::tools::DetachedAgentBackend out;
         if (config != nullptr) {
@@ -277,6 +289,7 @@ std::function<lubancode::tools::DetachedAgentBackend()> SessionStack::BuildFroze
         out.provider = provider;
         out.request_profile.model = model;
         out.request_profile.reasoning_effort = think;
+        out.request_profile.reasoning = reasoning;
         out.request_profile.reasoning_history = history;
         out.model_instructions = instructions;
         out.soul = soul->content;
@@ -287,6 +300,7 @@ std::function<lubancode::tools::DetachedAgentBackend()> SessionStack::BuildFroze
 // 构造 = 原控制器初始化列表的装配(成员声明序即装配序)。
 SessionStack::SessionStack(const InteractiveSessionOptions& options)
     : config_result(options.config_result),
+      model_catalog(options.model_catalog),
       home_dir(lubancode::config::PersonalMaterialsHomeDir()),
       official_skills_dir(lubancode::platform::OfficialSkillsDir()),
       package_snapshot(BuildStartupPackageSnapshot(config_result.config, options.package_dirs)),

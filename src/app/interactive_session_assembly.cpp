@@ -1352,7 +1352,8 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     main_agent_profile.request.reasoning_history = *current_think_history;
     if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, *current_model);
         entry != nullptr) {
-        main_agent_profile.request.reasoning = entry->reasoning;
+        main_agent_profile.request.reasoning =
+            lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
     }
     main_agent_profile.runtime = main_profile;
     // Token 账本单 A1:ResolvedPromptBuilder 底账与 system_prompt 同一次
@@ -1551,7 +1552,7 @@ void TerminalSessionController::SyncAgentRequestPolicy() {
     request.reasoning_history = *current_think_history;
     if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, *current_model);
         entry != nullptr) {
-        request.reasoning = entry->reasoning;
+        request.reasoning = lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
     }
     // 动态工具 P3:原生声明随模型能力重算——/model 切到目录未声明
     // deferred_tools 的模型时,defer_loading 与服务端搜索声明一并停发

@@ -135,6 +135,14 @@ std::expected<ProviderCatalogRefresh, std::string> RefreshProviderCatalog(
 // 返回空串(调用方自行打"兼容形状"那条)。
 std::string DescribeReasoningDialect(const lubancode::api::ReasoningWireDialect& dialect);
 
+// 跨 provider 借用目录推理档案时按当前连接 wire 收口:方言与当前 wire
+// 相容则原样保留(如自定义 anthropic-messages 端借用 Claude 的
+// output_config.effort);不相容则剥掉跨协议方言与 wire_dialect,只保留
+// 抽象档位能力(supports_effort / supported_efforts / declined),交给目标
+// wire 走自家原生字段(如 chat 的 reasoning_effort、responses 的 reasoning.effort)。
+lubancode::api::ReasoningConfig AdaptReasoningForWire(lubancode::api::ReasoningConfig reasoning,
+                                                      Wire wire);
+
 // 从预设生一条本地 provider 配置。目录只给默认值，落盘后用户仍可自由改。
 ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset);
 

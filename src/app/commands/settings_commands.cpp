@@ -2605,10 +2605,17 @@ CommandFlow HandleSlashThink(const SettingsCommandContext& ctx, const lubancode:
         const config::ProviderPreset* preset = catalog.FindProvider(*ctx.active_provider);
         const config::ProviderCatalogModel* model =
             preset != nullptr ? preset->FindModel(*ctx.current_model) : nullptr;
-        if (model != nullptr && !model->reasoning.dialect.empty()) {
+        const lubancode::api::ReasoningConfig effective_reasoning =
+            model != nullptr
+                ? lubancode::config::AdaptReasoningForWire(model->reasoning, ctx.config->wire)
+                : (entry != nullptr
+                       ? lubancode::config::AdaptReasoningForWire(entry->reasoning, ctx.config->wire)
+                       : lubancode::api::ReasoningConfig{});
+        const bool dialect_verified = model != nullptr && effective_reasoning.dialect.verified;
+        if (!effective_reasoning.dialect.empty()) {
             TermOut() << "落线形状: "
-                      << lubancode::config::DescribeReasoningDialect(model->reasoning.dialect)
-                      << (model->reasoning.dialect.verified ? "  [已验证]" : "  [未验证]")
+                      << lubancode::config::DescribeReasoningDialect(effective_reasoning.dialect)
+                      << (dialect_verified ? "  [已验证]" : "  [未验证]")
                       << "\n";
         } else {
             TermOut() << "落线形状: 目录未声明方言,走兼容形状(未验证)。\n";
@@ -2628,19 +2635,22 @@ CommandFlow HandleSlashThink(const SettingsCommandContext& ctx, const lubancode:
         };
         const bool replay_enabled =
             *ctx.current_think_history != lubancode::api::ReasoningHistoryMode::Disabled &&
-            !lubancode::api::ReasoningEffortIsOff(*ctx.current_think,
-                entry != nullptr ? entry->reasoning : lubancode::api::ReasoningConfig{});
-        const std::string field = model != nullptr && !model->reasoning.dialect.replay_field.empty()
-                                      ? model->reasoning.dialect.replay_field
-                                      : ctx.config->reasoning_replay_field;
+            !lubancode::api::ReasoningEffortIsOff(*ctx.current_think, effective_reasoning);
+        std::string field = !effective_reasoning.dialect.replay_field.empty()
+                                ? effective_reasoning.dialect.replay_field
+                                : ctx.config->reasoning_replay_field;
+        if (field.empty() && ctx.config->wire == lubancode::config::Wire::Anthropic) {
+            field = "thinking";
+        } else if (field.empty() && ctx.config->wire == lubancode::config::Wire::GoogleGenerateContent) {
+            field = "thought";
+        }
         TermOut() << replay_line(replay_enabled ? "always" : "off", field, "用户开关") << "\n";
         // P1:跨轮保留选择一行(验收:本轮开关/effort/replay/history mode
         // 分别可见)。模型能力行顺带说明这个选择在这个模型上是什么身份。
-        const lubancode::api::ReasoningConfig empty_reasoning;
         TermOut() << "历史保留: "
                   << ThinkHistoryModeName(*ctx.current_think_history)
                   << "\n";
-        TermOut() << ThinkHistorySupportLine(entry != nullptr ? entry->reasoning : empty_reasoning) << "\n";
+        TermOut() << ThinkHistorySupportLine(effective_reasoning) << "\n";
     }
     // 五层后端退役(批四):effort 的即时生效改走皮上的 request 档案,
     // 下一份请求带上新档位。

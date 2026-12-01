@@ -848,6 +848,15 @@ std::string DescribeReasoningDialect(const lubancode::api::ReasoningWireDialect&
     return out;
 }
 
+lubancode::api::ReasoningConfig AdaptReasoningForWire(lubancode::api::ReasoningConfig reasoning,
+                                                      Wire wire) {
+    if (!reasoning.dialect.empty() && !CheckDialectMatchesWire(reasoning.dialect, wire, "").has_value()) {
+        reasoning.dialect = {};
+        reasoning.wire_dialect.clear();
+    }
+    return reasoning;
+}
+
 ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset) {
     ProviderConfig provider;
     provider.name = preset.id;

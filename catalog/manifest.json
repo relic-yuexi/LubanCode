@@ -1,6 +1,6 @@
 {
   "source_schema_version": 2,
-  "revision": "2026-10-04",
+  "revision": "2026-12-01",
   "shards": [
     "providers/openai.json",
     "providers/anthropic.json",
