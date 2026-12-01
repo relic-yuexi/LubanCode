@@ -14,6 +14,16 @@ set(LUBANCODE_VERSION "${CMAKE_MATCH_1}")
 
 project(lubancode VERSION "${LUBANCODE_VERSION}" LANGUAGES CXX)
 
+set(LUBANCODE_RELEASE_VERSION "" CACHE STRING
+    "完整发行版本号(含可选预发布后缀,如 0.26.283-beta.3);留空时沿用 src/app/version.hpp")
+if(LUBANCODE_RELEASE_VERSION)
+  if(NOT LUBANCODE_RELEASE_VERSION MATCHES "^${LUBANCODE_VERSION}(-[A-Za-z0-9.-]+)?$")
+    message(FATAL_ERROR
+      "LUBANCODE_RELEASE_VERSION(${LUBANCODE_RELEASE_VERSION}) 须以源码版本 ${LUBANCODE_VERSION} 开头")
+  endif()
+  add_compile_definitions(LUBANCODE_BUILD_VERSION="${LUBANCODE_RELEASE_VERSION}")
+endif()
+
 unset(_lubancode_version_header)
 unset(_lubancode_version_match)
 

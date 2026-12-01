@@ -103,10 +103,24 @@ jobs:
       - name: Configure
         shell: bash
         run: |
+          rel_ver="${GITHUB_REF_NAME#v}"
           if [ "${{ matrix.name }}" = "linux-x64" ]; then
-            cmake -B build -S .               -DCMAKE_BUILD_TYPE=Release               -DBUILD_TESTING=OFF               -DLUBANCODE_USE_CODELOAD=OFF               -DCMAKE_C_COMPILER="$CC"               -DCMAKE_CXX_COMPILER="$CXX"               -DCMAKE_CXX_STANDARD=23               -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc -ldl"               -DOPENSSL_ROOT_DIR=/opt/openssl-static
+            cmake -B build -S . \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF \
+              -DLUBANCODE_USE_CODELOAD=OFF \
+              -DLUBANCODE_RELEASE_VERSION="$rel_ver" \
+              -DCMAKE_C_COMPILER="$CC" \
+              -DCMAKE_CXX_COMPILER="$CXX" \
+              -DCMAKE_CXX_STANDARD=23 \
+              -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc -ldl" \
+              -DOPENSSL_ROOT_DIR=/opt/openssl-static
           else
-            cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLUBANCODE_USE_CODELOAD=OFF
+            cmake -B build -S . \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=OFF \
+              -DLUBANCODE_USE_CODELOAD=OFF \
+              -DLUBANCODE_RELEASE_VERSION="$rel_ver"
           fi
         env:
           CC: ${{ env.CC }}
@@ -119,11 +133,9 @@ jobs:
       - name: Verify packaged executable version
         shell: bash
         run: |
-          # 预发布 tag(vX.Y.Z-beta.1)先剥 'v' 前缀再剥 '-尾巴' 才是期望版
-          # 本:exe 印的是源码版本(kVersion,无后缀)。正式 tag 走同一条路,
-          # 期望值与旧算法一字不差。
+          # 正式版(vX.Y.Z)与预发布版(vX.Y.Z-beta.N)均原样输出剥掉 'v' 后的完整版本号,
+          # 确保启动横幅、--version 与更新器对预发布具体轮次一目了然。
           ver="${GITHUB_REF_NAME#v}"
-          ver="${ver%%-*}"
           expected="lubancode $ver"
           actual=$("${{ matrix.exe }}" --version | tr -d '\r')
           test "$actual" = "$expected" || {

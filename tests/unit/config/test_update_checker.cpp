@@ -116,9 +116,9 @@ TEST_CASE("PickAssetForPlatform: 按平台精确挑,挑不到明说") {
     CHECK(missing.error().find("linux-x64") != std::string::npos);
 }
 
-TEST_CASE("ExeVersionFromTag: 剥 v 与预发布尾巴(release.yml 口径)") {
+TEST_CASE("ExeVersionFromTag: 剥 v 与构建元数据并保留预发布后缀(release.yml 口径)") {
     CHECK(config::ExeVersionFromTag("v0.26.300") == "0.26.300");
     CHECK(config::ExeVersionFromTag("0.26.300") == "0.26.300");
-    CHECK(config::ExeVersionFromTag("v1.0.0-beta.1") == "1.0.0");
-    CHECK(config::ExeVersionFromTag("v1.0.0-rc.1") == "1.0.0");
+    CHECK(config::ExeVersionFromTag("v1.0.0-beta.1") == "1.0.0-beta.1");
+    CHECK(config::ExeVersionFromTag("v1.0.0-rc.1+build.7") == "1.0.0-rc.1");
 }
