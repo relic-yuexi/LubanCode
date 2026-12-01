@@ -283,6 +283,16 @@ struct Field {
 std::vector<std::string> RenderKeyValues(std::string_view title, const std::vector<Field>& fields,
                                          const Theme& theme, BoxStyle style, int width = 0);
 
+// 键值对助手·框内折行版(工具确认参数预览用):长命令/多行参数不能像状态
+// 摘要那样截掉尾巴(用户确认的是完整入参),也不能超出终端列宽触发物理硬
+// 折行劈碎边框。width > 0 时按 value 列预算做词/路径边界优先、字素簇兜
+// 底的软折行,续行补齐 key 列空白并保留左右竖线闭合;max_value_lines > 0
+// 时对单字段折行后的视觉行数封顶(末行尾补 "...")防巨长脚本撑爆视口。
+// 整框宽度按实际最长行紧凑自适应且不超过 width。plain 主题同样退无框纯文本。
+std::vector<std::string> RenderKeyValuesWrapped(std::string_view title, const std::vector<Field>& fields,
+                                                const Theme& theme, BoxStyle style, int width = 0,
+                                                int max_value_lines = 0);
+
 }  // namespace lubancode::cli::frame
 
 }  // namespace lubancode::cli

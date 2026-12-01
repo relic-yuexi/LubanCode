@@ -296,6 +296,21 @@ TEST_CASE("ChoosePosixShell: 不填有 bash 用 bash,没 bash 回落 sh,sh 点�
     CHECK(c.id == "sh");
 }
 
+TEST_CASE("ResolveEffectiveShell: 未传 shell 时按平台取默认,显式传时原样采用") {
+    using lubancode::tools::run_command_detail::ResolveEffectiveShell;
+    const nlohmann::json omitted = nlohmann::json{{"command", "echo ok"}};
+    const nlohmann::json empty_shell = nlohmann::json{{"command", "echo ok"}, {"shell", ""}};
+    const nlohmann::json explicit_cmd = nlohmann::json{{"command", "echo ok"}, {"shell", "cmd"}};
+    const nlohmann::json explicit_sh = nlohmann::json{{"command", "echo ok"}, {"shell", "sh"}};
+
+    CHECK(ResolveEffectiveShell(omitted, /*is_windows=*/true, std::nullopt) == "powershell");
+    CHECK(ResolveEffectiveShell(empty_shell, /*is_windows=*/true, std::nullopt) == "powershell");
+    CHECK(ResolveEffectiveShell(omitted, /*is_windows=*/false, std::string("/bin/bash")) == "bash");
+    CHECK(ResolveEffectiveShell(omitted, /*is_windows=*/false, std::nullopt) == "sh");
+    CHECK(ResolveEffectiveShell(explicit_cmd, /*is_windows=*/true, std::nullopt) == "cmd");
+    CHECK(ResolveEffectiveShell(explicit_sh, /*is_windows=*/false, std::string("/bin/bash")) == "sh");
+}
+
 TEST_CASE("FillMissingEnv: 只补父环境没设的,设过(含空串)的不动") {
     using lubancode::tools::run_command_detail::FillMissingEnv;
     using lubancode::tools::run_command_detail::NonInteractiveEnvDefaults;

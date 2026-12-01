@@ -848,6 +848,10 @@ std::vector<std::string> WrapInBox(const std::vector<RowOut>& content, std::stri
         }
         inner = (std::max)(inner, static_cast<int>(DisplayWidthUtf8(std::string{title})) + 3);
     }
+    int actual_inner = inner;
+    for (const RowOut& row : content) {
+        actual_inner = (std::max)(actual_inner, row.cols);
+    }
     std::vector<std::string> lines;
     if (IsPlainTheme(theme)) {
         // 隐藏装饰:不画框、不塞一个转义字节,标题降为独立内容行。
@@ -859,30 +863,40 @@ std::vector<std::string> WrapInBox(const std::vector<RowOut>& content, std::stri
         }
         return lines;
     }
-    // 上边框:┌─ Title ────┐;无标题时整条横线。标题段的列账:
-    // interior = h(1) + 空格(1) + title + 空格(1) + tail 枚 h,合须等于 inner。
-    const int title_cols = static_cast<int>(DisplayWidthUtf8(std::string{title}));
+    // 内容行在竖线之间是 `" " + actual_inner + " "` 共 actual_inner + 2 列,
+    // 上下横线跨度(span)须与之等宽,右角 ┐/┘ 才能与右竖线 │ 严丝合缝同列闭合。
+    const int span = actual_inner + 2;
     std::string top = theme.frame_border + border.top_left;
-    if (title.empty()) {
-        top += RepeatUnit(border.horizontal, border.unit_bytes, inner);
+    if (title.empty() || span < 4) {
+        top += RepeatUnit(border.horizontal, border.unit_bytes, span);
     } else {
-        const int tail = inner - title_cols - 3;
-        top += RepeatUnit(border.horizontal, border.unit_bytes, 1) + " " +
-               Colorize(theme.frame_title, title, theme) + " " +
-               RepeatUnit(border.horizontal, border.unit_bytes, (std::max)(0, tail));
+        std::string shown_title{title};
+        int shown_cols = static_cast<int>(DisplayWidthUtf8(shown_title));
+        if (shown_cols > span - 3) {
+            shown_title = TruncateUtf8ToDisplayWidth(shown_title, span - 3);
+            shown_cols = static_cast<int>(DisplayWidthUtf8(shown_title));
+        }
+        if (shown_cols <= 0) {
+            top += RepeatUnit(border.horizontal, border.unit_bytes, span);
+        } else {
+            const int tail = span - shown_cols - 3;
+            top += RepeatUnit(border.horizontal, border.unit_bytes, 1) + " " +
+                   Colorize(theme.frame_title, shown_title, theme) + " " +
+                   RepeatUnit(border.horizontal, border.unit_bytes, (std::max)(0, tail));
+        }
     }
     top += border.top_right + theme.reset;
     lines.push_back(std::move(top));
     const std::string v = theme.frame_border;
     const std::string v_reset = theme.reset;
     for (const RowOut& row : content) {
-        const int pad = (std::max)(0, inner - row.cols);
+        const int pad = (std::max)(0, actual_inner - row.cols);
         lines.push_back(v + border.vertical + " " + row.text +
                         std::string(static_cast<std::size_t>(pad), ' ') + " " + border.vertical +
                         v_reset);
     }
     lines.push_back(theme.frame_border + border.bottom_left +
-                    RepeatUnit(border.horizontal, border.unit_bytes, inner) + border.bottom_right +
+                    RepeatUnit(border.horizontal, border.unit_bytes, span) + border.bottom_right +
                     theme.reset);
     return lines;
 }
@@ -1132,6 +1146,258 @@ std::vector<std::string> RenderKeyValues(std::string_view title, const std::vect
         content.push_back(RowOut{line, cols});
     }
     return WrapInBox(content, title, theme, BorderFor(style), width);
+}
+
+namespace {
+
+// 框内多行文本清洗:规整换行(\r\n / 孤立 \r -> \n)、制表符展成四格空白(防终
+// 端 tab stop 与显示列宽失步撑歪右竖线)、ESC 显式化成 "^["(防未信任入参里的转
+// 义序列篡改确认框)、其余 C0 控制字符与 DEL 折成单格空格。
+std::string SanitizeValueForBox(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch == '\r') {
+            if (i + 1 < raw.size() && raw[i + 1] == '\n') {
+                continue;
+            }
+            out.push_back('\n');
+            continue;
+        }
+        if (ch == '\n') {
+            out.push_back('\n');
+            continue;
+        }
+        if (ch == '\t') {
+            out += "    ";
+            continue;
+        }
+        if (ch == 0x1bU) {
+            out += "^[";
+            continue;
+        }
+        if (ch < 0x20U || ch == 0x7fU) {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+std::vector<std::string> SplitValueLogicalLines(const std::string& text) {
+    if (text.empty()) {
+        return {std::string()};
+    }
+    std::vector<std::string> lines;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) {
+            lines.push_back(text.substr(pos));
+            break;
+        }
+        lines.push_back(text.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    return lines;
+}
+
+bool IsPathOrArgBreakDelimiter(char32_t cp) {
+    return cp == U'/' || cp == U'\\' || cp == U'=' || cp == U';' || cp == U',';
+}
+
+// 单条逻辑行在框内按 max_width 软折行:
+//   1. 优先在空白处断行(不把 public/app.js 这类词/文件名从中间劈成 app.j + s),
+//      断行处的单个分隔空格吞掉,使续行与首行 value 左端严齐;
+//   2. 整行无空格的超长路径/参数串,在后半段优先沿 '/' '\' '=' ';' ',' 之后断;
+//   3. 仍无断点(纯连续长串/CJK)按字素簇边界断,绝不劈半个宽字或拆组合序列。
+std::vector<std::string> WrapLogicalLineSmart(const std::string& utf8_line, int max_width) {
+    if (max_width <= 0 || utf8_line.empty()) {
+        return {utf8_line};
+    }
+    const std::u32string line = Utf8ToUtf32(utf8_line);
+    if (line.empty()) {
+        return {std::string()};
+    }
+    const std::vector<GraphemeCluster> clusters = SplitGraphemes(line);
+    if (clusters.empty()) {
+        return {std::string()};
+    }
+
+    std::vector<std::string> rows;
+    std::size_t idx = 0;
+    while (idx < clusters.size()) {
+        const std::size_t seg_start = idx;
+        int width = 0;
+        std::size_t end_idx = idx;
+        while (end_idx < clusters.size()) {
+            const GraphemeCluster& c = clusters[end_idx];
+            if (end_idx > seg_start && width + c.width > max_width) {
+                break;
+            }
+            width += c.width;
+            ++end_idx;
+            if (width >= max_width) {
+                while (end_idx < clusters.size() && clusters[end_idx].width == 0) {
+                    ++end_idx;
+                }
+                break;
+            }
+        }
+
+        if (end_idx >= clusters.size()) {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            rows.push_back(Utf32ToUtf8(line.substr(begin_cp)));
+            break;
+        }
+
+        // 溢出点恰好是空格:前段已是完整词边界,吃掉这枚分隔空格即可。
+        if (clusters[end_idx].end - clusters[end_idx].begin == 1 &&
+            line[clusters[end_idx].begin] == U' ') {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[end_idx].begin;
+            rows.push_back(Utf32ToUtf8(line.substr(begin_cp, end_cp - begin_cp)));
+            idx = end_idx + 1;
+            continue;
+        }
+
+        // 优先级 1:回看本段最后一个空白(前提是空白前至少有一枚非空白簇)。
+        std::size_t space_break = clusters.size();
+        bool has_non_space = false;
+        for (std::size_t k = seg_start; k < end_idx; ++k) {
+            const bool is_space =
+                (clusters[k].end - clusters[k].begin == 1 && line[clusters[k].begin] == U' ');
+            if (!is_space) {
+                has_non_space = true;
+            } else if (has_non_space) {
+                space_break = k;
+            }
+        }
+        if (space_break < end_idx) {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[space_break].begin;
+            rows.push_back(Utf32ToUtf8(line.substr(begin_cp, end_cp - begin_cp)));
+            idx = space_break + 1;
+            continue;
+        }
+
+        // 优先级 2:无空格超长路径/参数,在后半段找 '/' '\' '=' ';' ',' 并在其后断行。
+        std::size_t delim_break = clusters.size();
+        int prefix_cols = 0;
+        for (std::size_t k = seg_start; k + 1 < end_idx; ++k) {
+            prefix_cols += clusters[k].width;
+            if (prefix_cols >= max_width / 2 &&
+                clusters[k].end - clusters[k].begin == 1 &&
+                IsPathOrArgBreakDelimiter(line[clusters[k].begin])) {
+                delim_break = k;
+            }
+        }
+        if (delim_break < end_idx) {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[delim_break].end;
+            rows.push_back(Utf32ToUtf8(line.substr(begin_cp, end_cp - begin_cp)));
+            idx = delim_break + 1;
+            continue;
+        }
+
+        // 优先级 3:字素簇边界硬断(保宽字与组合序列完整)。
+        const std::size_t begin_cp = clusters[seg_start].begin;
+        const std::size_t end_cp = clusters[end_idx].begin;
+        rows.push_back(Utf32ToUtf8(line.substr(begin_cp, end_cp - begin_cp)));
+        idx = end_idx;
+    }
+
+    if (rows.empty()) {
+        rows.emplace_back();
+    }
+    return rows;
+}
+
+}  // namespace
+
+std::vector<std::string> RenderKeyValuesWrapped(std::string_view title, const std::vector<Field>& fields,
+                                                const Theme& theme, BoxStyle style, int width,
+                                                int max_value_lines) {
+    if (fields.empty()) {
+        return {};
+    }
+    const bool plain = IsPlainTheme(theme);
+    const int budget = width > 0 ? width - (plain ? 0 : 4) : 0;
+    int key_width = 0;
+    for (const Field& field : fields) {
+        key_width = (std::max)(key_width, static_cast<int>(DisplayWidthUtf8(field.key)));
+    }
+    if (budget > 0 && key_width > 0) {
+        key_width = (std::min)(key_width, (std::max)(8, budget / 3));
+    }
+
+    const int prefix_cols = key_width > 0 ? key_width + 2 : 0;
+    const int room = budget > 0 ? (std::max)(1, budget - prefix_cols) : 0;
+    const std::string blank_key(static_cast<std::size_t>(key_width), ' ');
+
+    std::vector<RowOut> content;
+    int max_row_cols = 0;
+    for (const Field& field : fields) {
+        const std::string clean_value = SanitizeValueForBox(field.value);
+        const std::vector<std::string> logical_lines = SplitValueLogicalLines(clean_value);
+        std::vector<std::string> visual_lines;
+        for (const std::string& logical : logical_lines) {
+            std::vector<std::string> wrapped = WrapLogicalLineSmart(logical, room);
+            visual_lines.insert(visual_lines.end(),
+                                std::make_move_iterator(wrapped.begin()),
+                                std::make_move_iterator(wrapped.end()));
+        }
+        if (visual_lines.empty()) {
+            visual_lines.emplace_back();
+        }
+        if (max_value_lines > 0 && static_cast<int>(visual_lines.size()) > max_value_lines) {
+            visual_lines.resize(static_cast<std::size_t>(max_value_lines));
+            std::string& last = visual_lines.back();
+            if (room > 0) {
+                if (room <= 3) {
+                    last = std::string("...").substr(0, static_cast<std::size_t>(room));
+                } else if (static_cast<int>(DisplayWidthUtf8(last)) > room - 3) {
+                    last = TruncateUtf8ToDisplayWidth(last, room - 3) + "...";
+                } else {
+                    last += "...";
+                }
+            } else {
+                last += "...";
+            }
+        }
+
+        const std::string& value_color = AccentColor(field.accent, theme);
+        for (std::size_t i = 0; i < visual_lines.size(); ++i) {
+            const std::string& seg = visual_lines[i];
+            const int seg_cols = static_cast<int>(DisplayWidthUtf8(seg));
+            std::string line;
+            if (key_width > 0) {
+                if (i == 0 && !field.key.empty()) {
+                    const std::string key_cell = format::AlignLeft(field.key, key_width);
+                    line = Colorize(theme.row_label, key_cell, theme) + "  ";
+                } else {
+                    line = blank_key + "  ";
+                }
+            }
+            line += Colorize(value_color, seg, theme);
+            const int cols = prefix_cols + seg_cols;
+            max_row_cols = (std::max)(max_row_cols, cols);
+            content.push_back(RowOut{std::move(line), cols});
+        }
+    }
+
+    int box_width = width;
+    if (!plain && width > 0) {
+        int natural_inner = max_row_cols;
+        if (!title.empty()) {
+            natural_inner =
+                (std::max)(natural_inner, static_cast<int>(DisplayWidthUtf8(std::string{title})) + 3);
+        }
+        box_width = (std::min)(width, (std::max)(5, natural_inner + 4));
+    }
+    return WrapInBox(content, title, theme, BorderFor(style), box_width);
 }
 
 }  // namespace lubancode::cli::frame

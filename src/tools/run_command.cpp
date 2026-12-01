@@ -245,6 +245,22 @@ int CapTimeoutToDeadlineMs(int requested_ms, std::optional<std::int64_t> remaini
     return static_cast<int>(ceiling);
 }
 
+std::string ResolveEffectiveShell(const nlohmann::json& input, bool is_windows,
+                                  const std::optional<std::string>& posix_bash_path) {
+    if (input.is_object()) {
+        if (const auto it = input.find("shell"); it != input.end() && it->is_string()) {
+            const std::string explicit_shell = it->get<std::string>();
+            if (!explicit_shell.empty()) {
+                return explicit_shell;
+            }
+        }
+    }
+    if (is_windows) {
+        return "powershell";
+    }
+    return ChoosePosixShell(std::string(), posix_bash_path).id;
+}
+
 }  // namespace run_command_detail
 
 namespace {
@@ -361,6 +377,14 @@ bool OptionalShellAvailable(const std::string& shell_id) {
 }
 
 }  // namespace
+
+std::string EffectiveRunCommandShell(const nlohmann::json& input) {
+#ifdef _WIN32
+    return run_command_detail::ResolveEffectiveShell(input, /*is_windows=*/true, std::nullopt);
+#else
+    return run_command_detail::ResolveEffectiveShell(input, /*is_windows=*/false, ResolveBashPath());
+#endif
+}
 
 std::string RunCommandTool::name() const {
     return "run_command";
@@ -684,14 +708,7 @@ Tool::Result RunCommandTool::Run(const nlohmann::json& input, const std::atomic<
 
     // 工作目录(0.27.x):不填用当前会话工作目录。shell 先取个值(完整的
     // 合法性校验在各平台分支里做),隔离两道闸要用。
-#ifdef _WIN32
-    std::string shell_value = "powershell";
-#else
-    std::string shell_value = "sh";
-#endif
-    if (auto it = input.find("shell"); it != input.end() && it->is_string()) {
-        shell_value = it->get<std::string>();
-    }
+    const std::string shell_value = EffectiveRunCommandShell(input);
 
     std::string effective_cwd;
     if (auto it = input.find("cwd"); it != input.end() && !it->is_null()) {
