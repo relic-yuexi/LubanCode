@@ -105,6 +105,25 @@ TEST_CASE("ParseSlashCommand: 单独一个 / 也算 Unknown(不是 NotSlash)") {
     CHECK(parsed.command == cli::SlashCommand::Unknown);
 }
 
+TEST_CASE("ParseSlashCommand: 以 / 开头的文件系统路径按普通正文放行(NotSlash),不误判为未知命令") {
+    CHECK(cli::ParseSlashCommand(
+              "/Users/moon/project/pxsj/true_code/mate-code-source/mate-govern/docs/"
+              "issue-chat-input-format-and-imwe-events.md 这里面有 bug，你看看")
+              .command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/home/ubuntu/repo/src/main.cpp").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/etc/hosts 帮我看下配置").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("//server/share/report.md").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/README.md 总结一下").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/.env 检查下环境变量").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/Users/moon/a.md\n第二行说明").command == cli::SlashCommand::NotSlash);
+
+    // 合法未知命令与中文 Workflow 别名仍保持 Unknown,交给会话层查 WorkflowCatalog。
+    const auto wf_alias = cli::ParseSlashCommand("/论文检索 关键词");
+    CHECK(wf_alias.command == cli::SlashCommand::Unknown);
+    CHECK(wf_alias.alias_word == "论文检索");
+    CHECK(wf_alias.args == "关键词");
+}
+
 TEST_CASE("ParseSlashCommand: 输入前后有空白,先剥掉再判断") {
     const auto parsed = cli::ParseSlashCommand("   /help   ");
     CHECK(parsed.command == cli::SlashCommand::Help);

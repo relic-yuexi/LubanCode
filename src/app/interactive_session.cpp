@@ -816,6 +816,21 @@ CommandFlow TerminalSessionController::ProcessLine(const std::string& content, b
 // 在 commands/command_registry;这里只把会话材料装进 SlashDispatchContext
 // (构造尾一次配齐)递过去。
 CommandFlow TerminalSessionController::DispatchSlashCommand(const lubancode::cli::ParsedSlashCommand& parsed) {
+    // 真控制台下,收框后的 UserPrompt 块与命令回执之间按间距表留一口气
+    // (与 turn_runner 的 UserPrompt -> Thinking 间距同口径),避免回执紧贴输入块。
+    // Clear/Exit 自带清屏或退出语义,管道/重定向维持紧凑纯文本,都不额外插空行。
+    if (spinner_enabled &&
+        parsed.command != lubancode::cli::SlashCommand::Clear &&
+        parsed.command != lubancode::cli::SlashCommand::Exit) {
+        std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+        for (int g = 0;
+             g < lubancode::cli::GapBetween(lubancode::cli::BlockRole::UserPrompt,
+                                            lubancode::cli::BlockRole::SystemNotice);
+             ++g) {
+            TermOut() << "\n";
+        }
+        TermOut().flush();
+    }
     // P0-2:统一过 TrajectoryCommandExecutor(flag 开的会话记 command
     // lifecycle;flag 关零变透传)。
     const CommandFlow flow =
@@ -1649,7 +1664,8 @@ void TerminalSessionController::Run() {
         // 自己的 inbox,在"当前工具收尾、下一次请求未发"的边界注入它的
         // history——不经 main,不串台。slash 命令仍走会话主路(/exit 这类
         // 会话级动作不该被子代理视角扣下)。终态明确拒收,不改投 main。
-        if (composer_target.has_value() && !content.empty() && content.front() != '/' &&
+        if (composer_target.has_value() && !content.empty() &&
+            lubancode::cli::ParseSlashCommand(content).command == lubancode::cli::SlashCommand::NotSlash &&
             session_agent_tool() != nullptr) {
             const lubancode::tools::TaskMessageStatus status =
                 session_agent_tool()->SendTaskMessage(*composer_target, content);

@@ -158,7 +158,30 @@ void EnsureRoomForRows(int& start_row, int buffer_height, int total_rows) {
 // chrome_out 回传行数账(含 composer 摘要指纹):100ms 拍的指纹比较与
 // 真画那一帧必须出自同一颗布局函数,不然"tick 拿 slash 提示算指纹、屏上
 // 画的是搜索行"这类账目错位又会回来。
-void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme& theme,
+// 开框(进门/重锚/整屏重建)时给输入框上方预留的行数:
+// 速览行(1) + 模式行(1) + 上横线(1) + top_padding。若上方已有正文/横幅
+// (cursor_y > 0 或 cursor_x > 0),再先留 1 行空白气口,使底栏帧顶不紧贴上方文字。
+constexpr int kInitialBoxRowsAboveInput = 3 + kComposerTopPaddingRows;
+
+int EmitBoxLeadIn(const Theme& theme) {
+    const std::optional<platform::ScreenInfo> pre_info = platform::GetScreenInfo();
+    const int console_width = pre_info.has_value() ? pre_info->width : 80;
+    if (pre_info.has_value() && pre_info->cursor_x > 0) {
+        TermOut() << "\n";
+    }
+    const bool has_content_above = !pre_info.has_value() || pre_info->cursor_y > 0 || pre_info->cursor_x > 0;
+    if (has_content_above) {
+        TermOut() << "\n";  // 与上方横幅/命令回执/回合尾留一行气口
+    }
+    TermOut() << "\n\n";  // 预留速览行(? 键位) + 模式状态行(Shift+Tab / skills)
+    TermOut() << BoxRuleLine(theme, console_width) << "\n";
+    for (int i = 0; i < kComposerTopPaddingRows; ++i) {
+        TermOut() << "\n";
+    }
+    return kInitialBoxRowsAboveInput;
+}
+
+void RedrawEditArea(int& start_row, int& ceiling_row, const BottomChromeModel& model, const Theme& theme,
                     int& prev_body_row_count, std::optional<InlineFrame>& previous_frame,
                     int& prev_frame_origin, bool vt_enabled, BottomChromeFrame* chrome_out = nullptr) {
     const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
@@ -168,11 +191,28 @@ void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme&
     const int buffer_width = info->width;
     const int buffer_height = info->height;
 
-    // 贴缓冲顶时舍弃最老的队列行(锚点 start_row 上方摆不下),与合流前
-    // 同一条护栏;裁完再进布局函数。
+    // 贴缓冲顶时舍弃最老的队列行(锚点 start_row 上方摆不下);模式行/速览行/
+    // 通知行都在上横线之上,计入输入行上方的固定开销后再裁队列与帮助层。
     BottomChromeModel effective = model;
+    const int status_above =
+            model.framed ? (std::max)(1, static_cast<int>(model.status_rows.size())) : 0;
+    const int rule_above =
+            model.framed ? (1 + (std::max)(0, model.composer.top_padding_rows)) : 0;
+    const int assist_above = model.assist_row.empty() ? 0 : 1;
+    const int mode_notice_above =
+            static_cast<int>((std::min)(std::size_t{1}, model.mode_notice_rows.size()));
+    const int global_notice_above = static_cast<int>(model.global_notice_rows.size());
+    const int activity_above = static_cast<int>(model.activity_rows.size());
     const int fixed_rows_above_input =
-            (model.framed ? 1 : 0) + (model.framed ? model.composer.top_padding_rows : 0);
+            rule_above + status_above + assist_above + mode_notice_above + global_notice_above + activity_above;
+
+    // 非帮助层内容不能越过 ceiling_row 向上侵占横幅/回执/气口:若上方行数比初始
+    // 预留更多(如切档出现 mode_notice 或排队消息增加),把 start_row 往下顺延。
+    const int needed_non_help_above = fixed_rows_above_input + static_cast<int>(effective.queue_rows.size());
+    if (model.framed && ceiling_row >= 0 && start_row - needed_non_help_above < ceiling_row) {
+        start_row = ceiling_row + needed_non_help_above;
+    }
+
     int above_count = static_cast<int>(effective.queue_rows.size());
     if (above_count + fixed_rows_above_input > start_row) {
         above_count = std::max(0, start_row - fixed_rows_above_input);
@@ -187,10 +227,6 @@ void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme&
         help_above = std::max(0, help_room);
         effective.help_rows.resize(static_cast<std::size_t>(help_above));
     }
-    int frame_top = start_row - above_count - help_above - fixed_rows_above_input;
-    if (frame_top < 0) {
-        frame_top = 0;  // 理论到不了(box 模式提示符行上方至少有一行),防越界
-    }
 
     // 高度预算(终端画面隔网单·战术二)传可视窗口高:空闲帧(多行输入 +
     // 队列 + 坞)超过窗口时在布局里钳制,输入行必画得下。
@@ -198,6 +234,21 @@ void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme&
             info->viewport_height > 0 ? info->viewport_height : buffer_height;
     const BottomChromeLayout layout = BuildBottomChromeLayout(effective, theme, buffer_width, viewport_rows);
     const InlineFrame& next = layout.frame;
+
+    // 帧顶严格由布局产出的 composer_first_row 反推,保证 `> ` 输入行恒落在 start_row;
+    // 同时守住非帮助层上界 ceiling_row(只有帮助层允许越过 ceiling_row 向上临时覆写)。
+    const int min_allowed_top =
+            (model.framed && ceiling_row >= 0)
+                ? (std::max)(0, ceiling_row - static_cast<int>(layout.chrome.help_rows.size()))
+                : 0;
+    int frame_top = start_row - layout.composer_first_row;
+    if (frame_top < min_allowed_top) {
+        frame_top = min_allowed_top;
+        start_row = frame_top + layout.composer_first_row;
+    }
+    if (frame_top < 0) {
+        frame_top = 0;
+    }
 
     // 锚点(提示符行)之下、帧顶之上还有队列行与横线留白;body_rows 记
     // "帧顶之下共几行"(整帧账,retire/collapse 按它擦旧帧)。
@@ -207,9 +258,12 @@ void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme&
     int frame_origin = frame_top;
     EnsureRoomForRows(frame_origin, buffer_height, std::max(total_rows, 1 + rows_to_touch));
     if (frame_origin != frame_top) {
-        // 探底滚屏:帧顶与锚点(提示符行)一起上移,账目对平。
+        // 探底滚屏:帧顶、输入行锚点与上界一起上移,账目对平。
         const int delta = frame_origin - frame_top;
-        start_row += delta;
+        start_row = (std::max)(0, start_row + delta);
+        if (ceiling_row >= 0) {
+            ceiling_row = (std::max)(0, ceiling_row + delta);
+        }
         frame_top = frame_origin;
     }
     int viewport_x = info->viewport_x;
@@ -278,16 +332,20 @@ void RedrawEditArea(int& start_row, const BottomChromeModel& model, const Theme&
 // 会在 scrollback 里重打一份)。折行宽度与 composer 同一套(LayoutComposer
 // Rows 与 LayoutUserPromptBlock 都按显示宽断,CJK/emoji 不切半个宽字),
 // 提交前后不忽然换行。plain 主题(Theme 全空 token)自动退化成老样子。
-void CollapseBoxOnSubmit(int frame_top, int prompt_width, int prev_body_row_count,
-                         const RenderState& state, const std::string& prompt, bool vt_enabled,
-                         const Theme& theme) {
+void CollapseBoxOnSubmit(int submit_top, int prev_frame_origin, int prompt_width,
+                         int prev_body_row_count, const RenderState& state,
+                         const std::string& prompt, bool vt_enabled, const Theme& theme) {
     const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
     if (!info.has_value()) {
         return;  // 拿不到屏幕信息就不收尾了,提交帧画面已经在屏上,不算坏
     }
     const int buffer_width = info->width;
-    const int top = frame_top > 0 ? frame_top : 0;
-    int bottom = frame_top + prev_body_row_count;
+    const int frame_origin = prev_frame_origin >= 0 ? prev_frame_origin : (std::max)(0, submit_top);
+    int top = submit_top >= 0 ? (std::min)(submit_top, frame_origin) : frame_origin;
+    if (top < 0) {
+        top = 0;
+    }
+    int bottom = (std::max)(top, frame_origin + prev_body_row_count);
     if (bottom >= info->height) {
         bottom = info->height - 1;
     }
@@ -295,52 +353,83 @@ void CollapseBoxOnSubmit(int frame_top, int prompt_width, int prev_body_row_coun
     const WrappedComposerLayout layout = LayoutComposerRows(
         state.lines, state.cursor_row, state.cursor_col, buffer_width - prompt_width - 1,
         buffer_width - kContinuationIndent - 1);
-    // 用户块:同一颗 formatter 铺整行底色(plain 主题退成裸 "> 内容")。
-    // 折行宽度与 composer 一致(首行容 "> ",续行缩两格,容量同为
-    // buffer_width - 1 - padding*2 - 2),提交前后不忽然换行。
-    const std::string block_text = FormatUserPromptBlock(Utf32ToUtf8(state.line), theme, buffer_width);
+    // 用户块:直接调 LayoutUserPromptBlock 逐行落笔(不往 TerminalBatch 塞带 '\n' 的
+    // 整串,免得触底自动滚屏与光标行数失配;LayoutUserPromptBlock 因左右 padding 比
+    // composer 窄 2 列,折出更多行时以 prompt_layout.rows.size() 为准定末行光标)。
+    const UserPromptLayout prompt_layout =
+        LayoutUserPromptBlock(Utf32ToUtf8(state.line), theme, buffer_width);
     const auto row_text = [&](std::size_t i) {
         return i == 0 ? prompt + Utf32ToUtf8(layout.rows[i].text)
                       : std::string(kContinuationIndent, ' ') + Utf32ToUtf8(layout.rows[i].text);
     };
-    const std::size_t last = layout.rows.empty() ? 0 : layout.rows.size() - 1;
-    const int final_x = (last == 0 ? prompt_width : kContinuationIndent) +
-                        (layout.rows.empty() ? 0 : layout.rows[last].display_width);
-    const int final_y = top + static_cast<int>(last);
+    const std::size_t out_rows =
+        !prompt_layout.rows.empty() ? prompt_layout.rows.size() : layout.rows.size();
+    int viewport_x = info->viewport_x;
+    int viewport_y = info->viewport_y;
+
+    // 先把旧底栏整块清干净;若用户块折行后超出当前缓冲底,再滚够行数腾位。
+    if (vt_enabled) {
+        platform::TerminalBatch clear_batch(viewport_x, viewport_y, platform::ProbeSyncOutputSupport());
+        for (int r = top; r <= bottom; ++r) {
+            clear_batch.ClearRowHardFrom(0, r, buffer_width);
+        }
+        clear_batch.Flush();
+    } else {
+        for (int r = top; r <= bottom; ++r) {
+            platform::ClearRowHardFrom(0, r, buffer_width);
+        }
+    }
+
+    if (out_rows > 0 && top + static_cast<int>(out_rows) > info->height) {
+        EnsureRoomForRows(top, info->height, static_cast<int>(out_rows));
+        if (const auto after = platform::GetScreenInfo(); after.has_value()) {
+            viewport_x = after->viewport_x;
+            viewport_y = after->viewport_y;
+        }
+    }
+
+    int final_x = prompt_width;
+    int final_y = top;
+    if (!prompt_layout.rows.empty()) {
+        const std::size_t last = prompt_layout.rows.size() - 1;
+        final_x = prompt_layout.rows[last].display_width;
+        final_y = top + static_cast<int>(last);
+    } else if (!layout.rows.empty()) {
+        const std::size_t last = layout.rows.size() - 1;
+        final_x = (last == 0 ? prompt_width : kContinuationIndent) + layout.rows[last].display_width;
+        final_y = top + static_cast<int>(last);
+    }
 
     if (vt_enabled) {
-        platform::TerminalBatch batch(info->viewport_x, info->viewport_y, platform::ProbeSyncOutputSupport());
-        for (int r = top; r <= bottom; ++r) {
-            batch.ClearRowHardFrom(0, r, buffer_width);
-        }
-        if (block_text.empty()) {
-            // 空白提交退老路:裸 "> 内容" 一行(空块连色面都不给)。
+        platform::TerminalBatch batch(viewport_x, viewport_y, platform::ProbeSyncOutputSupport());
+        if (prompt_layout.rows.empty()) {
             for (std::size_t i = 0; i < layout.rows.size(); ++i) {
                 batch.MoveTo(0, top + static_cast<int>(i));
                 batch.Write(row_text(i));
             }
         } else {
-            batch.MoveTo(0, top);
-            batch.Write(block_text);
+            for (std::size_t i = 0; i < prompt_layout.rows.size(); ++i) {
+                batch.MoveTo(0, top + static_cast<int>(i));
+                batch.Write(prompt_layout.rows[i].text);
+            }
         }
         batch.MoveTo(final_x, final_y);
         batch.Flush();
         return;
     }
 
-    for (int r = top; r <= bottom; ++r) {
-        platform::ClearRowHardFrom(0, r, buffer_width);
-    }
-    if (block_text.empty()) {
+    if (prompt_layout.rows.empty()) {
         for (std::size_t i = 0; i < layout.rows.size(); ++i) {
             platform::SetCursorPos(0, top + static_cast<int>(i));
             TermOut() << row_text(i);
             TermOut().flush();
         }
     } else {
-        platform::SetCursorPos(0, top);
-        TermOut() << block_text;
-        TermOut().flush();
+        for (std::size_t i = 0; i < prompt_layout.rows.size(); ++i) {
+            platform::SetCursorPos(0, top + static_cast<int>(i));
+            TermOut() << prompt_layout.rows[i].text;
+            TermOut().flush();
+        }
     }
     platform::SetCursorPos(final_x, final_y);
 }
@@ -396,13 +485,9 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
     // RedrawEditArea);导航在下方长,EnsureRoomForRows 探底滚屏自会腾位,
     // 不再需要"锚点上方预留面板行数"那一步。
     const bool box = composer;
+    int lead_rows_above_input = 0;
     if (box) {
-        const std::optional<platform::ScreenInfo> pre_info = platform::GetScreenInfo();
-        const int console_width = pre_info.has_value() ? pre_info->width : 80;
-        TermOut() << BoxRuleLine(theme, console_width) << "\n";
-        for (int i = 0; i < kComposerTopPaddingRows; ++i) {
-            TermOut() << "\n";
-        }
+        lead_rows_above_input = EmitBoxLeadIn(theme);
     }
 
     // 0.21.x:提示符统一回归 `> `,不再冠 [auto]/[yolo] 档位前缀——档位改
@@ -415,6 +500,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         return platform::ReadLineCooked();  // 拿不到屏幕信息就没法定位光标,退回整行读入
     }
     int start_row = info->cursor_y;
+    int ceiling_row = box ? (std::max)(0, start_row - lead_rows_above_input) : -1;
     int prompt_end_col = info->cursor_x;
     int prev_body_row_count = 0;  // 上一帧第一行之外画了几行(composer 续行 + 框线/状态行 + 提示行)
     std::optional<InlineFrame> previous_frame;
@@ -740,7 +826,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             const BottomChromeModel model = BuildBottomChromeModel(
                 build_scene(raw_state, queue_rows, dock, tag, snapshot.selected_task_id, menu_rows));
             BottomChromeFrame frame;
-            RedrawEditArea(start_row, model, theme, prev_body_row_count, previous_frame,
+            RedrawEditArea(start_row, ceiling_row, model, theme, prev_body_row_count, previous_frame,
                            prev_frame_origin, vt_enabled, &frame);
             panel_fingerprint = fingerprint_of(entries, frame, snapshot);
         });
@@ -754,19 +840,16 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             // 重锚 = 上方刚铺了新正文,场景换了:帮助层跟着旧锚一起退场,
             // 不然重画会把帮助表盖在新铺的正文上(焦点导航/查看切换这类路)。
             help_visible = HelpOverlayNext(help_visible, HelpOverlayEvent::SceneChanged);
+            int reanchor_lead_rows = 0;
             if (box) {
-                const std::optional<platform::ScreenInfo> rule_info = platform::GetScreenInfo();
-                const int console_width = rule_info.has_value() ? rule_info->width : 80;
-                TermOut() << BoxRuleLine(theme, console_width) << "\n";
-                for (int i = 0; i < kComposerTopPaddingRows; ++i) {
-                    TermOut() << "\n";
-                }
+                reanchor_lead_rows = EmitBoxLeadIn(theme);
             }
             TermOut() << prompt;
             TermOut().flush();
             if (const std::optional<platform::ScreenInfo> after_info = platform::GetScreenInfo();
                 after_info.has_value()) {
                 start_row = after_info->cursor_y;
+                ceiling_row = box ? (std::max)(0, start_row - reanchor_lead_rows) : -1;
                 prompt_end_col = after_info->cursor_x;
             }
             prev_body_row_count = 0;
@@ -788,9 +871,12 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             }
             int top = prev_frame_origin;
             if (top < 0) {
-                top = start_row > kComposerTopPaddingRows
-                          ? start_row - kComposerTopPaddingRows - 1
+                top = start_row > kInitialBoxRowsAboveInput
+                          ? start_row - kInitialBoxRowsAboveInput
                           : 0;
+            }
+            if (!help_visible && ceiling_row >= 0 && ceiling_row < top) {
+                top = ceiling_row;
             }
             int bottom = top + prev_body_row_count;
             if (bottom >= info->height) {
@@ -1117,6 +1203,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         retire_idle_chrome();   // 擦旧帧、帧账归零(顺带把 help_visible 归 false)
         help_visible = keep_help;  // 沉底不是退场:帮助层跟着新锚一起重画
         start_row = max_start;
+        ceiling_row = (std::max)(0, start_row - kInitialBoxRowsAboveInput);
         return true;
     };
 
@@ -1151,19 +1238,16 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             transcript_body_top.reset();  // 转录随整屏重铺挪了位,旧账作废,下按重记
             (void)UiHandlerSlot()(UiKeyAction::RepaintScreen);  // 正文从 transcript 快照重铺
         }
+        int rebuild_lead_rows = 0;
         if (box) {
-            const std::optional<platform::ScreenInfo> rule_info = platform::GetScreenInfo();
-            const int console_width = rule_info.has_value() ? rule_info->width : 80;
-            TermOut() << BoxRuleLine(theme, console_width) << "\n";
-            for (int i = 0; i < kComposerTopPaddingRows; ++i) {
-                TermOut() << "\n";
-            }
+            rebuild_lead_rows = EmitBoxLeadIn(theme);
         }
         TermOut() << prompt;
         TermOut().flush();
         if (const std::optional<platform::ScreenInfo> after_info = platform::GetScreenInfo();
             after_info.has_value()) {
             start_row = after_info->cursor_y;
+            ceiling_row = box ? (std::max)(0, start_row - rebuild_lead_rows) : -1;
             prompt_end_col = after_info->cursor_x;
         }
         prev_body_row_count = 0;
@@ -1615,8 +1699,8 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                     // (历史账、提交帧全按老规矩),收尾与下面 box 提交同款。
                     const RenderState state = editor.HandleKey(KeyEvent::Simple(KeyKind::Enter));
                     if (box) {
-                        CollapseBoxOnSubmit(prev_frame_origin, prompt_end_col, prev_body_row_count,
-                                            state, prompt, vt_enabled, theme);
+                        CollapseBoxOnSubmit(ceiling_row, prev_frame_origin, prompt_end_col,
+                                            prev_body_row_count, state, prompt, vt_enabled, theme);
                     }
                     TermOut() << "\n";
                     if (exit_reason != nullptr) {
@@ -2038,9 +2122,10 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         if (box && state.submitted) {
             // 0.17.0 输入框化的提交收尾:横线/状态行/面板行擦掉,提交内容
             // 铺成用户输入背景块(与 resume/Ctrl+L 同源,见 CollapseBoxOnSubmit
-            // 注释)。帧顶用上一帧记的绝对帧顶(含面板行与上横线)。
-            CollapseBoxOnSubmit(prev_frame_origin, prompt_end_col, prev_body_row_count, state, prompt,
-                                vt_enabled, theme);
+            // 注释)。落点取 ceiling_row(上方正文之后隔一行气口处),把速览行曾占的
+            // 空位收拢,紧致而留气口。
+            CollapseBoxOnSubmit(ceiling_row, prev_frame_origin, prompt_end_col, prev_body_row_count,
+                                state, prompt, vt_enabled, theme);
             TermOut() << "\n";
             if (exit_reason != nullptr) {
                 *exit_reason = ReadExitReason::Submitted;

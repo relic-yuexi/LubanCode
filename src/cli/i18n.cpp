@@ -1147,7 +1147,7 @@ const Entry kZhCN[] = {
     {"error.unexpected", "未预料的异常: {0}"},
     {"error.fatal_category", "进程将以非零码退出。错误类别: "},
     {"error.fatal_session_hint", "会话流水存档目录: {0}(已落盘部分可用 --continue 续接)"},
-    {"error.unknown_command", "不认得命令 {0},试试 /help"},
+    {"error.unknown_command", "不认得命令 {0}，试试 /help"},
     {"error.wizard_incomplete", "配置向导未完成,退出。"},
     {"error.system_prompt_arg", "--system-prompt 后面要跟一个文件路径"},
     {"image.attached", "[图片] 已附 {0} ({1}x{2})"},

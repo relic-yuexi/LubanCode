@@ -56,6 +56,27 @@ std::optional<std::string> NextToken(const std::string& s, std::size_t& pos) {
     return s.substr(i, j - i);
 }
 
+// 判断以 '/' 开头的首词是不是文件系统路径而非斜杠命令或 Workflow 别名:
+// 内建命令全为 [a-z-]+,Workflow 别名(workflow::IsValidAlias)也禁 '/'、'\'、'.'。
+// 首词在起首 '/' 之后再含路径分隔符(如 /Users/moon/...、/etc/hosts、//server/share),
+// 或是 '/.'、'/..'、带扩展名/点前缀的根级文件(/README.md、/.env),均按普通正文放行,
+// 不误判成未知命令。裸敲单个 '/' 仍维持 Unknown。
+bool LooksLikeFilesystemPathWord(std::string_view word) {
+    if (word.size() <= 1 || word[0] != '/') {
+        return false;
+    }
+    if (word.find_first_of("/\\", 1) != std::string_view::npos) {
+        return true;
+    }
+    if (word == "/." || word == "/..") {
+        return true;
+    }
+    if (word.size() > 2 && word.find('.', 1) != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 ParsedSlashCommand ParseSlashCommand(const std::string& input) {
@@ -67,18 +88,14 @@ ParsedSlashCommand ParseSlashCommand(const std::string& input) {
         return parsed;
     }
 
-    const std::size_t space = trimmed.find_first_of(" \t");
+    const std::size_t space = trimmed.find_first_of(" \t\r\n");
     const std::string word = (space == std::string::npos) ? trimmed : trimmed.substr(0, space);
     const std::string args = (space == std::string::npos) ? "" : Trim(trimmed.substr(space + 1));
 
-    parsed.raw_word = word;
-    parsed.args = args;
-
     // 认得的词只有词汇表这一份:主名、别名一视同仁,查表前先小写化(大小写
-    // 不敏感)。表上查无的 / 词仍是 Unknown(语义不变),把剥掉 / 的原词记在
-    // alias_word 里——会话层对 Unknown 先查 WorkflowCatalog,查着了走
-    // /<alias> 直呼,查不着照旧打"XXX 不认得"。内建词永远居首,这条路只兜
-    // "不认得"的尾巴(单子"Slash alias 与冲突规矩")。
+    // 不敏感)。表上查无时先判是不是 POSIX 绝对路径(/Users/... 之类),是路径就
+    // 按普通正文(NotSlash)交给对话轮;其余未知 / 词仍是 Unknown,把剥掉 / 的原词
+    // 记在 alias_word 里供会话层查 WorkflowCatalog。
     static const std::map<std::string, SlashCommand> kWordLookup = [] {
         std::map<std::string, SlashCommand> lookup;
         for (const SlashCommandDescriptor& descriptor : SlashCommandDescriptors()) {
@@ -89,8 +106,14 @@ ParsedSlashCommand ParseSlashCommand(const std::string& input) {
     const std::string lower = ToLower(word);
     const auto found = kWordLookup.find(lower);
     if (found != kWordLookup.end()) {
+        parsed.raw_word = word;
+        parsed.args = args;
         parsed.command = found->second;
+    } else if (LooksLikeFilesystemPathWord(word)) {
+        parsed.command = SlashCommand::NotSlash;
     } else {
+        parsed.raw_word = word;
+        parsed.args = args;
         parsed.command = SlashCommand::Unknown;
         parsed.alias_word = word.substr(1);
     }
