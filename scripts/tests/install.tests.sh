@@ -304,7 +304,36 @@ done
 assert_file_text "被顶掉的旧技能在备份里找得回" "${backup_old}skills/keepme/OLD.md" "replace me not silently"
 
 # ------------------------------------------------------------------
-note "5. install.sh 端到端(unix 原生;git-bash 实测也能跑,一并放行)"
+note "5. install.sh 静态兼容性门禁(macOS Bash 3.2 / POSIX sh)"
+
+"$PY" - "$ROOT/scripts/install.sh" <<'PYEOF'
+import re, sys
+
+path = sys.argv[1]
+raw = open(path, "rb").read()
+assert b"\r\n" not in raw, "install.sh 不能含 CRLF(\\r\\n),否则 Linux/macOS 直接 /bin/sh^M 挂掉"
+text = raw.decode("utf-8")
+
+bad_vars = []
+for idx, line in enumerate(text.splitlines(), 1):
+    if line.lstrip().startswith("#"):
+        continue
+    # macOS /bin/sh(Bash 3.2)在 UTF-8 locale 下会把紧跟在未加花括号 $VAR 后面的
+    # 非 ASCII 字节(如中文句号 '。' 的 0xE3)当成变量名一部分,触发 unbound variable
+    for m in re.finditer(r"\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])(.)", line):
+        if ord(m.group(1)) >= 128:
+            bad_vars.append((idx, m.group(0), line))
+
+assert not bad_vars, "发现未加 ${} 且紧邻非 ASCII 字符的变量展开:" + repr(bad_vars)
+print("install.sh LF 与 UTF-8 变量边界检查 OK")
+PYEOF
+assert_rc "install.sh 无 CRLF 且无裸变量紧邻中文字符" 0 $?
+
+sh -n "$ROOT/scripts/install.sh"
+assert_rc "sh -n 语法检查通过" 0 $?
+
+# ------------------------------------------------------------------
+note "6. install.sh 端到端(unix 原生;git-bash 实测也能跑,一并放行)"
 
 IS_UNIX=1
 case "$(uname -s)" in
@@ -332,7 +361,7 @@ if [ "$IS_UNIX" = 1 ]; then
     mk_shpkg "$PKG2" "$SHPKG2"
 
     SHINST="$WORK/shroot"
-    # 5a. 全新装:bin 布局,skills/docs 落 ../share/lubancode
+    # 6a. 全新装:bin 布局,skills/docs 落 ../share/lubancode
     HOME="$HOME_FAKE" sh "$SHPKG1/install.sh" PREFIX="$SHINST/bin" > "$WORK/sh-fresh.txt" 2>&1
     assert_rc "install.sh 全新装退出码 0" 0 $?
     grep -q 'lubancode 9.9.9' "$SHINST/bin/lubancode"
@@ -342,26 +371,63 @@ if [ "$IS_UNIX" = 1 ]; then
     test -f "$SHINST/bin/install-state.json"
     assert_rc "install.sh 全新装写记录" 0 $?
 
-    # 5b. 升级:改官方件再跑 v2
+    # 6b. 共享 bin 目录共存(如 /usr/local/bin、~/.local/bin 里的第三方命令与软链):
+    #     升级、预演与备份都不能误报邻居软链冲突,也不能把邻居二进制拷进备份
+    printf 'third party binary' > "$SHINST/bin/other-cli"
+    ln -s /nonexistent-target "$SHINST/bin/docker-link" 2>/dev/null || true
+
+    # 6c. 升级:改官方件再跑 v2
     printf 'local hack' > "$SHINST/share/lubancode/skills/lubancode-config/SKILL.md"
     HOME="$HOME_FAKE" sh "$SHPKG2/install.sh" PREFIX="$SHINST/bin" > "$WORK/sh-upgrade.txt" 2>&1
     assert_rc "install.sh 升级退出码 0" 0 $?
     assert_file_text "升级后本地改动保留" "$SHINST/share/lubancode/skills/lubancode-config/SKILL.md" "local hack"
     assert_file_text "升级后 web 换新" "$SHINST/bin/web/assistant/index.html" "<html>v2</html>"
+    assert_file_text "共享 bin 邻居文件原样保留" "$SHINST/bin/other-cli" "third party binary"
+    if grep -q 'docker-link' "$WORK/sh-upgrade.txt"; then
+        fail "共享 bin 邻居软链不应报冲突" "无 docker-link" "$(cat "$WORK/sh-upgrade.txt")"
+    else
+        ok "共享 bin 邻居软链不误报 conflict-reparse"
+    fi
 
-    # 5c. 无基线:删记录,应退 3 且先备份
+    HOME="$HOME_FAKE" sh "$SHPKG2/install.sh" --backup-only PREFIX="$SHINST/bin" > "$WORK/sh-backup-only.txt" 2>&1
+    assert_rc "install.sh --backup-only 退出码 0" 0 $?
+    leaked_neighbor=0
+    for d in "$SHINST/bin"/backups/*/; do
+        if [ -e "${d}other-cli" ]; then leaked_neighbor=1; fi
+    done
+    assert_eq "共享 bin 备份不打包邻居二进制" "0" "$leaked_neighbor"
+
+    # 6d. 无基线:删记录,应退 3 且先备份
     rm -f "$SHINST/bin/install-state.json" "$SHINST/bin/manifest.json"
     HOME="$HOME_FAKE" sh "$SHPKG2/install.sh" PREFIX="$SHINST/bin" > "$WORK/sh-legacy.txt" 2>&1
     rc5c=$?
     if [ "$rc5c" != 3 ]; then
-        echo "--- 5c 实际退出码 $rc5c,install.sh 输出如下 ---"
+        echo "--- 6d 实际退出码 $rc5c,install.sh 输出如下 ---"
         cat "$WORK/sh-legacy.txt"
-        echo "--- 5c 输出结束 ---"
+        echo "--- 6d 输出结束 ---"
     fi
     assert_rc "install.sh 无基线退 3" 3 "$rc5c"
     assert_file_text "退 3 后本地改动仍在" "$SHINST/share/lubancode/skills/lubancode-config/SKILL.md" "local hack"
 
-    # 5d. 同目录安装:不搬自己,补记档
+    # 6e. 不传 PREFIX 的默认目录分支(复现真机 ./install.sh 两条分支):
+    #     1) ~/.local/bin 不在 PATH -> 走退回 /usr/local/bin 分支(--scan 只读不落盘)
+    HOME="$HOME_FAKE" PATH="/usr/bin:/bin" sh "$SHPKG1/install.sh" --scan > "$WORK/sh-noprefix-fallback.txt" 2>&1
+    rc_fb=$?
+    if [ "$rc_fb" = 0 ] || [ "$rc_fb" = 3 ]; then
+        ok "无 PREFIX 回退 /usr/local/bin 预演不崩(退出码 $rc_fb)"
+    else
+        fail "无 PREFIX 回退 /usr/local/bin 预演不崩" "0 或 3" "$rc_fb: $(cat "$WORK/sh-noprefix-fallback.txt")"
+    fi
+    grep -q '不在 PATH 里,退到 /usr/local/bin。' "$WORK/sh-noprefix-fallback.txt"
+    assert_rc "无 PREFIX 回退分支正常打印中文句号提示" 0 $?
+
+    #     2) ~/.local/bin 已在 PATH -> 无参数直接装进 ~/.local/bin 与 ~/.local/share/lubancode
+    HOME="$HOME_FAKE" PATH="$HOME_FAKE/.local/bin:$PATH" sh "$SHPKG1/install.sh" > "$WORK/sh-localbin.txt" 2>&1
+    assert_rc "无 PREFIX 命中 ~/.local/bin 安装退出码 0" 0 $?
+    assert_file_text "~/.local/bin 布局:skills 落 ~/.local/share/lubancode" \
+        "$HOME_FAKE/.local/share/lubancode/skills/lubancode-config/SKILL.md" "v1"
+
+    # 6f. 同目录安装:不搬自己,补记档
     ( cd "$SHPKG2" && HOME="$HOME_FAKE" sh ./install.sh PREFIX="$SHPKG2" > "$WORK/sh-samedir.txt" 2>&1 )
     assert_rc "同目录安装退出码 0" 0 $?
     grep -q '同目录安装' "$WORK/sh-samedir.txt"
@@ -369,7 +435,7 @@ if [ "$IS_UNIX" = 1 ]; then
     test -f "$SHPKG2/install-state.json"
     assert_rc "同目录安装补了记档" 0 $?
 
-    # 5e. 用户 HOME 全程不动
+    # 6g. 用户 HOME(~/.lubancode)全程不动
     assert_file_text "用户 HOME 技能未被触碰" "$HOME_FAKE/.lubancode/skills/mine/SKILL.md" "user home skill"
 else
     note "跳过 install.sh 端到端(Windows/git-bash:假 exe 是 shell 脚本)"

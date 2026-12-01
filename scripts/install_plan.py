@@ -205,7 +205,32 @@ def dump_json(obj):
 
 # ---------------- 盘面实况 ----------------
 
-def scan_disk(maps, record_dir):
+def is_shared_bin_dir(record_dir):
+    """/usr/local/bin、~/.local/bin 这类共享 bin 目录里有大量系统/第三方命令与软链,
+    根级盘点与备份只认 LubanCode 自家文件(及清单出现过的根级项),不碰邻居工具。"""
+    return fold(os.path.basename(os.path.abspath(record_dir))) == "bin"
+
+
+def managed_root_keys(extra_root_keys=None):
+    keys = {fold(name) for name in ROLE_ROOT_FILES}
+    if extra_root_keys:
+        keys.update(extra_root_keys)
+    return keys
+
+
+def root_keys_from_maps(*manifest_maps):
+    out = set()
+    for mp in manifest_maps:
+        if not mp:
+            continue
+        for k, entry in mp.items():
+            rel = entry.get("path", "") if isinstance(entry, dict) else ""
+            if "/" not in rel:
+                out.add(k)
+    return out
+
+
+def scan_disk(maps, record_dir, extra_root_keys=None):
     """扫每棵受管树(全递归,含目录,防类型错位)+ 记录目录顶层文件。"""
     disk = {}
 
@@ -230,10 +255,14 @@ def scan_disk(maps, record_dir):
                 elif os.path.isfile(full):
                     add(full, rel, False)
     record_dir = os.path.abspath(record_dir)
+    shared_bin = is_shared_bin_dir(record_dir)
+    allowed_roots = managed_root_keys(extra_root_keys) if shared_bin else None
     if os.path.isdir(record_dir):
         for name in sorted(os.listdir(record_dir)):
             full = os.path.join(record_dir, name)
             if name in RECORD_FILES:
+                continue
+            if allowed_roots is not None and fold(name) not in allowed_roots:
                 continue
             if os.path.islink(full):
                 add(full, name, False, reparse=True)
@@ -342,6 +371,44 @@ def backup_file(path, rel, backup_root):
     shutil.copy2(path, dest)
 
 
+def atomic_copy2(src, dst):
+    """先写同目录临时文件再 os.replace 原子换入:
+    1) 避开 Linux 运行中可执行文件直接写打开触发 ETXTBSY(Text file busy);
+    2) 避开 macOS Apple Silicon 原地截断覆写 Mach-O 导致内核 vnode 签名缓存失效 SIGKILL。"""
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent,
+        ".%s.new-%d-%s" % (os.path.basename(dst), os.getpid(), os.urandom(4).hex()),
+    )
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_posix_exec_bits(maps, record_dir):
+    if os.name == "nt":
+        return
+    candidates = [
+        os.path.join(os.path.abspath(record_dir), "lubancode"),
+        os.path.join(os.path.abspath(maps.get("libexec", os.path.join(record_dir, "libexec"))), "rg"),
+        os.path.join(os.path.abspath(record_dir), "install.sh"),
+    ]
+    for exe in candidates:
+        if os.path.isfile(exe) and not os.path.islink(exe):
+            try:
+                os.chmod(exe, 0o755)
+            except OSError:
+                pass
+
+
 def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, install_mode):
     backup_root = make_backup_root(record_dir)
     source = os.path.abspath(source)
@@ -358,8 +425,7 @@ def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, instal
             src = src_path_for(rel, source)
             if os.path.exists(dst) and os.path.samefile(src, dst):
                 continue  # 同目录安装,不搬自己
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
+            atomic_copy2(src, dst)
         elif action == "retire":
             if os.path.isfile(dst) and not os.path.islink(dst):
                 os.remove(dst)
@@ -378,12 +444,13 @@ def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, instal
         except OSError:
             pass
 
+    ensure_posix_exec_bits(maps, record_dir)
     write_records(new_manifest, record_dir, source, source_meta,
                   install_mode=install_mode, conflicts=conflicts)
     return backup_root, conflicts
 
 
-def full_backup(maps, record_dir):
+def full_backup(maps, record_dir, extra_root_keys=None):
     """无基线时的完整备份:受管树全量 + 记录目录顶层文件,全部原样进备份。"""
     backup_root = make_backup_root(record_dir)
     for tree, dest in sorted(maps.items()):
@@ -394,9 +461,12 @@ def full_backup(maps, record_dir):
         if os.path.abspath(dest) != os.path.abspath(top):
             shutil.copytree(dest, top, symlinks=True)
     record_dir = os.path.abspath(record_dir)
+    allowed_roots = managed_root_keys(extra_root_keys) if is_shared_bin_dir(record_dir) else None
     for name in sorted(os.listdir(record_dir)):
         full = os.path.join(record_dir, name)
-        if name in RECORD_FILES or not os.path.isfile(full):
+        if name in RECORD_FILES or os.path.islink(full) or not os.path.isfile(full):
+            continue
+        if allowed_roots is not None and fold(name) not in allowed_roots:
             continue
         shutil.copy2(full, os.path.join(backup_root, name))
     return backup_root
@@ -428,13 +498,8 @@ def wholesale_replace(source, maps, record_dir):
             continue
         if os.path.exists(dst) and os.path.samefile(src, dst):
             continue
-        shutil.copy2(src, dst)
-    rg = os.path.join(os.path.abspath(maps.get("libexec", record_dir)), "rg")
-    if os.path.isfile(rg):
-        try:
-            os.chmod(rg, 0o755)
-        except OSError:
-            pass
+        atomic_copy2(src, dst)
+    ensure_posix_exec_bits(maps, record_dir)
 
 
 def write_records(new_manifest, record_dir, source, source_meta,
@@ -574,13 +639,14 @@ def cmd_plan(args):
     record_dir = os.path.abspath(args.record_dir)
     new_manifest, old_manifest = load_baselines(args, record_dir)
     new_map = manifest_to_map(new_manifest)
-    disk = scan_disk(maps, record_dir)
+    old_map = manifest_to_map(old_manifest) if old_manifest else {}
+    disk = scan_disk(maps, record_dir, extra_root_keys=root_keys_from_maps(new_map, old_map))
     if old_manifest is None:
         if any(k in disk for k in new_map):
             print_needs_review(disk, new_map)
             return 3
         # 无基线也无相撞:纯新增,现有文件全部按未知保留
-    plan = build_plan(new_map, manifest_to_map(old_manifest) if old_manifest else {}, disk)
+    plan = build_plan(new_map, old_map, disk)
     print_plan_report(plan, new_manifest, old_manifest)
     return 0
 
@@ -591,15 +657,17 @@ def cmd_apply(args):
     source = os.path.abspath(args.source)
     new_manifest, old_manifest = load_baselines(args, record_dir)
     new_map = manifest_to_map(new_manifest)
-    disk = scan_disk(maps, record_dir)
+    old_map = manifest_to_map(old_manifest) if old_manifest else {}
+    extra_roots = root_keys_from_maps(new_map, old_map)
+    disk = scan_disk(maps, record_dir, extra_root_keys=extra_roots)
 
     if old_manifest is None and any(k in disk for k in new_map):
         if not args.allow_unknown_replace:
-            backup_root = full_backup(maps, record_dir)
+            backup_root = full_backup(maps, record_dir, extra_root_keys=extra_roots)
             print("needs-review:旧安装没有清单(基线),已先做完整备份,未动安装:%s" % backup_root)
             print_needs_review(disk, new_map)
             return 3
-        backup_root = full_backup(maps, record_dir)
+        backup_root = full_backup(maps, record_dir, extra_root_keys=extra_roots)
         print("完整备份完成:%s" % backup_root)
         wholesale_replace(source, maps, record_dir)
         write_records(new_manifest, record_dir, source, vars_source_meta(args),
@@ -607,7 +675,7 @@ def cmd_apply(args):
         print("整目录替换完成(备份在 %s)。" % backup_root)
         return 0
 
-    plan = build_plan(new_map, manifest_to_map(old_manifest) if old_manifest else {}, disk)
+    plan = build_plan(new_map, old_map, disk)
     backup_root, conflicts = apply_plan(plan, new_manifest, maps, record_dir,
                                         source, vars_source_meta(args), install_mode="baseline")
     print("应用完成。备份根:%s" % backup_root)
@@ -623,13 +691,15 @@ def cmd_backup_only(args):
     maps = parse_map_args(args.map)
     record_dir = os.path.abspath(args.record_dir)
     new_manifest, old_manifest = load_baselines(args, record_dir)
-    disk = scan_disk(maps, record_dir)
+    new_map = manifest_to_map(new_manifest)
+    old_map = manifest_to_map(old_manifest) if old_manifest else {}
+    extra_roots = root_keys_from_maps(new_map, old_map)
+    disk = scan_disk(maps, record_dir, extra_root_keys=extra_roots)
     if not disk:
         print("安装目录没有受管内容,无需备份。")
         return 0
-    backup_root = full_backup(maps, record_dir)
+    backup_root = full_backup(maps, record_dir, extra_root_keys=extra_roots)
     print("完整备份完成:%s" % backup_root)
-    new_map = manifest_to_map(new_manifest)
     unknowns = sorted(v["path"] for k, v in disk.items() if k not in new_map)
     if unknowns:
         print("不在新版清单内的文件 %d 项(已随备份保留):" % len(unknowns))
