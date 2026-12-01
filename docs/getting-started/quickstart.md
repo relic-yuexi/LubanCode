@@ -13,10 +13,10 @@ irm https://raw.githubusercontent.com/relic-yuexi/LubanCode/main/scripts/install
 lubancode --version
 ```
 
-Linux 与 macOS 从 [GitHub Releases](https://github.com/relic-yuexi/LubanCode/releases) 取对应压缩包，解开后运行：
+Linux 与 macOS 终端一键安装（自动按系统架构拉取对应发行包并校验 SHA-256，也可从 [GitHub Releases](https://github.com/relic-yuexi/LubanCode/releases) 解压后运行 `./install.sh`）：
 
 ```bash
-./install.sh
+curl -fsSL https://raw.githubusercontent.com/relic-yuexi/LubanCode/main/scripts/install.sh | sh
 lubancode --version
 ```
 
