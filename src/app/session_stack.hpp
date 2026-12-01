@@ -27,6 +27,7 @@
 #include "runtime/session_soul.hpp"  // SessionSoulSnapshot:Soul 会话冻结单 P0 的会话快照
 #include "runtime/worktree.hpp"
 #include "config/config.hpp"
+#include "config/model_catalog.hpp"
 #include "config/project_instructions.hpp"  // ProjectInstructionResolver:AGENTS.md 作用域解析(共用一份)
 #include "memory/project_memory.hpp"
 #include "package/mounting.hpp"  // PackageSnapshot:会话钉快照(阶段 3/6)
@@ -70,6 +71,7 @@ private:
 struct SessionStack {
     // ---- 提示词与记忆材料 ----
     lubancode::config::ConfigResult config_result;  // 会话内配置真值(唯一一份)
+    const lubancode::config::ModelCatalog model_catalog;  // 模型能力/推理档案快照
     const std::optional<std::string> home_dir;
     const std::optional<std::string> official_skills_dir;
     // Package 会话钉快照(统一封装单阶段 3;阶段 6 升成显式 PackageSnapshot

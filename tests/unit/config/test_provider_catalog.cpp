@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "api/anthropic/client.hpp"
 #include "api/chat/request.hpp"
 #include "config/provider_catalog.hpp"
 #include "embedded_provider_catalog.hpp"
@@ -665,4 +666,54 @@ TEST_CASE("内置目录快照: 官方表确认的 Claude 模型带 deferred_tool
         REQUIRE_MESSAGE(model != nullptr, slug);
         CHECK_MESSAGE(!model->deferred_tools.declared, slug);
     }
+}
+
+TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoningForWire 按协议收口") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+    const auto* anthropic = catalog->FindProvider("anthropic");
+    REQUIRE(anthropic != nullptr);
+
+    const auto* sonnet55 = anthropic->FindModel("claude-sonnet-5-5");
+    REQUIRE(sonnet55 != nullptr);
+    CHECK(sonnet55->context_window_tokens == std::size_t{1000000});
+    CHECK(sonnet55->max_output_tokens == std::size_t{128000});
+    CHECK(sonnet55->default_think == "medium");
+    CHECK(sonnet55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "none"});
+    CHECK(sonnet55->reasoning.wire_dialect == "effort");
+    CHECK(sonnet55->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(sonnet55->reasoning.dialect.toggle_on == "adaptive");
+    CHECK_FALSE(sonnet55->reasoning.dialect.verified);
+    CHECK_FALSE(sonnet55->deferred_tools.declared);
+
+    const auto* opus55 = anthropic->FindModel("claude-opus-5-5");
+    REQUIRE(opus55 != nullptr);
+    CHECK(opus55->default_think == "high");
+    CHECK(opus55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(opus55->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK_FALSE(opus55->deferred_tools.declared);
+
+    // Anthropic Messages(如本地自定义 anthropic-messages 端):medium 落 adaptive + output_config.effort,
+    // 不退回旧版 thinking.budget_tokens=4096。
+    api::Request anthropic_req;
+    anthropic_req.model = "claude-sonnet-5.5";
+    anthropic_req.reasoning_effort = "medium";
+    anthropic_req.reasoning = config::AdaptReasoningForWire(sonnet55->reasoning, config::Wire::Anthropic);
+    const auto anthropic_body = api::anthropic::BuildRequestJson(anthropic_req);
+    CHECK(anthropic_body["thinking"]["type"] == "adaptive");
+    CHECK_FALSE(anthropic_body["thinking"].contains("budget_tokens"));
+    CHECK(anthropic_body["output_config"]["effort"] == "medium");
+
+    // 跨协议借用:自定义 openai-chat-completions 端跑同名 Claude 时剥掉不兼容的
+    // output_config.effort 方言,保留 supports_effort 让 chat 原生写顶层 reasoning_effort。
+    api::Request chat_req;
+    chat_req.model = "claude-sonnet-5.5";
+    chat_req.reasoning_effort = "medium";
+    chat_req.reasoning = config::AdaptReasoningForWire(sonnet55->reasoning, config::Wire::ChatCompletions);
+    CHECK(chat_req.reasoning.dialect.empty());
+    CHECK(chat_req.reasoning.supports_effort);
+    const auto chat_body = api::chat::BuildRequestJson(chat_req);
+    CHECK(chat_body["reasoning_effort"] == "medium");
 }

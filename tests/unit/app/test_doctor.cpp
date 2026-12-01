@@ -203,6 +203,20 @@ TEST_CASE("DescribeRequestEffort: responses/anthropic wire 各报各的参数位
             app::DescribeRequestEffort(config::Wire::Anthropic, probe, nlohmann::json::object(), "");
         CHECK(text.find("disabled") != std::string::npos);
     }
+    SUBCASE("anthropic: adaptive effort 方言报 output_config.effort,不退回 budget_tokens") {
+        api::Request probe = app::BuildEffortProbeRequest("claude-sonnet-5.5", "medium");
+        probe.reasoning.supports_effort = true;
+        probe.reasoning.wire_dialect = "effort";
+        probe.reasoning.dialect.toggle = "thinking_type";
+        probe.reasoning.dialect.toggle_on = "adaptive";
+        probe.reasoning.dialect.toggle_off = "disabled";
+        probe.reasoning.dialect.effort_path = "output_config.effort";
+        const std::string text =
+            app::DescribeRequestEffort(config::Wire::Anthropic, probe, nlohmann::json::object(), "");
+        CHECK(text.find("\"type\":\"adaptive\"") != std::string::npos);
+        CHECK(text.find("\"effort\":\"medium\"") != std::string::npos);
+        CHECK(text.find("budget_tokens") == std::string::npos);
+    }
 }
 
 TEST_CASE("ParsePrefixCacheMetrics: vLLM 现场(计数器带 label、多行同名)解析正确") {

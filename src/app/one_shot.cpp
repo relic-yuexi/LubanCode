@@ -392,7 +392,8 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     once_agent_profile.request.reasoning_effort = config.think;
     if (const auto* entry = once_catalog.FindByProviderAndSlug(bound_provider, config.model);
         entry != nullptr) {
-        once_agent_profile.request.reasoning = entry->reasoning;
+        once_agent_profile.request.reasoning =
+            lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
     }
     // 病十(批三):四段开关写进皮——单发的 main 皮与拼 prompt_options 的
     // 条件同源,子代理派生时同段拷贝(上面 SetAgentProfile 那笔)。
