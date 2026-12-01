@@ -157,7 +157,37 @@ if [ -z "$ARCHIVE_PATH" ]; then
   TMP="$(mktemp)"
   trap 'rm -f "$TMP"' EXIT
   echo "download: $URL"
-  curl -fsSL --retry 3 -o "$TMP" "$URL"
+  # GitHub Releases CDN 偶发返回非标准瞬态码(如 macOS runner 踩过的 HTTP 618,
+  # curl 默认 --retry 不认非 5xx/429 码而直接秒退 56)。外层用纯 shell 退避重试
+  # 5 轮,并在配有 GH_TOKEN/GITHUB_TOKEN 且装了 gh 时自动兜底走 gh release download;
+  # 无论哪条路落盘,紧接着都必须过 manifest 钉死的 SHA-256 硬核对。
+  downloaded=0
+  delay=2
+  for attempt in 1 2 3 4 5; do
+    rm -f "$TMP"
+    if curl -fsSL --connect-timeout 20 --max-time 180 -o "$TMP" "$URL"; then
+      downloaded=1
+      break
+    fi
+    echo "fetch-ripgrep: curl attempt $attempt/5 failed for $ARCHIVE" >&2
+    if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ] && command -v gh >/dev/null 2>&1; then
+      echo "fetch-ripgrep: trying gh release download fallback (attempt $attempt/5)..." >&2
+      if GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}" gh release download "$RELEASE_TAG" \
+          --repo BurntSushi/ripgrep --pattern "$ARCHIVE" --output "$TMP" --clobber; then
+        downloaded=1
+        break
+      fi
+    fi
+    if [ "$attempt" -lt 5 ]; then
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+  done
+  [ "$downloaded" = 1 ] || fail "failed to download $URL after 5 attempts"
+  if [ -n "$CACHE" ]; then
+    mkdir -p "$CACHE"
+    cp "$TMP" "$CACHE/$ARCHIVE" 2>/dev/null || true
+  fi
   ARCHIVE_PATH="$TMP"
 fi
 

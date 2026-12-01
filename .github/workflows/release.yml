@@ -138,6 +138,8 @@ jobs:
       # 红——不能发缺 rg 或缺 license 的半套包。
       - name: Fetch bundled ripgrep (manifest-pinned)
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           bash scripts/fetch_ripgrep.sh --target dist/lubancode --platform ${{ matrix.name }} --cache build/rg-cache
 
