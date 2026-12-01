@@ -38,6 +38,7 @@ struct AgentSupervisor::Loop : std::enable_shared_from_this<Loop> {
     agent::SupervisionThresholds thresholds;
     int no_progress_grace_secs = 15;
     mutable std::mutex mutex;
+    std::mutex pass_mutex;  // 串行化 HealthPass(后台拍与 TickHealthForTest 不交叉拆开 ApplyHealth+PushNotice)
     std::condition_variable cv;
     std::thread thread;
     std::atomic<bool> thread_exited{false};
@@ -186,6 +187,10 @@ struct AgentSupervisor::Loop : std::enable_shared_from_this<Loop> {
     }
 
     void HealthPass(bool host_resume_suspected) {
+        // 整拍串行(锁序:pass_mutex 在最外层,其内分别短拿 Loop::mutex 与 ledger.mutex,
+        // 绝不反向拿 pass_mutex):防止 500ms 后台线程刚做完 ApplyHealth 尚未推通知时,
+        // 测试或外部紧接的一拍看见新 health 却读到空通知列表,也防止 watches.swap 交叉。
+        std::lock_guard<std::mutex> pass_lock(pass_mutex);
         struct Finding {
             std::shared_ptr<tools::TaskRecord> task;
             agent::SupervisionVerdict verdict;
