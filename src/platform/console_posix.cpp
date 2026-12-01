@@ -444,10 +444,10 @@ std::optional<ScreenInfo> GetScreenInfo() {
     }
 
     // 流式画屏调用本函数时已经持 stdout 锁；前台菜单却是先持输入锁再
-    // 画 stdout。这里限时等，堵住短促的单键读取，又不跟长菜单反向死等。
-    // 逐键编辑器本就持有同一把递归锁，同线程重入会立刻成功。
+    // 画 stdout。这里限时等，堵住短促的单键读取(含裸 ESC 30ms / UTF-8 续字节 50ms)，
+    // 又不跟长菜单反向死等。逐键编辑器本就持有同一把递归锁，同线程重入会立刻成功。
     std::unique_lock<std::recursive_timed_mutex> input_lock(ConsoleInputMutex(), std::defer_lock);
-    if (!input_lock.try_lock_for(std::chrono::milliseconds(75))) {
+    if (!input_lock.try_lock_for(std::chrono::milliseconds(150))) {
         return std::nullopt;
     }
 
@@ -640,7 +640,13 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     if (CancelRequested()) {
         return KeyInput{};  // 停止请求已到:不开新的解析/粘贴等待,调用方自会收口
     }
-    const int b0 = ReadByteBlocking();
+    // 后台监听线程(设了 cancel_flag_)持 ConsoleInputMutex 调用 ReadOne:
+    // 首字节走有限切片读而非无限阻塞 ReadByteBlocking,即使遇上 poll 假唤醒或
+    // DSR 应答被并发读走的竞态,也绝不在空 stdin 上死锁输入互斥量或卡住 Stop() join。
+    const int b0 = (cancel_flag_ != nullptr) ? ReadByteSlice(kPasteCancelSliceMs) : ReadByteBlocking();
+    if (b0 == -2) {
+        return KeyInput{};  // 切片内无字节可读:按空事件放锁返回
+    }
     if (b0 < 0) {
         return std::nullopt;
     }

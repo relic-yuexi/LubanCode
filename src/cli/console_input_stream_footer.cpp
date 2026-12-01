@@ -485,6 +485,26 @@ void EraseStreamFooterLocked() {
         TermOut().flush();
         platform::SetCursorPos(bx, by);
         f.last_width = info->width;
+    } else {
+        // 兜底:即使瞬时探不到 ScreenInfo(如慢链路 DSR 超时或输入锁忙),
+        // 物理光标此刻仍停在输入框 `> ` 内!必须按已记账的 f.row/f.rows 清掉
+        // 屏上底栏并把光标拨回 (f.body_x, f.body_y),绝不能直接忘账导致下一笔
+        // 流式正文写进输入框或留下孤儿活动行。
+        const int fallback_width =
+            f.last_width > 0 ? f.last_width : platform::ConsoleWidth().value_or(80);
+        if (f.rows > 0 && fallback_width > 0) {
+            SyncFrameBegin(f);
+            for (int i = 0; i < f.rows; ++i) {
+                if (f.row + i >= 0) {
+                    platform::ClearRowHardFrom(0, f.row + i, fallback_width);
+                }
+            }
+            SyncFrameEnd(f);
+            TermOut().flush();
+        }
+        if (f.body_x >= 0 && f.body_y >= 0) {
+            platform::SetCursorPos(f.body_x, f.body_y);
+        }
     }
     ForgetStreamFooterFrame(f);
 }
@@ -508,7 +528,10 @@ void PrepareStreamBodyWriteLocked(int delta_newlines, int delta_width_cols) {
     }
     const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
     if (!info.has_value()) {
-        ForgetStreamFooterFrame(f);  // 探不到屏,旧账不可信,退回整框路
+        // 探不到屏时走 EraseStreamFooterLocked 的账面兜底:先清旧框并把物理光标
+        // 从输入框拨回 (f.body_x, f.body_y),再置 needs_repaint 等恢复后补画。
+        EraseStreamFooterLocked();
+        f.needs_repaint = true;
         return;
     }
     if (f.last_width != -1 && f.last_width != info->width) {

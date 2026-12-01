@@ -931,18 +931,21 @@ private:
                 }
                 rows_needed += static_cast<int>(lubancode::cli::DisplayWidthUtf8(text)) /
                                (std::max)(1, info->width);
-                // 帧账原语(带锚点护栏):长缓冲平移视口,贴底滚内容;要滚的
-                // 比块首上方还多(-1)就记 unsafe,块保持原样不重画。
-                const int overflow =
-                    lubancode::cli::EnsureViewportRowsForAnchorLocked(start_row_, info->cursor_y, rows_needed);
-                if (overflow < 0) {
-                    unsafe_ = true;
-                } else if (overflow > 0) {
-                    start_row_ -= overflow;
-                    // 滚屏对账:脚注帧随内容上移,帧账跟上,不然 diff 会拿
-                    // 旧行当新行跳过(见 ShiftStreamFooterFrameOriginLocked)。
-                    lubancode::cli::ShiftStreamFooterFrameOriginLocked(overflow);
-                    lubancode::platform::SetCursorPos(info->cursor_x, info->cursor_y - overflow);
+                // 腾位前置判定:已在可视区内时省掉内部重复的 GetScreenInfo(POSIX DSR 往返)。
+                const ViewportRevealPlan reveal = lubancode::cli::ComputeViewportReveal(
+                    info->height, info->viewport_y, info->viewport_height, info->cursor_y, rows_needed);
+                if (reveal.pan_rows > 0 || reveal.scroll_rows > 0) {
+                    const int overflow =
+                        lubancode::cli::EnsureViewportRowsForAnchorLocked(start_row_, info->cursor_y, rows_needed);
+                    if (overflow < 0) {
+                        unsafe_ = true;
+                    } else if (overflow > 0) {
+                        start_row_ -= overflow;
+                        // 滚屏对账:脚注帧随内容上移,帧账跟上,不然 diff 会拿
+                        // 旧行当新行跳过(见 ShiftStreamFooterFrameOriginLocked)。
+                        lubancode::cli::ShiftStreamFooterFrameOriginLocked(overflow);
+                        lubancode::platform::SetCursorPos(info->cursor_x, info->cursor_y - overflow);
+                    }
                 }
             } else {
                 unsafe_ = true;
@@ -1008,7 +1011,9 @@ private:
         // 滚内容)、start_row_ 随滚动上移;要滚的比块首上方还多(-1)才放弃
         // (原样保留,信息不丢)。平移/滚动都会动 viewport 原点,随后
         // TerminalBatch 的坐标系要重探。
-        {
+        const ViewportRevealPlan reveal = lubancode::cli::ComputeViewportReveal(
+            buffer_height, viewport_y, info->viewport_height, start_row_, new_rows + 1);
+        if (reveal.pan_rows > 0 || reveal.scroll_rows > 0) {
             const int overflow =
                 lubancode::cli::EnsureViewportRowsForAnchorLocked(start_row_, start_row_, new_rows + 1);
             if (overflow < 0) {
@@ -1019,8 +1024,7 @@ private:
                 // 滚屏对账:同 PrintPieceLocked,脚注帧账跟着内容上移。
                 lubancode::cli::ShiftStreamFooterFrameOriginLocked(overflow);
             }
-            // 平移视口(返回 0)与滚内容(返回 >0)都会动 viewport 原点,
-            // 重探不问返回值。
+            // 真发生了平移视口或滚内容才重探 viewport 原点;常态装得下时省掉 DSR 往返。
             if (const auto after_scroll = lubancode::platform::GetScreenInfo(); after_scroll.has_value()) {
                 viewport_x = after_scroll->viewport_x;
                 viewport_y = after_scroll->viewport_y;

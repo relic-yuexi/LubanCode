@@ -44,6 +44,7 @@
 #include "cli/agent_view_state.hpp"
 #include "cli/approval_channel.hpp"  // P3:换代把悬着的审批按拒收口
 #include "cli/console_input.hpp"  // StdoutWriteMutex:换页打印的锁纪律与生产一致
+#include "cli/live_transcript.hpp"
 #include "cli/terminal_port.hpp"
 #include "cli/theme.hpp"
 #include "cli/tool_display.hpp"
@@ -75,6 +76,7 @@ public:
     int cursor_x = 0;
     int cursor_y = 0;
     int viewport_y = 0;
+    std::atomic<bool> fail_screen_info{false};
     std::mutex mutex;  // 泵消费线程与测试线程都可能落笔
 
     std::string Raw() {
@@ -253,6 +255,11 @@ private:
             case 'D':
                 cursor_x -= std::max(1, std::atoi(body.c_str()));
                 break;
+            case 'X': {
+                const int count = body.empty() ? 1 : std::max(1, std::atoi(body.c_str()));
+                ClearRange(cursor_x, cursor_y, count);
+                break;
+            }
             case 'K': {
                 const int mode = body.empty() ? 0 : std::atoi(body.c_str());
                 if (mode == 0) {
@@ -281,6 +288,9 @@ private:
         cli::TermPort().Redirect(&buffer_->stream(), &buffer_->stream());
         platform::ConsoleTestHooks hooks;
         hooks.get_screen_info = [this]() -> std::optional<platform::ScreenInfo> {
+            if (fail_screen_info.load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
             std::lock_guard<std::mutex> lock(mutex);
             platform::ScreenInfo info;
             info.width = kWidth;
@@ -1045,4 +1055,36 @@ TEST_CASE("P3 生命周期: 换代收口——旧令牌失配不写新会话,审
         registry.DetachMainTurn();
         channel.ClearServer();
     }
+}
+
+TEST_CASE("流式底栏回归: GetScreenInfo 瞬时返回 nullopt 时绝不把后续流式正文打进 > 输入框") {
+    VirtualScreen screen;
+    cli::Theme theme;  // plain 主题便于直接按字符断言每行落点
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingNow", 0);
+
+    // 第一笔正文上屏后,RedrawStreamFooterLocked 会把物理光标停进下方 `> ` 输入行。
+    tracker.OnDelta("LeadPart ");
+    CHECK(screen.RowText(0).value_or("") == "LeadPart");
+    {
+        std::lock_guard<std::mutex> lock(screen.mutex);
+        CHECK(screen.cursor_y > 0);  // 物理光标此刻停在下方底栏输入框内
+    }
+    CHECK(screen.VisibleText().find("ThinkingNow") != std::string::npos);
+
+    // 模拟 POSIX DSR 超时或输入锁瞬时忙导致 GetScreenInfo 返回 nullopt:
+    // 第二笔正文必须先按账擦净底栏并把物理光标拨回 (body_x, body_y) 续写,
+    // 绝不能留在 `> ` 输入框里把正文塞成 `> TailInBodyBox`!
+    screen.fail_screen_info.store(true, std::memory_order_release);
+    tracker.OnDelta("TailInBodyBox\n");
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+    screen.fail_screen_info.store(false, std::memory_order_release);
+
+    const std::string visible = screen.VisibleText();
+    CHECK(screen.RowText(0).value_or("") == "LeadPart TailInBodyBox");
+    CHECK(visible.find("> TailInBodyBox") == std::string::npos);
+    CHECK(visible.find("ThinkingNow") == std::string::npos);
 }

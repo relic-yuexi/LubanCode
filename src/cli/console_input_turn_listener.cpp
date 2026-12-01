@@ -531,6 +531,15 @@ void TurnInputListener::ThreadMain() {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        // POSIX 下 WaitForKeyEvent(50) 在锁外 poll(STDIN_FILENO):UI 线程发 DSR(\x1b[6n)
+        // 的应答字节到达 stdin 时也会唤醒 poll,等这里拿到锁时应答已被 GetScreenInfo
+        // 读空。持锁后再做一次 0ms 非阻塞复核,若已无待读字节必须立即放锁跳过,否则
+        // 进 ReadOne 的阻塞 read 会长期霸占 ConsoleInputMutex,导致后续 GetScreenInfo
+        // 全部超时返回 nullopt、光标留在输入框里把流式正文打进 composer。
+        if (!platform::WaitForKeyEvent(0)) {
+            read_lock.unlock();
+            continue;
+        }
         // 阻塞式交互菜单(ask_user 选择菜单、工具确认……)开屏期间,键盘
         // 全归菜单一处:挂起计数>0 就算这一拍抢到了读权也不碰输入——
         // WaitForKeyEvent/ReadOne 一律不做,连"问题刚打印完、菜单还没抢到
