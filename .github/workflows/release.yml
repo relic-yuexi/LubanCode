@@ -184,7 +184,11 @@ jobs:
           else
             cmake --build build --config Release --target lubancode --parallel
           fi
-          "$SCCACHE_BIN" --stop-server || true
+
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        shell: bash
+        run: '"$SCCACHE_BIN" --stop-server || true'
 
       - name: Save sccache
         if: always()

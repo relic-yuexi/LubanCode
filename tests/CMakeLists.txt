@@ -94,8 +94,14 @@ set(_lubancode_test_support_non_main
   support/fake_channel_sidecar.cpp
 )
 
+# main.cpp 须先定义 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN,再独自包含 doctest;
+# 单独抽成 OBJECT 库以避开 lubancode_tests 的 target 级 PCH / 强制 -include。
+add_library(lubancode_test_main OBJECT support/main.cpp)
+target_link_libraries(lubancode_test_main PRIVATE doctest::doctest)
+target_compile_features(lubancode_test_main PRIVATE cxx_std_23)
+
 add_executable(lubancode_tests
-  support/main.cpp
+  $<TARGET_OBJECTS:lubancode_test_main>
   ${_lubancode_test_support_non_main}
   ${LUBANCODE_SELECTED_TEST_SOURCES}
 )
@@ -115,24 +121,7 @@ target_include_directories(lubancode_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_features(lubancode_tests PRIVATE cxx_std_23)
-if(LUBANCODE_ENABLE_PCH)
-  target_precompile_headers(lubancode_tests PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
-  # main.cpp 须先定义 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN，再独自包含 doctest；
-  # 若强塞测试 PCH，定义落在包含之后，入口便不会生成。
-  set_source_files_properties(support/main.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-else()
-  set(_lubancode_test_pch "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
-  if(MSVC)
-    set_source_files_properties(
-      ${_lubancode_test_support_non_main} ${LUBANCODE_SELECTED_TEST_SOURCES}
-      PROPERTIES COMPILE_OPTIONS "/FI${_lubancode_test_pch}")
-  else()
-    set_source_files_properties(
-      ${_lubancode_test_support_non_main} ${LUBANCODE_SELECTED_TEST_SOURCES}
-      PROPERTIES COMPILE_OPTIONS "SHELL:-include \"${_lubancode_test_pch}\"")
-  endif()
-endif()
+_lubancode_apply_pch(lubancode_tests "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
 if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
   target_compile_options(lubancode_tests PRIVATE /MP /FS)
 endif()

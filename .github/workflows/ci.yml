@@ -177,9 +177,12 @@ jobs:
 
       - name: Build tests (TSan)
         shell: bash
-        run: |
-          cmake --build build --config Release --target lubancode_tests --parallel
-          "$SCCACHE_BIN" --stop-server || true
+        run: cmake --build build --config Release --target lubancode_tests --parallel
+
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        shell: bash
+        run: '"$SCCACHE_BIN" --stop-server || true'
 
       - name: Save sccache
         if: always()
@@ -303,7 +306,11 @@ jobs:
           else
             cmake --build build --config Release --target lubancode lubancode_tests --parallel
           fi
-          "$SCCACHE_BIN" --stop-server || true
+
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        shell: bash
+        run: '"$SCCACHE_BIN" --stop-server || true'
 
       # 构建完立即落盘 sccache(if: always()),即便后续某册测试偶发失败也不丢已编缓存。
       - name: Save sccache
@@ -475,7 +482,10 @@ jobs:
         run: |
           set -e
           cmake --build build --target lubancode lubancode_tests -j "$(nproc)"
-          "$SCCACHE_BIN" --stop-server || true
+
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        run: '"$SCCACHE_BIN" --stop-server || true'
 
       - name: Save sccache
         if: always()
@@ -635,9 +645,12 @@ jobs:
 
       - name: Build tests
         shell: bash
-        run: |
-          cmake --build build --config Release --target lubancode_tests --parallel
-          "$SCCACHE_BIN" --stop-server || true
+        run: cmake --build build --config Release --target lubancode_tests --parallel
+
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        shell: bash
+        run: '"$SCCACHE_BIN" --stop-server || true'
 
       - name: Save sccache
         if: always()
