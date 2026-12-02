@@ -384,6 +384,11 @@ struct ConsoleTestHooks {
     // 这一项也不接管——用 wants_screen_repaint 区分"没填"与"填 false")。
     bool wants_screen_repaint = false;
     bool override_screen_repaint = false;
+    // 交互输入替身:让单测驱动 TurnInputListener + ReadLineKeyByKey 的完整忙闲交接。
+    std::function<bool()> stdin_is_interactive;
+    std::function<bool(int)> wait_for_key_event;
+    std::function<std::optional<KeyInput>()> read_one_key;
+    bool override_raw_input = false;
 };
 
 // 安装(整份替换);传默认值即拆净。读写内部有锁,但安装/拆卸应当只在

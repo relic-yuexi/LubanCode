@@ -644,6 +644,56 @@ void LineEditorCore::LoadTextWithCursor(const std::u32string& joined, std::size_
     col_ = (std::min)(col, lines_[row_].size());
 }
 
+LineEditorCore::DraftSnapshot LineEditorCore::ExportDraft() const {
+    const RenderState render = CurrentRenderState();
+    if (render.line.empty()) {
+        return DraftSnapshot{};
+    }
+    DraftSnapshot out;
+    out.text = Utf32ToUtf8(render.line);
+    out.cursor_chars = static_cast<int>(render.cursor);
+    if (!pasted_contents_.empty()) {
+        out.raw_lines = lines_;
+        out.raw_row = row_;
+        out.raw_col = col_;
+        out.pasted_contents = pasted_contents_;
+    }
+    return out;
+}
+
+void LineEditorCore::ImportDraft(const DraftSnapshot& draft) {
+    composer_ = true;
+    if (draft.text.empty()) {
+        BeginLine(/*composer=*/true);
+        return;
+    }
+    if (!draft.pasted_contents.empty() && !draft.raw_lines.empty()) {
+        pasted_contents_ = draft.pasted_contents;
+        paste_run_.reset();
+        const std::string expanded_utf8 = Utf32ToUtf8(ExpandPasteTokens(JoinLines(draft.raw_lines)));
+        if (expanded_utf8 == draft.text) {
+            lines_ = draft.raw_lines;
+            row_ = (std::min)(draft.raw_row, lines_.size() - 1);
+            col_ = (std::min)(draft.raw_col, lines_[row_].size());
+            tab_cycle_.reset();
+            menu_selection_.reset();
+            focus_mode_ = false;
+            ResetHistoryBrowsing();
+            return;
+        }
+        pasted_contents_.clear();
+    }
+    pasted_contents_.clear();
+    paste_run_.reset();
+    focus_mode_ = false;
+    const std::u32string decoded = Utf8ToUtf32(draft.text);
+    if (draft.cursor_chars >= 0) {
+        LoadTextWithCursor(decoded, static_cast<std::size_t>(draft.cursor_chars));
+    } else {
+        LoadText(decoded);
+    }
+}
+
 void LineEditorCore::InsertChar(char32_t ch) {
     lines_[row_].insert(col_, 1, ch);
     ++col_;

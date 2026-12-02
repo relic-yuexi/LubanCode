@@ -217,8 +217,17 @@ void TurnInputListener::ThreadMain() {
     std::chrono::steady_clock::time_point delete_armed_until{};
 
     // 每页 UI 状态的当前页标记(按代理状态投影单 P1):草稿存取对着它
-    // 换册;print_view_frame 换页时更新。
+    // 换册;print_view_frame 换页时更新。起手把当前页已有草稿(例如上一轮
+    // 自动发送排队消息时用户在输入框敲了一半的草稿)装回本地编辑器。
     int ui_state_page = CurrentAgentViewedTaskId();
+    RestorePageComposerDraft(ui_state_page, editor);
+    if (!editor.CurrentRenderState().line.empty()) {
+        RunUiSync([&] {
+            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+            SetStreamFooterComposer(editor.CurrentRenderState());
+            RedrawStreamFooterLocked();
+        });
+    }
     const auto print_view_frame = [&](int viewed_after, int tail_rows = 0) {
         // 换页事务(P2:收拢写者,原子换页)——整段经会话级 UI 调度提交
         //(RunUiSync:先排干队列余量,再在统一提交锁内就地执行)。五步:
@@ -257,21 +266,23 @@ void TurnInputListener::ThreadMain() {
                 const AgentViewKey key_old = AgentViewKeyFor(generation, ui_state_page);
                 const AgentViewKey key_new = AgentViewKeyFor(generation, viewed_after);
                 if (key_old != key_new) {
-                    AgentUiState leaving = AgentUiStates().Load(key_old);
-                    leaving.draft_text = Utf32ToUtf8(editor.CurrentRenderState().line);
-                    if (tail_rows > 0) {
-                        leaving.view_tail_rows = tail_rows;  // 滚动窗档随这一拍入册
-                    }
-                    AgentUiStates().Save(key_old, std::move(leaving));
-                    const AgentUiState entering = AgentUiStates().Load(key_new);
-                    if (!entering.draft_text.empty()) {
-                        editor.LoadText(Utf8ToUtf32(entering.draft_text));
+                    if (edit.has_value()) {
+                        // 换页前先把挂在半途的排队消息编辑事务按 Esc 还原解冻,
+                        // 不把排队编辑文本误写成旧页草稿。
+                        steering.CancelEdit(*edit);
+                        edit.reset();
                     } else {
-                        editor.BeginLine(/*composer=*/true);
+                        SavePageComposerDraft(ui_state_page, editor);
                     }
-                    edit.reset();
+                    if (tail_rows > 0) {
+                        AgentUiState leaving = AgentUiStates().Load(key_old);
+                        leaving.view_tail_rows = tail_rows;  // 滚动窗档随这一拍入册
+                        AgentUiStates().Save(key_old, std::move(leaving));
+                    }
+                    RestorePageComposerDraft(viewed_after, editor);
                     delete_armed = false;
                     ui_state_page = viewed_after;
+                    const AgentUiState entering = AgentUiStates().Load(key_new);
                     // 切回的页若存过滚动窗档(长页查看中途切走),首轮铺帧
                     // 用回那档——滚动锚点跨页保留(单子 §五"恢复草稿光标"的
                     // 滚动半边)。
@@ -328,6 +339,9 @@ void TurnInputListener::ThreadMain() {
     // 菜单)。footer.enabled 为假时这些都是空操作,
     // 退回老的"不回显、只 Enter 时整条落队"。
     auto refresh_footer = [&] {
+        if (!edit.has_value()) {
+            SavePageComposerDraft(ui_state_page, editor);
+        }
         // P2 收拢写者:footer 重画也是一次屏面动作,经调度提交(统一提交锁
         // 内落笔)。槽未接就地直走,与旧路一字不差。
         RunUiSync([&] {
@@ -908,6 +922,11 @@ void TurnInputListener::ThreadMain() {
             editor.HandleKey(*mapped);
             refresh_footer();
         }
+    }
+    // 收口交接:非排队编辑态下把当前页尚未按 Enter 提交的草稿(含光标与大段粘贴占位)
+    // 落入 AgentUiStates,紧随其后的空闲 ReadLineKeyByKey 或下一轮自动派发原样接棒。
+    if (!edit.has_value()) {
+        SavePageComposerDraft(ui_state_page, editor);
     }
     // 交出还没了结的编辑事务:Stop() 在 join 之后读它并按 Esc 同款收尾。
     open_edit_ = edit;

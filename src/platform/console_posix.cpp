@@ -262,6 +262,10 @@ KeyInput ParseSs3() {
 }  // namespace
 
 bool StdinIsInteractive() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->stdin_is_interactive) {
+        return hooks->stdin_is_interactive();
+    }
     return isatty(STDIN_FILENO) != 0;
 }
 
@@ -626,11 +630,22 @@ bool WriteNativeRow(int x, int y, const NativeRowCell* cells, int cell_count) {
 }
 
 RawInputScope::RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        ok_ = true;
+        return;
+    }
+    std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
     ok_ = EnterRawTermios(&original_termios_);
 }
 
 RawInputScope::~RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (ok_) {
+        std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
         RestoreTermios(&original_termios_);
     }
 }
@@ -639,6 +654,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     (void)surrogate_pair_;  // Windows 专用状态(UTF-16 代理对),这里闲置
     if (CancelRequested()) {
         return KeyInput{};  // 停止请求已到:不开新的解析/粘贴等待,调用方自会收口
+    }
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->read_one_key) {
+        return hooks->read_one_key();
     }
     // 后台监听线程(设了 cancel_flag_)持 ConsoleInputMutex 调用 ReadOne:
     // 首字节走有限切片读而非无限阻塞 ReadByteBlocking,即使遇上 poll 假唤醒或
@@ -774,6 +793,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
 }
 
 bool WaitForKeyEvent(int timeout_ms) {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->wait_for_key_event) {
+        return hooks->wait_for_key_event(timeout_ms);
+    }
     // PendingBytes 与 DSR 查询共账，先短拿一下所有权。抢不到说明别处正
     // 在读输入；最多候本次 poll 的同等时限再退，免得菜单持锁时监听线程
     // 空转烧 CPU。
@@ -791,11 +814,24 @@ bool WaitForKeyEvent(int timeout_ms) {
 }
 
 KeyListenScope::KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        active_ = true;
+        return;
+    }
+    // 与 GetScreenInfo/ProbeSyncOutputSupport 的临时原始模式进出串行,
+    // 防止 macOS/POSIX 下监听线程抓到临时 raw 快照后被 DSR 恢复成 ICANON|ECHO。
+    std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
     active_ = EnterRawTermios(&original_termios_);
 }
 
 KeyListenScope::~KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (active_) {
+        std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
         RestoreTermios(&original_termios_);
     }
 }

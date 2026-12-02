@@ -66,9 +66,12 @@ ViewFrameLedger& ViewFrameLedgerSlot();
 std::function<void(int, int)>& AgentViewSwitchHookSlot();
 
 // ---- 按代理状态投影单 P1:cli 侧槽位(导出口合同见 console_input.hpp)----
-// 每页交互状态册:composer(空闲切看)与监听线程(流式切看)在换页时
-// 存/取旧新两页的滚动档/展开档/草稿。
+// 每页交互状态册:composer(空闲切看/忙闲交接)与监听线程(流式切看/收口存底)
+// 共用同一套按页草稿存取口,保证模型回复期间敲下的未提交草稿在回复收口后原样留在输入框。
 AgentUiStateStore& AgentUiStateSlot();
+void SavePageComposerDraft(int page_task_id, const LineEditorCore& editor);
+void ClearPageComposerDraft(int page_task_id);
+void RestorePageComposerDraft(int page_task_id, LineEditorCore& editor);
 // 会话世代提供槽(组 AgentViewKey 用;空 = 0)。
 std::function<std::uint64_t()>& AgentViewGenerationSlot();
 // 换页事务的画笔护栏槽:print_view_frame 的"擦旧帧+铺新帧"整段包进去。

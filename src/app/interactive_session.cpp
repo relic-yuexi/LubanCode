@@ -841,6 +841,7 @@ CommandFlow TerminalSessionController::DispatchSlashCommand(const lubancode::cli
     if (parsed.command == lubancode::cli::SlashCommand::Clear ||
         parsed.command == lubancode::cli::SlashCommand::Resume) {
         view_registry_.BeginNewSession();
+        lubancode::cli::AgentUiStates().DropGeneration(view_registry_.session_generation() - 1);
         // P3 生命周期(§六"退出后回调不得串账"):旧世代的悬账随换代收口
         // ——审批通道里绑过世代的请求按拒收口(future 不悬死工具线程),
         // 全局通知区清板(旧会话的系统侧提醒不带到新会话的屏上)。
@@ -1701,6 +1702,7 @@ void TerminalSessionController::Run() {
     lubancode::cli::SessionApprovalChannel().DenyAllPending();
     lubancode::cli::SessionApprovalChannel().ClearServer();
     lubancode::cli::SessionGlobalNotices().Clear();
+    lubancode::cli::AgentUiStates().Clear();
     lubancode::cli::SetAgentViewSwitchHook(nullptr);
     lubancode::cli::SetViewSwitchGuard(nullptr);
     lubancode::cli::SetUiDispatchEntrance(nullptr);
