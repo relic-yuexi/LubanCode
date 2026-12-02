@@ -49,7 +49,7 @@ std::optional<cli::QueuedMessage> Find(const SteeringQueue& queue, cli::QueueId 
 
 }  // namespace
 
-TEST_CASE("意图:两参 Enqueue = steer 缺省;显式入队落全字段") {
+TEST_CASE("意图:两参 Enqueue = Steer+TurnEnd(有工具边界走注入,无边界走轮末泵);显式入队落全字段") {
     SteeringQueue queue;
     const cli::QueueId steer_id = queue.Enqueue(MessageTarget::Main(), "改用方案 B");
     const cli::QueueId followup_id = queue.EnqueueWithIntent(MessageTarget::Main(), "接着做第二件事",
@@ -59,11 +59,19 @@ TEST_CASE("意图:两参 Enqueue = steer 缺省;显式入队落全字段") {
     const auto snapshot = queue.Snapshot();
     REQUIRE(snapshot.size() == 2);
     CHECK(snapshot[0].intent == QueueIntent::Steer);
-    CHECK(snapshot[0].deadline == QueueDeadline::NextStep);
+    CHECK(snapshot[0].deadline == QueueDeadline::TurnEnd);
     CHECK(snapshot[0].target_turn.empty());
     CHECK(snapshot[1].intent == QueueIntent::Followup);
     CHECK(snapshot[1].deadline == QueueDeadline::TurnEnd);
     CHECK(snapshot[1].target_turn == "turn-3");
+
+    // 回归:本轮没有下一次模型请求自然收尾时,用户忙碌排队(Enqueue)不过期,
+    // 紧接着由轮末会话泵(ClaimFirstAutoSendable)自动作为下一轮输入送出。
+    CHECK(queue.MarkExpiredUnconsumedSteers("turn_end_no_next_step").empty());
+    auto pumped = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(pumped.has_value());
+    CHECK(pumped->id == steer_id);
+    CHECK(queue.MarkCommittedOne(pumped->id));
 }
 
 TEST_CASE("状态机:claim 留队不重取,commit 出队;claimed 冻编辑") {
@@ -132,49 +140,112 @@ TEST_CASE("状态机:pump 取件 claim→commit;失败退回 = returned(Queued+a
     CHECK(queue.empty());
 }
 
-TEST_CASE("过期:Turn 终局未消费的 steer 打标注,不再投,改写翻新") {
+TEST_CASE("过期:仅显式 NextStep 的 steer 在 Turn 终局打标注;普通 Enqueue 不过期") {
     SteeringQueue queue;
-    const cli::QueueId steer_id = queue.Enqueue(MessageTarget::Main(), "没赶上的话");
+    const cli::QueueId strict_steer_id =
+        queue.EnqueueWithIntent(MessageTarget::Main(), "没赶上的话", QueueIntent::Steer, QueueDeadline::NextStep);
+    const cli::QueueId user_queued_id = queue.Enqueue(MessageTarget::Main(), "普通排队追问");
     const cli::QueueId slash_id = queue.Enqueue(MessageTarget::Main(), "/context");
     queue.EnqueueWithIntent(MessageTarget::Main(), "下一轮的话", QueueIntent::Followup, QueueDeadline::TurnEnd);
 
     const auto expired = queue.MarkExpiredUnconsumedSteers("turn_end_no_next_step");
     REQUIRE(expired.size() == 1);
-    CHECK(expired[0] == steer_id);
+    CHECK(expired[0] == strict_steer_id);
 
-    // 过期的保持 Queued + 标注,不变 followup、不出队。
-    const auto expired_item = Find(queue, steer_id);
+    // 显式 NextStep 过期的保持 Queued + 标注,不变 followup、不出队。
+    const auto expired_item = Find(queue, strict_steer_id);
     REQUIRE(expired_item.has_value());
     CHECK(expired_item->state == QueueItemState::Queued);
     CHECK(expired_item->expiry_note == "turn_end_no_next_step");
     CHECK(expired_item->intent == QueueIntent::Steer);
 
-    // 过期 steer 不投:claim/取走/自动发送全让路。
+    // 普通用户排队(TurnEnd)、slash 与 followup 照常可泵,按落队顺序依次送出。
+    auto first = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(first.has_value());
+    CHECK(first->id == user_queued_id);
+    queue.MarkCommittedOne(first->id);
+
+    auto second = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(second.has_value());
+    CHECK(second->id == slash_id);
+    queue.MarkCommittedOne(second->id);
+
+    auto third = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(third.has_value());
+    CHECK(third->intent == QueueIntent::Followup);
+    queue.MarkCommittedOne(third->id);
+
+    // 只剩严格 NextStep 过期的那条:claim/取走/自动发送/HasDeliverable 全为假。
+    REQUIRE(queue.size() == 1);
+    CHECK(queue.Snapshot()[0].id == strict_steer_id);
+    CHECK_FALSE(queue.HasDeliverable(MessageTarget::Main()));
+    CHECK_FALSE(queue.HasAnyDeliverable());
     CHECK(queue.ClaimDeliverable(MessageTarget::Main()).empty());
     CHECK(queue.TakeDeliverable(MessageTarget::Main()).empty());
-    // 但 followup 与 slash 照常可泵(slash 走泵本地执行,followup 起新轮)。
-    auto head = queue.ClaimFirstAutoSendable(MessageTarget::Main());
-    REQUIRE(head.has_value());
-    CHECK(head->text == "/context");  // 落队顺序:slash 在前
-    queue.MarkCommittedOne(head->id);
-    auto next = queue.ClaimFirstAutoSendable(MessageTarget::Main());
-    REQUIRE(next.has_value());
-    CHECK(next->intent == QueueIntent::Followup);
-    queue.MarkCommittedOne(next->id);
-    // 过期的那条还躺着,等用户。
-    REQUIRE(queue.size() == 1);
-    CHECK(queue.Snapshot()[0].id == steer_id);
+    CHECK_FALSE(queue.ClaimFirstAutoSendable(MessageTarget::Main()).has_value());
 
-    // 用户取回改写 = 明示去留:标注清、重新排队可投。
-    auto handle = queue.BeginEdit(steer_id);
+    // 用户取回改写 = 明示去留:标注清、截止升为 TurnEnd,既可边界注入也可泵送。
+    auto handle = queue.BeginEdit(strict_steer_id);
     REQUIRE(handle.has_value());
     CHECK(queue.CommitEdit(*handle, "改写后的话") == SteeringQueue::CommitStatus::Ok);
-    const auto renewed = Find(queue, steer_id);
+    const auto renewed = Find(queue, strict_steer_id);
     REQUIRE(renewed.has_value());
     CHECK(renewed->expiry_note.empty());
-    const auto reclaimed = queue.ClaimDeliverable(MessageTarget::Main());
-    REQUIRE(reclaimed.size() == 1);
-    CHECK(reclaimed[0].text == "改写后的话");
+    CHECK(renewed->deadline == QueueDeadline::TurnEnd);
+    CHECK(queue.HasDeliverable(MessageTarget::Main()));
+    const auto reclaimed = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(reclaimed.has_value());
+    CHECK(reclaimed->text == "改写后的话");
+    CHECK(queue.MarkCommittedOne(reclaimed->id));
+    CHECK(queue.empty());
+}
+
+TEST_CASE("取消暂停与重试到顶:不阻塞 HasDeliverable,标题与标记如实展示,CommitEdit 恢复投递") {
+    SteeringQueue queue;
+    const cli::QueueId msg_id = queue.Enqueue(MessageTarget::Main(), "被打断前排的话");
+    const cli::QueueId slash_id = queue.Enqueue(MessageTarget::Main(), "/todos");
+
+    const auto held = queue.HoldUnconsumedOnCancel("previous_turn_cancelled");
+    REQUIRE(held.size() == 1);
+    CHECK(held[0] == msg_id);
+
+    // slash 仍可送,消耗掉 slash 后被暂停的普通消息不再占住 HasDeliverable(不堵子代理回流)。
+    CHECK(queue.HasDeliverable(MessageTarget::Main()));
+    auto slash_head = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(slash_head.has_value());
+    CHECK(slash_head->id == slash_id);
+    CHECK(queue.MarkCommittedOne(slash_head->id));
+
+    CHECK_FALSE(queue.HasDeliverable(MessageTarget::Main()));
+    CHECK_FALSE(queue.HasAnyDeliverable());
+    CHECK_FALSE(queue.ClaimFirstAutoSendable(MessageTarget::Main()).has_value());
+
+    // 空闲态暂停标题与行标记如实说明状态。
+    cli::QueueViewOptions view;
+    view.title_mode = cli::QueueTitleMode::Paused;
+    const auto rows = cli::BuildSteeringQueueRows(queue.Snapshot(), view);
+    REQUIRE(rows.size() == 2);
+    CHECK(rows[0].find("不会自动送出") != std::string::npos);
+    CHECK(rows[1].find("已暂停") != std::string::npos);
+
+    // 用户 Shift+← 取回按 Enter(CommitEdit)即解除暂停并可立即由会话泵取走。
+    auto edit = queue.BeginEditLatest();
+    REQUIRE(edit.has_value());
+    CHECK(queue.CommitEdit(*edit, edit->text) == SteeringQueue::CommitStatus::Ok);
+    CHECK(queue.HasDeliverable(MessageTarget::Main()));
+    auto resumed = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(resumed.has_value());
+    CHECK(resumed->id == msg_id);
+
+    // 自动重试两次失败后同样不占住 HasDeliverable,队列行标 [发送失败]。
+    queue.ReturnToFront(std::move(*resumed));
+    auto retry = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(retry.has_value());
+    queue.ReturnToFront(std::move(*retry));
+    CHECK_FALSE(queue.HasDeliverable(MessageTarget::Main()));
+    const auto failed_rows = cli::BuildSteeringQueueRows(queue.Snapshot(), view);
+    REQUIRE(failed_rows.size() == 2);
+    CHECK(failed_rows[1].find("发送失败") != std::string::npos);
 }
 
 TEST_CASE("断线对齐:RestoreFromArchive 把 Claimed 归回 Queued 并记一笔") {

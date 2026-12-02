@@ -84,14 +84,16 @@ bool operator!=(const MessageTarget& a, const MessageTarget& b);
 enum class DeliveryMode { AfterNextToolBoundary, Immediate };
 
 // ---- steer/followup 显式化(SessionTurnStepAction 四层单 P3)--------------
-// 条目意图:排队消息要么是"介入当前轮"的 steer(工具边界注入,随下一次
-// 模型请求进史),要么是"本轮之后另起一轮"的 followup(轮末会话泵当新
-// 输入发送)。既有用户排队一律 steer(默认值);followup 是给编程面留的
-// 显式通道,不共享一条糊涂账。
+// 条目意图:排队消息要么是"优先介入当前轮工具边界"的 steer,要么是"跳过工具边界、
+// 只在本轮之后另起一轮"的 followup(轮末会话泵当新输入发送)。
+// 截止(QueueDeadline):
+//   - TurnEnd(用户忙碌排队的缺省):当前轮若还有下一次模型请求就在工具边界注入;
+//     当前轮已无下一次模型请求自然收尾时,由轮末会话泵紧接着作为新轮输入自动送出,
+//     不打过期、不卡在队列里。
+//   - NextStep(仅编程面显式指定):严格限定在当前轮的下一 Step 构建前,本轮收尾仍
+//     未消费则打过期标注留队待处置,不改道成新轮。
+// 排队的 slash 命令天然是轮末账(本地执行),不进工具边界、也不按 steer 过期。
 enum class QueueIntent { Steer, Followup };
-// 截止:steer 到"当前 Turn 的下一 Step 构建前"为止(过了就过期,见
-// QueuedMessage::expiry_note);followup 到"Turn 终局"为止(轮末泵取走)。
-// 排队的 slash 命令天然是轮末账(本地执行),不按 steer 过期。
 enum class QueueDeadline { NextStep, TurnEnd };
 
 // 活队列里的条目状态。状态机(四层单 §五.2):
@@ -116,15 +118,17 @@ struct QueuedMessage {
     std::uint64_t version = 1;  // 编辑事务版本:每次成功改写 +1
     bool edit_open = false;   // 编辑事务开着:投递冻结(见文件头注释)
     // steer/followup 显式化(P3):意图、目标轮与截止。target_turn 空 =
-    // 不指定(steer 认"当前轮的下一 Step");deadline 与 intent 同置
-    //(steer→NextStep,followup→TurnEnd)。
+    // 不指定;用户忙碌排队(Enqueue)缺省 Steer + TurnEnd(有工具边界则注入,
+    // 无工具边界则轮末自动作下一轮发送);仅显式指定 NextStep 的编程面条目
+    // 才在轮末未消费时打过期标注。
     QueueIntent intent = QueueIntent::Steer;
     std::string target_turn;
-    QueueDeadline deadline = QueueDeadline::NextStep;
-    // steer 过期标注(§五.5):Turn 终局仍未消费的 steer 不许悄悄改道成
-    // followup——保持 Queued、在这里记过期原因、向用户明示。带过期标注的
-    // 条目不再投递(取走类口跳过),用户取回改写(CommitEdit 清标注)或
-    // 删除,由用户决定去留。
+    QueueDeadline deadline = QueueDeadline::TurnEnd;
+    // 暂停/过期标注(§五.4/§五.5):
+    //   - 显式 NextStep 截止的 steer 在 Turn 终局仍未消费("turn_end_no_next_step"),或
+    //   - 上一轮在未请求"Esc 打断并立即送"的情况下被取消("previous_turn_cancelled")。
+    // 带此标注的条目保持 Queued 但暂停自动投递(取走类口与 HasDeliverable 均跳过),
+    // 等用户 Shift+← 取回按 Enter 重发(CommitEdit 清标注)或删除。
     std::string expiry_note;
     // slash 身份不落字段:忙碌期排队的完整斜杠命令,身份每次从正文现折
     // (IsQueuedSlashText,判法与 ProcessLine 同一颗 ParseSlashCommand)。
@@ -173,11 +177,11 @@ public:
 
     // ---- 落队 / 查询 ----
     // 新消息入队(排队顺序 = 落队顺序)。空文本拒收,返回 0。
+    // 缺省 Steer + TurnEnd:本轮还有工具边界就注入本轮,本轮直接收尾就由轮末泵自动发。
     QueueId Enqueue(MessageTarget target, std::string text);
-    // steer/followup 显式化(P3):带意图入队。intent 定归宿(steer=工具
-    // 边界注入,followup=轮末另起一轮),deadline 随 intent 缺省;target_
-    // turn 可空(steer 认"当前轮的下一 Step")。Enqueue(两参)等价于
-    // steer 缺省——既有用户排队行为一字不变。
+    // steer/followup 显式化(P3):带意图入队。intent 定工具边界行为(Steer=可走
+    // 工具边界注入,Followup=跳过工具边界只在轮末另起一轮);deadline 定轮末行为
+    // (TurnEnd=轮末可由会话泵自动发送,NextStep=轮末未赶上则打过期标注暂停)。
     QueueId EnqueueWithIntent(MessageTarget target, std::string text, QueueIntent intent,
                               QueueDeadline deadline, std::string target_turn = std::string());
     // P0-4 轨迹观察口:enqueue/user_removed 两类终态安全的变化从这广播
@@ -215,18 +219,20 @@ public:
     // 销账出队(这就是 committed;dequeued 轨迹事件由调用方在落锤点记)。
     // 回销账成功的条数;认不得/非 Claimed 的跳过(幂等)。
     int MarkCommitted(const std::vector<QueueId>& ids);
-    // ClaimFirstAutoSendable:轮末会话泵的取件(slash 与 followup;带过期
-    // 标注的 steer 不取)。Queued→Claimed,条目留队,返回副本。attempts
-    // 满的那条跳过(防死循环,规矩同旧 TakeFirstAutoSendable)。
+    // ClaimFirstAutoSendable:轮末会话泵的取件(普通排队消息、slash 与 followup;
+    // 仅显式 NextStep 截止或带暂停/过期标注的条目不取)。Queued→Claimed,条目留队,
+    // 返回副本。attempts 满的那条跳过(防死循环,规矩同旧 TakeFirstAutoSendable)。
     std::optional<QueuedMessage> ClaimFirstAutoSendable(MessageTarget target);
     // 单条销账:泵的自动发送成功收场后 MarkCommittedOne(id)(committed)。
     bool MarkCommittedOne(QueueId id);
-    // steer 过期批注(§五.5):主会话 Turn 终局仍未消费的 steer(main 目标、
-    // 状态 Queued、非slash、无既有标注)打上过期原因。回打上标注的条目
-    // id——调用方据此向用户明示(count)与落 NoteQueueExpired 轨迹事件。
-    // 过期条目保持 Queued,不再投递,用户改写(CommitEdit 清标注)或删除。
-    // 子代理目标不在此列(门是任务 inbox,截止跟任务走,§六.5 各记各账)。
+    // 严格 NextStep steer 过期批注(§五.5):主会话 Turn 终局仍未消费且显式要求
+    // deadline==NextStep 的 steer(main 目标、状态 Queued、非 slash、无既有标注)
+    // 打上过期原因。普通用户忙碌排队(deadline==TurnEnd)不在此列,直接走轮末泵发送。
     std::vector<QueueId> MarkExpiredUnconsumedSteers(const std::string& note);
+    // 取消暂停批注(§五.4):上一轮在未按"Esc 打断并立即送"的情况下被取消收场时,
+    // 把主会话尚未消费的非 slash 排队条目打上暂停标注,避免空闲唤醒误触发自动续轮,
+    // 同时不阻塞后台子代理回流与跨会话来信;用户取回按 Enter 即可重发。
+    std::vector<QueueId> HoldUnconsumedOnCancel(const std::string& note);
     // 出路二的失败退还(取走即消费单):ClaimFirstAutoSendable 拿去自动发送
     // 的那条,若那轮以请求失败收场,从这里塞回队首(attempts +1),原 id、
     // 原状态都保住(claimed 窗口随之关闭:returned = 回 Queued 带 attempts
@@ -351,12 +357,17 @@ std::vector<std::string> BuildQueueArchiveRows(const std::vector<QueuedMessage>&
 // 显示(纯函数)
 // -----------------------------------------------------------------------
 
+// 条目此刻是否仍具自动送达资格(未冻结编辑、状态为 Claimed 或未暂停/未超重试上限的
+// Queued,且非严格 NextStep 截止已失配)。HasDeliverable 与空闲 composer 标题模式共用。
+bool IsQueuedItemAutoDeliverable(const QueuedMessage& item);
+
 // 标题模式(规格"标题说清送达时机与操作"节:标题随状态变,不挂假话)。
 enum class QueueTitleMode {
     Boundary,    // 正在等下一个工具边界(流式期间的缺省)
-    EndOfTurn,   // 没有工具边界可等(空闲 composer 视角:本轮收尾后送出)
+    EndOfTurn,   // 没有工具边界可等(本轮收尾后送出)
     Immediate,   // Esc 已按下,正在打断并送达
     Editing,     // 有一条正被取回编辑
+    Paused,      // 空闲态下仅有暂停/失败/已结束条目,不会自动送出,等用户取回重发或删除
 };
 
 struct QueueViewOptions {

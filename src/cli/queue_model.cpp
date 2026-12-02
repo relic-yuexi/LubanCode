@@ -78,17 +78,32 @@ std::string MessageTarget::short_label() const {
 
 namespace {
 
-// P3:可取走(claim)的判据——状态 Queued 且没带过期标注。带过期标注的
-// steer 不投(§五.5:用户没点头,不替用户拿主意);Claimed/TargetGone/
-// Failed 自然不在其列。
+// P3:可取走(claim)的判据——状态 Queued 且没带暂停/过期标注。带标注的条目不投
+// (用户没点头,不替用户拿主意);Claimed/TargetGone/Failed 自然不在其列。
 bool it_is_claimable(const QueuedMessage& item) {
     return item.state == QueueItemState::Queued && item.expiry_note.empty();
 }
 
 }  // namespace
 
+bool IsQueuedItemAutoDeliverable(const QueuedMessage& item) {
+    if (item.edit_open) {
+        return false;
+    }
+    if (item.state == QueueItemState::Claimed) {
+        return true;
+    }
+    if (!it_is_claimable(item)) {
+        return false;
+    }
+    if (item.target.is_main() && item.delivery_attempts >= SteeringQueue::kMaxAutoSendAttempts) {
+        return false;
+    }
+    return true;
+}
+
 QueueId SteeringQueue::Enqueue(MessageTarget target, std::string text) {
-    return EnqueueWithIntent(std::move(target), std::move(text), QueueIntent::Steer, QueueDeadline::NextStep);
+    return EnqueueWithIntent(std::move(target), std::move(text), QueueIntent::Steer, QueueDeadline::TurnEnd);
 }
 
 QueueId SteeringQueue::EnqueueWithIntent(MessageTarget target, std::string text, QueueIntent intent,
@@ -242,6 +257,10 @@ void SteeringQueue::ReturnToFront(QueuedMessage item) {
 std::optional<QueuedMessage> SteeringQueue::TakeFirstAutoSendable(MessageTarget target) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = items_.begin(); it != items_.end(); ++it) {
+        if (it->intent == QueueIntent::Steer && it->deadline == QueueDeadline::NextStep &&
+            !IsQueuedSlashText(it->text)) {
+            continue;
+        }
         if (it->target != target || !it_is_claimable(*it) || it->edit_open) {
             continue;
         }
@@ -259,19 +278,16 @@ bool SteeringQueue::HasDeliverable(MessageTarget target) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::any_of(items_.begin(), items_.end(), [&](const QueuedMessage& item) {
         // P3:Claimed(送达中)也算"还没送完"——Esc 立即送的状态旗不许在
-        // 途中的条目上提前收掉。
-        return item.target == target && !item.edit_open &&
-               (item.state == QueueItemState::Queued || item.state == QueueItemState::Claimed);
+        // 途中的条目上提前收掉;暂停/过期或自动重试已到顶的条目不算可自动送达,
+        // 避免堵死后台子代理回流与跨会话来信。
+        return item.target == target && IsQueuedItemAutoDeliverable(item);
     });
 }
 
 bool SteeringQueue::HasAnyDeliverable() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::any_of(items_.begin(), items_.end(),
-                       [](const QueuedMessage& item) {
-                           return !item.edit_open && (item.state == QueueItemState::Queued ||
-                                                      item.state == QueueItemState::Claimed);
-                       });
+                       [](const QueuedMessage& item) { return IsQueuedItemAutoDeliverable(item); });
 }
 
 std::vector<QueuedMessage> SteeringQueue::ClaimDeliverable(MessageTarget target) {
@@ -318,10 +334,11 @@ bool SteeringQueue::MarkCommittedOne(QueueId id) {
 std::optional<QueuedMessage> SteeringQueue::ClaimFirstAutoSendable(MessageTarget target) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& item : items_) {
-        // P3 泵的取件范围立界:排队的 slash(本地命令,轮末必达)与显式
-        // followup。非 slash 的 steer 一律不从泵走——它的门是工具边界缝;
-        // 没赶上就在 Turn 终局打过期标注等用户,不改道(§五.5)。
-        if (item.intent == QueueIntent::Steer && !IsQueuedSlashText(item.text)) {
+        // 轮末会话泵取件范围:用户忙碌排队消息(Steer + TurnEnd)、排队的 slash
+        // (本地命令,轮末必达)与显式 followup。仅编程面显式指定 NextStep 截止的
+        // 非 slash steer 不从泵走(它在 Turn 终局打过期标注留待处置)。
+        if (item.intent == QueueIntent::Steer && item.deadline == QueueDeadline::NextStep &&
+            !IsQueuedSlashText(item.text)) {
             continue;
         }
         if (item.target != target || !it_is_claimable(item) || item.edit_open) {
@@ -345,7 +362,10 @@ std::vector<QueueId> SteeringQueue::MarkExpiredUnconsumedSteers(const std::strin
         if (!item.target.is_main()) {
             continue;
         }
-        if (item.intent != QueueIntent::Steer || item.state != QueueItemState::Queued) {
+        // 只对显式要求 NextStep 截止的 steer 打过期;普通用户忙碌排队(TurnEnd)
+        // 在无工具边界自然收尾后直接交由轮末会话泵自动发送,不打过期。
+        if (item.intent != QueueIntent::Steer || item.deadline != QueueDeadline::NextStep ||
+            item.state != QueueItemState::Queued) {
             continue;
         }
         if (IsQueuedSlashText(item.text) || !item.expiry_note.empty()) {
@@ -355,6 +375,22 @@ std::vector<QueueId> SteeringQueue::MarkExpiredUnconsumedSteers(const std::strin
         marked.push_back(item.id);
     }
     return marked;
+}
+
+std::vector<QueueId> SteeringQueue::HoldUnconsumedOnCancel(const std::string& note) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<QueueId> held;
+    for (auto& item : items_) {
+        if (!item.target.is_main() || item.state != QueueItemState::Queued) {
+            continue;
+        }
+        if (IsQueuedSlashText(item.text) || !item.expiry_note.empty()) {
+            continue;  // 本地 slash 命令仍允许轮末执行;已有标注的不覆盖
+        }
+        item.expiry_note = note;
+        held.push_back(item.id);
+    }
+    return held;
 }
 
 std::optional<SteeringQueue::EditHandle> SteeringQueue::BeginEditLatest() {
@@ -412,6 +448,9 @@ SteeringQueue::CommitStatus SteeringQueue::CommitEdit(const EditHandle& handle, 
         item.state = QueueItemState::Queued;
         item.note.clear();
         item.expiry_note.clear();
+        if (item.deadline == QueueDeadline::NextStep) {
+            item.deadline = QueueDeadline::TurnEnd;  // 用户亲自确认重排后允许轮末/空闲泵直接送出
+        }
         return CommitStatus::Ok;
     }
     return CommitStatus::NotFound;
@@ -626,6 +665,9 @@ std::vector<std::string> BuildSteeringQueueRows(const std::vector<QueuedMessage>
         case QueueTitleMode::Editing:
             rows.push_back(tr("queue.title.editing"));
             break;
+        case QueueTitleMode::Paused:
+            rows.push_back(trf("queue.title.paused", key_hint));
+            break;
     }
 
     const std::size_t count = items.size();
@@ -668,11 +710,17 @@ std::vector<std::string> BuildSteeringQueueRows(const std::vector<QueuedMessage>
                 prefix += tr("queue.mark.claimed");
                 break;
             case QueueItemState::Queued:
+                if (item.target.is_main() && item.delivery_attempts >= SteeringQueue::kMaxAutoSendAttempts) {
+                    prefix += tr("queue.mark.failed");
+                }
                 break;
         }
         if (!item.expiry_note.empty()) {
-            // P3(§五.5):过期 steer 不投递,标出来等用户去留。
-            prefix += tr("queue.mark.expired");
+            if (item.expiry_note == "previous_turn_cancelled") {
+                prefix += tr("queue.mark.paused_cancel");
+            } else {
+                prefix += tr("queue.mark.expired");
+            }
         }
         if (!item.target.is_main()) {
             prefix += trf("queue.mark.target", item.target.task_id);
