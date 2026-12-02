@@ -29,7 +29,9 @@
         "step-1-32k",
         "step-2-16k",
         "step-3-5-flash",
-        "step-3-7-flash"
+        "step-3-7-flash",
+        "step-5",
+        "step-5-preview"
       ]
     },
     {
@@ -60,7 +62,9 @@
         "step-1-32k",
         "step-2-16k",
         "step-3-5-flash",
-        "step-3-7-flash"
+        "step-3-7-flash",
+        "step-5",
+        "step-5-preview"
       ]
     }
   ],

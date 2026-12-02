@@ -13,6 +13,7 @@
     "providers/minimax.json",
     "providers/google.json",
     "providers/baidu-cloud.json",
+    "providers/bedrock.json",
     "providers/cerebras.json",
     "providers/dmxapi.json",
     "providers/doubao.json",

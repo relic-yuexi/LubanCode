@@ -1691,6 +1691,288 @@
             ]
           },
           "default_think": "medium"
+        },
+        "gpt-6-luna": {
+          "name": "GPT-6 Luna",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6 Luna（1.05M 窗口、128K 输出，Responses reasoning.effort），标未验证。"
+          }
+        },
+        "gpt-6-sol": {
+          "name": "GPT-6 Sol",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6 Sol（1.05M 窗口、128K 输出，Responses reasoning.effort），标未验证。"
+          }
+        },
+        "gpt-6.1-sol": {
+          "name": "GPT-6.1 Sol",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6.1 Sol（1.05M 窗口、128K 输出，Responses reasoning.effort low..max），标未验证。"
+          }
+        },
+        "gpt-6.1-terra": {
+          "name": "GPT-6.1 Terra",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6.1 Terra（1.05M 窗口、128K 输出，Responses reasoning.effort low..max），标未验证。"
+          }
+        },
+        "gpt-6.2-astra": {
+          "name": "GPT-6.2 Astra",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6.2 Astra（1.05M 窗口、128K 输出，Responses reasoning.effort low..max；Pro 为 mode 参数而非独立原厂 ID），标未验证。"
+          }
+        },
+        "gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol",
+          "context_window": 1050000,
+          "max_context_window": 1050000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://platform.openai.com/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "OpenAI GPT-6.2 Sol（1.05M 窗口、128K 输出，Responses reasoning.effort low..max；Pro 为 mode 参数而非独立原厂 ID），标未验证。"
+          }
         }
       }
     }

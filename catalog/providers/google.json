@@ -778,6 +778,226 @@
             "wireDialect": "effort"
           }
         },
+        "gemini-3.8-flash": {
+          "name": "Gemini 3.8 Flash",
+          "context_window": 1048576,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "audio-recognition": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://ai.google.dev/gemini-api/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Gemini 官方目录与托管目录对齐 1M 窗口；输出取已证实标准上限 65536，thinkingLevel 标未验证。"
+          }
+        },
+        "gemini-4-argon": {
+          "name": "Gemini 4 Argon",
+          "context_window": 1048576,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "audio-recognition": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://ai.google.dev/gemini-api/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Gemini 官方目录与托管目录对齐 1M 窗口；输出取已证实标准上限 65536，thinkingLevel 标未验证。"
+          }
+        },
+        "gemini-4-carbon": {
+          "name": "Gemini 4 Carbon",
+          "context_window": 1048576,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "audio-recognition": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://ai.google.dev/gemini-api/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Gemini 官方目录与托管目录对齐 1M 窗口；输出取已证实标准上限 65536，thinkingLevel 标未验证。"
+          },
+          "default_think": "high"
+        },
+        "gemini-4-hydrogen": {
+          "name": "Gemini 4 Hydrogen",
+          "context_window": 1048576,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "audio-recognition": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://ai.google.dev/gemini-api/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Gemini 官方目录与托管目录对齐 1M 窗口；输出取已证实标准上限 65536，thinkingLevel 标未验证。"
+          }
+        },
+        "gemini-4-neon": {
+          "name": "Gemini 4 Neon",
+          "context_window": 1048576,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "audio-recognition": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://ai.google.dev/gemini-api/docs/models; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Gemini 官方目录与托管目录对齐 1M 窗口；输出取已证实标准上限 65536，thinkingLevel 标未验证。"
+          },
+          "default_think": "high"
+        },
         "gemini-3-flash": {
           "name": "Gemini 3 Flash",
           "context_window": 1000000,

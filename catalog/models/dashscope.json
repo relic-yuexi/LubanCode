@@ -998,6 +998,137 @@
         }
       }
     },
+    "qwen3.8-flash": {
+      "name": "Qwen3.8 Flash",
+      "context_window": 1000000,
+      "max_output": 65536,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-api",
+        "note": "Qwen3.8 Flash 窗口 1M、输出 65536；思考开关不猜细分档位。"
+      }
+    },
+    "qwen3.8-max-prime": {
+      "name": "Qwen3.8 Max Prime",
+      "context_window": 1000000,
+      "max_output": 65536,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true,
+        "audio-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-api",
+        "note": "Qwen3.8 Max Prime 窗口 1M、输出 65536；思考开关不猜细分档位。"
+      }
+    },
+    "qwen3.8-omni-flash": {
+      "name": "Qwen3.8 Omni Flash",
+      "context_window": 1000000,
+      "max_output": 65536,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true,
+        "audio-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-api",
+        "note": "Qwen3.8 Omni Flash 窗口 1M、输出 65536。"
+      }
+    },
+    "qwen4-max": {
+      "name": "Qwen4 Max",
+      "context_window": 1000000,
+      "max_output": 131072,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "effort",
+            "values": [
+              "low",
+              "high",
+              "xhigh"
+            ]
+          },
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "low",
+          "high",
+          "xhigh",
+          "none"
+        ]
+      },
+      "evidence": {
+        "source": "https://www.alibabacloud.com/help/en/model-studio; https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-doc",
+        "note": "Qwen4 Max 1M 窗口、131072 输出，支持 low/high/xhigh 与开关。"
+      }
+    },
     "qwen3.8-max-preview": {
       "name": "Qwen3.8 Max Preview",
       "context_window": 1000000,

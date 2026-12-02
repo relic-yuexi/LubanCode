@@ -62,6 +62,22 @@
             "structured_output": true
           }
         },
+        "devstral-2512": {
+          "name": "Devstral 2 2512",
+          "context_window": 262144,
+          "max_output": 209715,
+          "capabilities": {
+            "tools": true,
+            "structured_output": true,
+            "file_input": true
+          },
+          "evidence": {
+            "source": "https://docs.mistral.ai; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Devstral 2 2512 262144 窗口、209715 输出。"
+          }
+        },
         "devstral-latest": {
           "name": "Devstral 2",
           "context_window": 262144,
@@ -256,6 +272,34 @@
             "structured_output": true,
             "image": true,
             "file_input": true
+          }
+        },
+        "mistral-large-4-0": {
+          "name": "Mistral Large 4",
+          "context_window": 1048576,
+          "max_output": 262144,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "toggle"
+              }
+            ],
+            "supportedEfforts": [
+              "none",
+              "auto"
+            ]
+          },
+          "evidence": {
+            "source": "https://docs.mistral.ai; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Mistral Large 4 1M 窗口、262144 输出。"
           }
         },
         "mistral-large-latest": {
