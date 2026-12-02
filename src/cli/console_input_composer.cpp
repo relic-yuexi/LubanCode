@@ -468,6 +468,9 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
     platform::RawInputScope raw_scope;
     if (!raw_scope.ok()) {
         const std::optional<std::string> cooked = platform::ReadLineCooked();
+        if (composer && cooked.has_value()) {
+            ClearPageComposerDraft(CurrentAgentViewedTaskId());
+        }
         if (exit_reason != nullptr) {
             *exit_reason = cooked.has_value() ? ReadExitReason::Submitted : ReadExitReason::Cancel;
         }
@@ -497,7 +500,14 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
 
     const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
     if (!info.has_value()) {
-        return platform::ReadLineCooked();  // 拿不到屏幕信息就没法定位光标,退回整行读入
+        const std::optional<std::string> cooked = platform::ReadLineCooked();
+        if (composer && cooked.has_value()) {
+            ClearPageComposerDraft(CurrentAgentViewedTaskId());
+        }
+        if (exit_reason != nullptr) {
+            *exit_reason = cooked.has_value() ? ReadExitReason::Submitted : ReadExitReason::Cancel;
+        }
+        return cooked;  // 拿不到屏幕信息就没法定位光标,退回整行读入
     }
     int start_row = info->cursor_y;
     int ceiling_row = box ? (std::max)(0, start_row - lead_rows_above_input) : -1;
@@ -663,6 +673,55 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
     HistorySearchSession history_search;
     std::string history_search_draft;
     std::string history_search_last_query;  // 查询未变就不重跑匹配
+
+    // 忙闲切换与查看页切换的草稿账接棒:流式回复期间在底栏输入框敲了一半未按
+    // Enter 的内容已由 TurnInputListener 存入当前页 AgentUiStates,这里进门原样
+    // 装回 SharedEditor(含光标位与大段粘贴折叠占位);提交时清账,空闲唤醒/切页/
+    // 早退时把现值写回当前页。单行读取(composer=false)不碰此账。
+    int ui_state_page = 0;
+    bool draft_settled = false;
+    if (composer) {
+        ui_state_page = panel_session.SnapshotFor(nav_ids_for(panel_entries())).viewed_task_id;
+        RestorePageComposerDraft(ui_state_page, editor);
+        if (!editor.CurrentRenderState().line.empty() && ui_state_page == 0) {
+            panel_session.Reset();
+        }
+    }
+    const auto switch_idle_page_draft = [&](int next_page) {
+        if (!composer || next_page == ui_state_page) {
+            return;
+        }
+        if (history_search.active()) {
+            editor.LoadText(Utf8ToUtf32(history_search_draft));
+            history_search.Close();
+            SavePageComposerDraft(ui_state_page, editor);
+        } else if (!queue_edit.has_value()) {
+            SavePageComposerDraft(ui_state_page, editor);
+        }
+        ui_state_page = next_page;
+        RestorePageComposerDraft(ui_state_page, editor);
+    };
+    struct IdleDraftScopeGuard {
+        bool active = false;
+        int* page = nullptr;
+        bool* settled = nullptr;
+        LineEditorCore* ed = nullptr;
+        HistorySearchSession* search = nullptr;
+        std::string* search_draft = nullptr;
+        std::optional<SteeringQueue::EditHandle>* q_edit = nullptr;
+        ~IdleDraftScopeGuard() {
+            if (!active || *settled) {
+                return;
+            }
+            if (search->active()) {
+                ed->LoadText(Utf8ToUtf32(*search_draft));
+                SavePageComposerDraft(*page, *ed);
+            } else if (!q_edit->has_value()) {
+                SavePageComposerDraft(*page, *ed);
+            }
+        }
+    } draft_scope_guard{composer, &ui_state_page, &draft_settled, &editor,
+                        &history_search, &history_search_draft, &queue_edit};
 
     // @ 文件提及菜单(0.30.x 第三批):索引每次读取取一次(应用层缓存),
     // 模糊匹配按词元签名缓存在这里;词元变了选位归零、Esc 收起自动重开。
@@ -1127,6 +1186,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             // 不可信(期间可能整轮流式滚过屏),改走 Ctrl+L 的办法:清整个
             // 可视区、main 帧重铺、重锚整帧重画——不按绝对行号硬擦,滚屏
             // 历史照旧不清。回流轮的新输出已在 transcript 里,重铺时带出。
+            switch_idle_page_draft(0);
             const std::optional<platform::ScreenInfo> clear_info = platform::GetScreenInfo();
             if (clear_info.has_value()) {
                 const int vh =
@@ -1369,6 +1429,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                 // 全弄失准,按账硬擦轻则漏擦留残影、重则擦到别处(查看态完
                 // 成退场整屏空白卡死单,2026-08-17)。直接把当前可视区整块清
                 // 干净、main 帧整帧重铺——滚屏历史照旧不清,结果一行不丢。
+                switch_idle_page_draft(0);
                 retire_idle_chrome();
                 const std::optional<platform::ScreenInfo> clear_info = platform::GetScreenInfo();
                 if (clear_info.has_value()) {
@@ -1426,10 +1487,11 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                 }
             }
             // 空闲唤醒:系统侧有事件(后台子代理跑完等)要在会话空闲时处理。
-            // composer 空着才让位——用户敲了一半的正文不抢;让位前先正式
-            // 收束旧底栏帧(RetireIdleChrome),空串返回,调用方循环顶自会去
-            // 办,办完回来重新给提示符(IdleComposer 再起)。
-            if (composer && editor.CurrentRenderState().line.empty()) {
+            // composer 空着才让位——用户敲了一半的正文(含搜索框/排队编辑态)不抢;
+            // 让位前先正式收束旧底栏帧(RetireIdleChrome),空串返回,调用方循环顶
+            // 自会去办,办完回来重新给提示符(IdleComposer 再起)。
+            if (composer && !history_search.active() && !queue_edit.has_value() &&
+                editor.CurrentRenderState().line.empty()) {
                 const auto& wake = IdleWakeHookSlot();
                 if (wake && wake()) {
                     if (queue_edit.has_value()) {
@@ -1734,6 +1796,8 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                     case ActionId::SearchAcceptSubmit: {
                         if (const auto submitted = finish_search(/*submit=*/true);
                             submitted.has_value()) {
+                            draft_settled = true;
+                            ClearPageComposerDraft(ui_state_page);
                             return *submitted;
                         }
                         redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
@@ -1995,6 +2059,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         // 状态);随后请应用层铺出"此刻该看的 transcript",重打
                         // 提示符、重锚、整帧重画。Enter 只切视图,草稿不提交
                         // (能进到这的 Enter 必然发生在 composer 为空时)。
+                        switch_idle_page_draft(viewed_after);
                         retire_idle_chrome();
                         print_view_frame(viewed_after);
                         note_view_revision(panel_entries(), viewed_after);
@@ -2088,6 +2153,8 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                 }
                 const bool handled = UiHandlerSlot()(*action);
                 if (handled) {
+                    switch_idle_page_draft(
+                        panel_session.SnapshotFor(nav_ids_for(panel_entries())).viewed_task_id);
                     if (relay_frame_top.has_value()) {
                         view_body_top = relay_frame_top;  // 重铺帧的顶,下一次切换照账擦
                         // 跨读取账同步:Ctrl+O 重铺挪了查看帧的顶,下一段
@@ -2124,6 +2191,8 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             // 铺成用户输入背景块(与 resume/Ctrl+L 同源,见 CollapseBoxOnSubmit
             // 注释)。落点取 ceiling_row(上方正文之后隔一行气口处),把速览行曾占的
             // 空位收拢,紧致而留气口。
+            draft_settled = true;
+            ClearPageComposerDraft(ui_state_page);
             CollapseBoxOnSubmit(ceiling_row, prev_frame_origin, prompt_end_col, prev_body_row_count,
                                 state, prompt, vt_enabled, theme);
             TermOut() << "\n";
@@ -2146,6 +2215,10 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         if (state.esc_pressed && esc_rejects) {
             // 确认与可取消选择场景:Esc 不留在循环里继续等，直接交回
             // nullopt。不能拿空串代替——/model 明明把空串当默认第一项。
+            draft_settled = true;
+            if (composer) {
+                ClearPageComposerDraft(ui_state_page);
+            }
             TermOut() << "\n";
             if (exit_reason != nullptr) {
                 *exit_reason = ReadExitReason::Esc;
@@ -2157,6 +2230,10 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             // 横线/状态行:先把光标挪到整帧最下面一行再换行,免得接下来的
             // 输出打在残留画面身上。帧顶不能拿 start_row 代替——队列或
             // 自定义 padding 仍可能压在输入行上头。
+            draft_settled = true;
+            if (composer) {
+                ClearPageComposerDraft(ui_state_page);
+            }
             if (queue_edit.has_value()) {
                 // 整次读取要退场了:未提交的编辑按 Esc 同款还原,不留冻结条目。
                 steering.CancelEdit(*queue_edit);
@@ -2178,6 +2255,10 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         if (state.submitted) {
             // 非框读取的提交:RedrawEditArea 刚按提交帧把完整多行内容画在
             // 屏幕上、光标停在末行末尾,这里换行收尾。
+            draft_settled = true;
+            if (composer) {
+                ClearPageComposerDraft(ui_state_page);
+            }
             TermOut() << "\n";
             if (exit_reason != nullptr) {
                 *exit_reason = ReadExitReason::Submitted;

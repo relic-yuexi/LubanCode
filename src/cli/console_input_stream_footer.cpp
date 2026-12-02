@@ -1031,7 +1031,22 @@ void BeginStreamFooter(const Theme& theme, bool enabled) {
     // 扫光档(思考活动条扫光复活单):只在原生直写档开——VT 批内 CUP 会
     // 搬光标,降级档不跑动画,维持静态蓝点+秒钟。
     f.activity_sweep = plan.native_rows;
-    f.composer = RenderState{};  // 忙时草稿从空开始(取回编辑除外,那由取回方写)
+    f.composer = RenderState{};
+    if (enabled) {
+        // 若当前查看页留有未提交草稿(如上一轮自动派发排队消息时敲了一半的内容),
+        // 首帧直接按草稿渲染,免得 TurnInputListener 线程启动前闪一拍空框。
+        const int page = CurrentAgentViewedTaskId();
+        const AgentUiState saved =
+            AgentUiStates().Load(AgentViewKeyFor(CurrentAgentViewGeneration(), page));
+        if (!saved.draft_text.empty()) {
+            LineEditorCore preview_editor(BuildSlashCompletionCandidates(),
+                                          BuildSlashSubcommandCompletionCandidates());
+            preview_editor.set_menu_selection_enabled(false);
+            preview_editor.BeginLine(/*composer=*/true);
+            RestorePageComposerDraft(page, preview_editor);
+            f.composer = preview_editor.CurrentRenderState();
+        }
+    }
     f.echo.clear();   // 废弃镜像(见 StreamFooterState 迁移注记),归零防旧值漏读
     f.hints.clear();
     f.working = false;

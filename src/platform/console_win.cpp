@@ -464,6 +464,10 @@ std::optional<KeyInput> TryFinishClipboardPaste(std::wstring received, std::size
 }  // namespace
 
 bool StdinIsInteractive() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->stdin_is_interactive) {
+        return hooks->stdin_is_interactive();
+    }
     const HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (h == nullptr || h == INVALID_HANDLE_VALUE) {
         return false;
@@ -899,6 +903,11 @@ std::optional<std::string> ReadRowText(int row) {
 }
 
 RawInputScope::RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        ok_ = true;
+        return;
+    }
     const HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD original_mode = 0;
     if (!GetConsoleMode(h_in, &original_mode)) {
@@ -919,6 +928,10 @@ RawInputScope::RawInputScope() {
 }
 
 RawInputScope::~RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (ok_) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), static_cast<DWORD>(original_mode_));
     }
@@ -940,6 +953,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     };
     if (CancelRequested()) {
         return KeyInput{};  // 停止请求已到:不开新的解析/粘贴等待,调用方自会收口
+    }
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->read_one_key) {
+        return hooks->read_one_key();
     }
     INPUT_RECORD record{};
     if (!ReadInputRecord(record)) {
@@ -1150,6 +1167,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
 }
 
 bool WaitForKeyEvent(int timeout_ms) {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->wait_for_key_event) {
+        return hooks->wait_for_key_event(timeout_ms);
+    }
     // 粘贴探测把事件吸干又还进了内部缓冲，这些事件不再让控制台句柄有信号。
     // 缓冲里还有货就算有键，别去干等句柄（输入法整词提交/快打连击会中招）。
     // 监听线程会先等事件、后抢读权；这里限时拿共用锁护住内部队列。
@@ -1169,6 +1190,11 @@ bool WaitForKeyEvent(int timeout_ms) {
 }
 
 KeyListenScope::KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        active_ = true;
+        return;
+    }
     const HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD original_mode = 0;
     if (!GetConsoleMode(h_in, &original_mode)) {
@@ -1190,6 +1216,10 @@ KeyListenScope::KeyListenScope() {
 }
 
 KeyListenScope::~KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (active_) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), static_cast<DWORD>(original_mode_));
     }

@@ -2191,3 +2191,60 @@ TEST_CASE("二级补全: 大小写不敏感,命令词与子命令词都认") {
     // 补全写回二级词表里登记的规范拼写(小写)。
     CHECK(state.line == U"/PROVIDER switch ");
 }
+
+TEST_CASE("草稿快照: 多行中文与光标位置(含行首 0)跨 ExportDraft/ImportDraft 无损保留") {
+    LineEditorCore busy_editor;
+    busy_editor.BeginLine(/*composer=*/true);
+    busy_editor.HandleKey(KeyEvent::Paste("第一行草稿\n第二行Mac内容"));
+    busy_editor.HandleKey(KeyEvent::Simple(KeyKind::Left));
+    busy_editor.HandleKey(KeyEvent::Simple(KeyKind::Left));
+
+    const LineEditorCore::DraftSnapshot mid_snap = busy_editor.ExportDraft();
+    CHECK_FALSE(mid_snap.empty());
+    CHECK(mid_snap.text == "第一行草稿\n第二行Mac内容");
+
+    LineEditorCore idle_editor;
+    idle_editor.BeginLine(/*composer=*/true);
+    idle_editor.ImportDraft(mid_snap);
+    idle_editor.HandleKey(KeyEvent::Char(U'新'));
+    const RenderState inserted = idle_editor.CurrentRenderState();
+    CHECK(Utf32ToUtf8(inserted.line) == "第一行草稿\n第二行Mac新内容");
+
+    // 光标在 0 位(Home 回到首行行首)也必须精确还原在 0 位,不能被当成默认末尾。
+    idle_editor.HandleKey(KeyEvent::Simple(KeyKind::Up));
+    idle_editor.HandleKey(KeyEvent::Simple(KeyKind::Home));
+    CHECK(idle_editor.CurrentRenderState().cursor == 0);
+    const LineEditorCore::DraftSnapshot zero_snap = idle_editor.ExportDraft();
+    REQUIRE(zero_snap.cursor_chars == 0);
+
+    LineEditorCore restored_zero;
+    restored_zero.BeginLine(/*composer=*/true);
+    restored_zero.ImportDraft(zero_snap);
+    CHECK(restored_zero.CurrentRenderState().cursor == 0);
+    restored_zero.HandleKey(KeyEvent::Char(U'头'));
+    CHECK(Utf32ToUtf8(restored_zero.CurrentRenderState().line) == "头第一行草稿\n第二行Mac新内容");
+}
+
+TEST_CASE("草稿快照: 超千字折叠粘贴跨忙闲交接保持折叠占位且提交展开全文") {
+    LineEditorCore busy_editor;
+    busy_editor.BeginLine(/*composer=*/true);
+    const std::string large(kLargePasteCharThreshold + 20, 'm');
+    busy_editor.HandleKey(KeyEvent::Paste(large));
+    busy_editor.HandleKey(KeyEvent::Char(U'!'));
+
+    const LineEditorCore::DraftSnapshot snap = busy_editor.ExportDraft();
+    CHECK(snap.text == large + "!");
+    CHECK_FALSE(snap.pasted_contents.empty());
+
+    LineEditorCore idle_editor;
+    idle_editor.BeginLine(/*composer=*/true);
+    idle_editor.ImportDraft(snap);
+    const RenderState view = idle_editor.CurrentRenderState();
+    REQUIRE(view.lines.size() == 1);
+    CHECK(Utf32ToUtf8(view.lines[0]).find(std::to_string(large.size())) != std::string::npos);
+    CHECK(Utf32ToUtf8(view.lines[0]).find("mmmm") == std::string::npos);
+
+    const RenderState submitted = idle_editor.HandleKey(KeyEvent::Simple(KeyKind::Enter));
+    CHECK(submitted.submitted);
+    CHECK(Utf32ToUtf8(submitted.line) == large + "!");
+}

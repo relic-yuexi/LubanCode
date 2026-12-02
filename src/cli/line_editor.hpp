@@ -354,6 +354,23 @@ public:
     // cursor 越界按末尾算。
     void LoadTextWithCursor(const std::u32string& joined, std::size_t cursor);
 
+    // 忙闲切换与多页切换共用的无损草稿快照:保留全文、码点光标位,以及超千字
+    // 折叠粘贴("[已粘贴 N 字符]")的原始 token 行,避免流式期间粘贴大段文本后
+    // 回合收口切回空闲输入框时把折叠占位炸成百行明文。
+    struct DraftSnapshot {
+        std::string text;
+        int cursor_chars = -1;  // -1 = 默认落末尾;>=0 = 精确码点下标(含 0)
+        std::vector<std::u32string> raw_lines;
+        std::size_t raw_row = 0;
+        std::size_t raw_col = 0;
+        std::vector<std::u32string> pasted_contents;
+
+        bool empty() const { return text.empty(); }
+    };
+
+    DraftSnapshot ExportDraft() const;
+    void ImportDraft(const DraftSnapshot& draft);
+
     // 方向键直选菜单(单行 / 开头按 ↓ 进入)开关,默认开。忙碌排队输入框
     // (TurnInputListener 的本地编辑器)关掉:流式期间 Up/Down 分给代理面
     // 板、排队条目编辑与历史浏览,方向键直选不硬塞进来(忙碌 Tab 单规格五);

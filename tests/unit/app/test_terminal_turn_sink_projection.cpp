@@ -21,9 +21,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -31,6 +33,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1087,4 +1090,136 @@ TEST_CASE("流式底栏回归: GetScreenInfo 瞬时返回 nullopt 时绝不把�
     CHECK(screen.RowText(0).value_or("") == "LeadPart TailInBodyBox");
     CHECK(visible.find("> TailInBodyBox") == std::string::npos);
     CHECK(visible.find("ThinkingNow") == std::string::npos);
+}
+
+TEST_CASE("忙闲草稿交接回归: 模型回复期间在输入框敲的草稿(未按回车)在回复结束后原样保留并可继续编辑提交") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() {
+            std::cout.rdbuf(buf);
+            cli::AgentUiStates().Clear();
+            cli::SessionSteeringQueue().TakeAllForDisposal();
+        }
+    } restore_cout{saved_cout};
+
+    cli::AgentUiStates().Clear();
+    cli::SessionSteeringQueue().TakeAllForDisposal();
+
+    std::mutex key_mutex;
+    std::condition_variable key_cv;
+    std::deque<std::optional<platform::KeyInput>> key_queue;
+
+    // 在 VirtualScreen 的屏幕替身基础上补挂逐键输入替身。
+    {
+        platform::ConsoleTestHooks hooks = *platform::detail::ConsoleTestHooksIfAny();
+        hooks.stdin_is_interactive = []() { return true; };
+        hooks.override_raw_input = true;
+        hooks.wait_for_key_event = [&](int timeout_ms) -> bool {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_queue.empty()) {
+                return true;
+            }
+            if (timeout_ms <= 0) {
+                return false;
+            }
+            return key_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                   [&]() { return !key_queue.empty(); });
+        };
+        hooks.read_one_key = [&]() -> std::optional<platform::KeyInput> {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                 [&]() { return !key_queue.empty(); })) {
+                return std::nullopt;
+            }
+            auto next = std::move(key_queue.front());
+            key_queue.pop_front();
+            key_cv.notify_all();
+            return next;
+        };
+        platform::SetConsoleTestHooks(std::move(hooks));
+    }
+
+    const auto push_ascii = [&](std::string_view text) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        for (const char ch : text) {
+            platform::KeyInput k;
+            k.kind = platform::KeyInput::Kind::Char;
+            k.ch = static_cast<char32_t>(static_cast<unsigned char>(ch));
+            key_queue.push_back(k);
+        }
+        key_cv.notify_all();
+    };
+    const auto push_key = [&](platform::KeyInput::Kind kind) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        platform::KeyInput k;
+        k.kind = kind;
+        key_queue.push_back(k);
+        key_cv.notify_all();
+    };
+    const auto wait_queue_drained = [&]() {
+        std::unique_lock<std::mutex> lock(key_mutex);
+        REQUIRE(key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                [&]() { return key_queue.empty(); }));
+    };
+
+    cli::Theme theme;
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+    std::atomic<bool> cancel{false};
+
+    // 阶段 1:模型正在流式回复,用户在底部输入框敲 "macDraftTail" 并将光标左移 4 格(停在 Tail 前),不按回车。
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingNow", 0);
+    {
+        cli::TurnInputListener listener(cancel, theme);
+        tracker.OnDelta("Model reply line 1\n");
+        push_ascii("macDraftTail");
+        for (int i = 0; i < 4; ++i) {
+            push_key(platform::KeyInput::Kind::Left);
+        }
+        wait_queue_drained();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (screen.VisibleText().find("macDraftTail") == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(screen.VisibleText().find("macDraftTail") != std::string::npos);
+
+        // 模型继续输出并收口:停止监听线程、拆掉流式底栏。
+        tracker.OnDelta("Model reply line 2\n");
+        listener.Stop();
+    }
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    // 阶段 2:切回空闲输入框 ReadLine(composer=true)——未提交草稿与原光标位必须保留,
+    // 紧接着敲 "-OK-" 应精确插在 macDraft 与 Tail 之间,回车提交完整句子。
+    std::thread user_finish([&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (screen.VisibleText().find("> macDraftTail") == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        push_ascii("-OK-");
+        push_key(platform::KeyInput::Kind::Enter);
+    });
+    const std::optional<std::string> submitted =
+        cli::ReadLine("> ", theme, /*esc_rejects=*/false, /*composer=*/true);
+    user_finish.join();
+
+    REQUIRE(submitted.has_value());
+    CHECK(*submitted == "macDraft-OK-Tail");
+
+    // 阶段 3:提交成功后草稿账已清零,下一轮空闲输入框不得把已发出的旧草稿复活。
+    {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        key_queue.push_back(std::nullopt);  // EOF 立即收口查验初始状态
+        key_cv.notify_all();
+    }
+    const std::optional<std::string> next_idle =
+        cli::ReadLine("> ", theme, /*esc_rejects=*/false, /*composer=*/true);
+    CHECK_FALSE(next_idle.has_value());
+    CHECK(cli::AgentUiStates().Load(cli::AgentViewKeyFor(0, 0)).draft_text.empty());
 }
