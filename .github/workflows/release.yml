@@ -131,9 +131,13 @@ jobs:
           CURL_TAG="curl-8_10_1"
           if [ ! -f "build/_vendor/curl-${CURL_TAG}/CMakeLists.txt" ]; then
             mkdir -p build/_vendor
-            curl -fsSL --retry 5 --retry-all-errors \
-              -o build/_vendor/curl.tar.gz \
-              "https://github.com/curl/curl/archive/refs/tags/${CURL_TAG}.tar.gz"
+            for attempt in 1 2 3 4 5; do
+              curl -fsSL --retry 3 \
+                -o build/_vendor/curl.tar.gz \
+                "https://github.com/curl/curl/archive/refs/tags/${CURL_TAG}.tar.gz" && break
+              if [ "$attempt" -eq 5 ]; then exit 1; fi
+              sleep 2
+            done
             tar xzf build/_vendor/curl.tar.gz -C build/_vendor
           fi
 
