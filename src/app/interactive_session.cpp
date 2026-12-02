@@ -943,9 +943,6 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     // 落账失败(已阻断)时这里如实带过,后续 V3RequestPrepared 会拦住
     // 请求,不会带着过期目录静默发出去。
     DeliverPendingDirectoryNoticeNow();
-    // P3 取消闸(§五.4):新一轮开跑,上一轮的取消账翻篇——闸只压"取消后
-    // 的第一圈泵"。
-    last_turn_cancelled_ = false;
     // 终端老路只吃文本(渠道的媒体投影不进终端);取首个 TextBlock。
     std::string content;
     for (const auto& block : ingress.message.content) {
@@ -1198,16 +1195,25 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     // 唤醒识死(§4.3):本轮一次应急都没走过的才算健康——连续计数清零;
     // 走过的保留累计,后台回流据此暂停自动续轮(语义见 ContextExhaustionGate)。
     context_exhaustion_gate_.NoteTurnFinished();
-    // P3 steer/followup 显式化(§五.5):Turn 终局仍未消费的 steer 不许悄悄
-    // 改道成 followup——打过期标注、向用户明示、轨迹落 NoteQueueExpired,
-    // 条目保持 Queued 等用户去留(取回改写再排,或删除)。取消账同时记下
-    // (§五.4:取消后默认不自动续轮,泵会看这枚旗)。goal 侧的 Esc 停止
-    // 意图(§4.67 G3)也从这一拍取值:goal 泵的 start_turn 出参吃它。
-    last_turn_cancelled_ = turn_result.cancelled;
+    // 取消与轮末收尾处置:
+    //   1) goal 侧的 Esc 停止意图(§4.67 G3)从这一拍取值;
+    //   2) 若本轮在未请求"Esc 打断并立即送"(immediate_delivery_requested)的
+    //      情况下被取消(如工具审批框里取消/PreStep 否决),把尚未消费的非 slash
+    //      排队条目打上暂停标注留在队里,避免空闲唤醒误触发自动续轮,也不堵死
+    //      子代理回流;若用户正是按"Esc 打断并立即送"打断本轮,则不暂停,紧接
+    //      着由轮末会话泵立即送出;
+    //   3) 仅编程面显式指定 deadline==NextStep 的 steer 在本轮正常收尾仍未消费
+    //      时打过期标注;用户正常忙碌排队(TurnEnd)直接由轮末会话泵自动发送。
     if (cancelled_out != nullptr) {
         *cancelled_out = turn_result.cancelled;
     }
-    {
+    if (turn_result.cancelled && !SessionSteeringQueue().immediate_delivery_requested()) {
+        const std::vector<lubancode::cli::QueueId> held =
+            SessionSteeringQueue().HoldUnconsumedOnCancel("previous_turn_cancelled");
+        if (!held.empty()) {
+            TermOut() << theme.stats << tr("queue.followup_suppressed") << theme.reset << "\n";
+        }
+    } else if (!turn_result.cancelled) {
         const std::vector<lubancode::cli::QueueId> expired =
             SessionSteeringQueue().MarkExpiredUnconsumedSteers("turn_end_no_next_step");
         if (!expired.empty()) {
@@ -1429,44 +1435,19 @@ void TerminalSessionController::Run() {
 
         // 0.28.x 会话泵:把流式期间排下的消息送上路。子代理目标先转投任务
         // inbox(SendTaskMessage 那套,共用面板定向介入的通道);main 目标取
-        // 队头自动发送——泵的取件范围是排队的 slash(本地命令,轮末必达)
-        // 与显式 followup 条目(§五.4:PostTurn 后作为新 Turn 的种子)。
-        // 未消费的 steer 不在泵的范围里:Turn 终局它们已被打上过期标注
-        // (RunSessionTurn 尾),不许悄悄改道成 followup(§五.5)。
-        //
-        // P3 取消闸(§五.4):上一轮是被打断收场的,默认不自动启动
-        // followup 轮——明示一句,不替用户拿主意;排队的 slash 是本地命令,
-        // 不算"轮",照常执行。
+        // 队头自动发送——本轮没再调工具自然收尾,或用户按了"Esc 打断并立即送"
+        // 的场合,排队消息紧接着成为下一次请求的用户输入(slash 本地命令照常
+        // 本地执行)。已暂停/过期的条目已在条目自身标明原因,ClaimFirstAuto-
+        // Sendable 自动跳过。
         //
         // 状态机(路径一):ClaimFirstAutoSendable 把条目翻成 Claimed(留队
         // 窗口态)→ 成功收场 MarkCommittedOne(committed);以请求失败收场
         // 则 ReturnToFront 原样还回队首并带"已试过一次"的账(returned)——
         // 同一条最多自动重试一次,再失败留队列等用户手动(Shift+← 取回改写
-        // 再排、或删掉),错误文案旁明写一句"没送达,已回队",不再无声吞掉。
+        // 按 Enter 重发、或删掉),错误文案旁明写一句"没送达,已回队",不再无声吞掉。
         PumpSteeringToSubagents();
-        // P3 取消闸只管"取消后的第一圈泵":取走即清,后续圈不再压、不刷屏。
-        const bool suppress_followup_this_cycle = last_turn_cancelled_;
-        last_turn_cancelled_ = false;
-        bool pump_followup_suppressed = false;
-        if (suppress_followup_this_cycle) {
-            // 只压 followup/slash 里的"模型轮"那半:slash 照常,普通文字
-            // (followup)压下并明示。用快照判有没有可压的,避免空转打印。
-            const auto snapshot = SessionSteeringQueue().Snapshot();
-            for (const auto& item : snapshot) {
-                if (item.target.is_main() && item.state == lubancode::cli::QueueItemState::Queued &&
-                    item.expiry_note.empty() && !lubancode::cli::IsQueuedSlashText(item.text)) {
-                    pump_followup_suppressed = true;
-                    break;
-                }
-            }
-        }
-        if (pump_followup_suppressed) {
-            TermOut() << theme.stats << tr("queue.followup_suppressed") << theme.reset << "\n";
-        }
-        std::optional<lubancode::cli::QueuedMessage> head;
-        if (!pump_followup_suppressed) {
-            head = SessionSteeringQueue().ClaimFirstAutoSendable(lubancode::cli::MessageTarget::Main());
-        }
+        const std::optional<lubancode::cli::QueuedMessage> head =
+            SessionSteeringQueue().ClaimFirstAutoSendable(lubancode::cli::MessageTarget::Main());
         if (head.has_value()) {
             TermOut() << theme.prompt << "> " << theme.reset << head->text << "\n";
             peer_wiring_.SetStatus("busy");

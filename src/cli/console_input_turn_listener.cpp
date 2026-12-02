@@ -790,6 +790,10 @@ void TurnInputListener::ThreadMain() {
                 // 问题二提交门:改写成 slash 也要过忙碌排队门(白名单外/子代理
                 // 目标的命令不进队列),拒绝时编辑事务保持开着,正文留着再改。
                 const std::string edited_text = editor_text_utf8();
+                if (edited_text.empty()) {
+                    refresh_footer();
+                    continue;
+                }
                 if (!QueueTextAdmittedDuringBusy(edited_text, edit->target)) {
                     RunUiSync([&] {
                         std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());

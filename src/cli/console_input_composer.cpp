@@ -687,13 +687,18 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         const MessageTarget page_target = viewed_for_queue == 0
                                               ? MessageTarget::Main()
                                               : MessageTarget::Agent(viewed_for_queue);
+        const std::vector<QueuedMessage> page_items = FilterQueueByTarget(snapshot, page_target);
+        const bool any_auto_deliverable = std::any_of(
+            page_items.begin(), page_items.end(),
+            [](const QueuedMessage& item) { return IsQueuedItemAutoDeliverable(item); });
         QueueViewOptions view;
         view.visible_cap = kMaxVisibleQueuedLines;
         view.title_mode = steering.immediate_delivery_requested() ? QueueTitleMode::Immediate
                               : queue_edit.has_value() ? QueueTitleMode::Editing
-                                                       : QueueTitleMode::EndOfTurn;
+                              : any_auto_deliverable ? QueueTitleMode::EndOfTurn
+                                                     : QueueTitleMode::Paused;
         view.outside_target_count = CountQueueOutsideTarget(snapshot, page_target);
-        return BuildSteeringQueueRows(FilterQueueByTarget(snapshot, page_target), view);
+        return BuildSteeringQueueRows(page_items, view);
     };
 
     // 一本帧账:待发队列在 composer 上横线之上,导航坞在状态栏之下贴底,
@@ -1858,9 +1863,24 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             if (raw_key->kind == PK::Enter) {
                 // 原位替换:保 id、目标、排队次序;版本冲突 = 那条已变动,
                 // 提示并保留正文(下一次 Enter 就是普通提交,走会话主路)。
-                const auto status = steering.CommitEdit(*queue_edit, Utf32ToUtf8(editor.CurrentRenderState().line));
+                // 空闲态下确认提交后若队列已有可自动送达的条目,立即收束底栏
+                // 让位回主循环,由会话泵当场送出,不再干等下一次输入。
+                const std::string edited_text = Utf32ToUtf8(editor.CurrentRenderState().line);
+                if (edited_text.empty()) {
+                    redraw_queue_frame();
+                    continue;
+                }
+                const auto status = steering.CommitEdit(*queue_edit, edited_text);
                 if (status == SteeringQueue::CommitStatus::Ok) {
                     finish_edit_clear();
+                    if (steering.HasAnyDeliverable()) {
+                        retire_idle_chrome();
+                        TermOut() << "\n";
+                        if (exit_reason != nullptr) {
+                            *exit_reason = ReadExitReason::Submitted;
+                        }
+                        return std::string();
+                    }
                 } else {
                     queue_edit.reset();
                     queue_delete_armed = false;
