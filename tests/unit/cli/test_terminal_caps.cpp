@@ -87,6 +87,12 @@ TEST_CASE("知名终端名录:mintty/kitty/WezTerm 的 OSC52 判支持") {
     env.term = "kitty";
     CHECK(ProbeTerminalCapabilities(env).osc52.state == CapState::Yes);
     CHECK(ProbeTerminalCapabilities(env).bracketed_paste.state == CapState::Yes);
+
+    env.term = "xterm-256color";
+    env.term_program = "Apple_Terminal";
+    CHECK(ProbeTerminalCapabilities(env).sync_output.state == CapState::No);
+    env.tmux = "/tmp/tmux-501/default,1,0";
+    CHECK(ProbeTerminalCapabilities(env).sync_output.state == CapState::Unknown);
 }
 
 TEST_CASE("管道/重定向:VT 判不支持,处境行点名") {
