@@ -80,6 +80,65 @@
           "max"
         ]
       }
+    },
+    "step-5": {
+      "name": "Step 5",
+      "context_window": 1000000,
+      "max_output": 64000,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://platform.stepfun.com/docs; https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-doc",
+        "note": "Step 5 正式版 1M 窗口、64000 输出。"
+      }
+    },
+    "step-5-preview": {
+      "name": "Step 5 Preview",
+      "context_window": 262144,
+      "max_output": 32768,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://platform.stepfun.com/docs; https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-doc",
+        "note": "Step 5 Preview 262144 窗口、32768 输出。"
+      }
     }
   }
 }

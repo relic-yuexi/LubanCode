@@ -739,3 +739,74 @@ TEST_CASE("内置目录快照: Anthropic 与百炼/OpenRouter Anthropic 预设�
         "prompt_caching": "on",
         "models": {"m": {"name": "M"}}}}})", "p").has_value());
 }
+
+TEST_CASE("provider catalog: 2026-12 补齐 Claude Haiku 5.5/Fable 5.2、GPT-6.2、Gemini 4 与多家旗舰") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+
+    const auto* anthropic = catalog->FindProvider("anthropic");
+    REQUIRE(anthropic != nullptr);
+    const auto* haiku55 = anthropic->FindModel("claude-haiku-5-5");
+    REQUIRE(haiku55 != nullptr);
+    CHECK(haiku55->context_window_tokens == std::size_t{1000000});
+    CHECK(haiku55->max_output_tokens == std::size_t{128000});
+    CHECK(haiku55->default_think == "medium");
+    CHECK(haiku55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "max", "none"});
+    CHECK(haiku55->reasoning.dialect.effort_path == "output_config.effort");
+
+    const auto* fable52 = anthropic->FindModel("claude-fable-5-2");
+    REQUIRE(fable52 != nullptr);
+    CHECK(fable52->capabilities.at("off_unsupported"));
+    CHECK(fable52->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(fable52->reasoning.dialect.effort_path == "output_config.effort");
+
+    const auto* openai = catalog->FindProvider("openai");
+    REQUIRE(openai != nullptr);
+    for (const char* id : {"gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+                           "gpt-6.2-astra", "gpt-6.2-sol"}) {
+        CAPTURE(id);
+        const auto* m = openai->FindModel(id);
+        REQUIRE(m != nullptr);
+        CHECK(m->context_window_tokens == std::size_t{1050000});
+        CHECK(m->max_output_tokens == std::size_t{128000});
+        CHECK(m->reasoning.dialect.effort_path == "reasoning.effort");
+        CHECK(m->reasoning.supported_efforts ==
+              std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    }
+    // OpenRouter 的 -pro 托管变体不冒充 OpenAI 原厂独立模型 ID。
+    CHECK(openai->FindModel("gpt-6.2-sol-pro") == nullptr);
+
+    const auto* gemini = catalog->FindProvider("gemini");
+    REQUIRE(gemini != nullptr);
+    for (const char* id : {"gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon",
+                           "gemini-4-hydrogen", "gemini-4-neon"}) {
+        CAPTURE(id);
+        const auto* m = gemini->FindModel(id);
+        REQUIRE(m != nullptr);
+        CHECK(m->context_window_tokens == std::size_t{1048576});
+        CHECK(m->max_output_tokens == std::size_t{65536});
+        CHECK(m->reasoning.wire_dialect == "effort");
+    }
+
+    CHECK(catalog->FindProvider("dashscope")->FindModel("qwen4-max") != nullptr);
+    CHECK(catalog->FindProvider("deepseek")->FindModel("deepseek-v4.1-flash") != nullptr);
+    CHECK(catalog->FindProvider("grok")->FindModel("grok-4.7") != nullptr);
+    CHECK(catalog->FindProvider("minimax")->FindModel("minimax-m3.1-flash") != nullptr);
+    CHECK(catalog->FindProvider("mistral")->FindModel("mistral-large-4-0") != nullptr);
+    CHECK(catalog->FindProvider("stepfun")->FindModel("step-5") != nullptr);
+
+    const auto* openrouter = catalog->FindProvider("openrouter");
+    REQUIRE(openrouter != nullptr);
+    for (const char* id : {"anthropic/claude-haiku-5.5", "anthropic/claude-fable-5.2",
+                           "openai/gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-pro",
+                           "google/gemini-4-carbon", "google/gemini-4-neon",
+                           "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max",
+                           "minimax/minimax-m3.1-flash", "mistralai/mistral-large-4-0",
+                           "stepfun/step-5"}) {
+        CAPTURE(id);
+        CHECK(openrouter->FindModel(id) != nullptr);
+    }
+    CHECK(openrouter->FindModel("openrouter/auto") == nullptr);
+}

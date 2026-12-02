@@ -83,6 +83,55 @@
             }
           }
         },
+        "claude-fable-5-2": {
+          "name": "Claude Fable 5.2",
+          "context_window": 1000000,
+          "max_output": 128000,
+          "default_think": "high",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "toggle": "thinking_type",
+              "toggle_on": "adaptive",
+              "effort_path": "output_config.effort",
+              "budget_path": "none",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://docs.anthropic.com/en/docs; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Claude Fable 5.2 原厂 ID claude-fable-5-2，1M 窗口、128K 输出、常驻 adaptive effort，标未验证。"
+          }
+        },
         "claude-fable-5": {
           "name": "Claude Fable 5",
           "context_window": 1000000,
@@ -195,6 +244,56 @@
             "mode": "native_reference",
             "tool_reference": true,
             "server_tool_search": "regex"
+          }
+        },
+        "claude-haiku-5-5": {
+          "name": "Claude Haiku 5.5",
+          "context_window": 1000000,
+          "max_output": 128000,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "max"
+                ]
+              },
+              {
+                "kind": "toggle"
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "max",
+              "none"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "toggle": "thinking_type",
+              "toggle_on": "adaptive",
+              "effort_path": "output_config.effort",
+              "budget_path": "none",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://docs.anthropic.com/en/docs; https://openrouter.ai/api/v1/models",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Claude Haiku 5.5 原厂 ID claude-haiku-5-5，1M 窗口、128K 输出、支持 adaptive effort，标未验证。"
           }
         },
         "claude-haiku-latest": {

@@ -103,6 +103,47 @@
         ]
       }
     },
+    "deepseek-v4.1-flash": {
+      "name": "DeepSeek V4.1 Flash",
+      "context_window": 1048576,
+      "max_output": 384000,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true
+      },
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "effort",
+            "values": [
+              "none",
+              "low",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "low",
+          "high",
+          "xhigh",
+          "max"
+        ]
+      },
+      "evidence": {
+        "source": "https://api-docs.deepseek.com; https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-doc",
+        "note": "DeepSeek V4.1 Flash 1M 窗口、384K 输出，支持图像输入与推理档位。"
+      }
+    },
     "deepseek-chat-v3-1": {
       "name": "DeepSeek: DeepSeek V3.1",
       "context_window": 163840,
