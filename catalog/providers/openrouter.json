@@ -1610,6 +1610,36 @@
             "wireDialect": "effort"
           }
         }
+      },
+      "model_overrides": {
+        "amazon/ergo-1.0": {
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning_effort",
+              "verified": false
+            }
+          }
+        }
       }
     },
     {
@@ -3306,6 +3336,39 @@
             "wireDialect": "effort",
             "dialect": {
               "effort_path": "output_config.effort"
+            }
+          }
+        }
+      },
+      "model_overrides": {
+        "amazon/ergo-1.0": {
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "wireDialect": "effort",
+            "dialect": {
+              "toggle": "thinking_type",
+              "toggle_on": "adaptive",
+              "effort_path": "output_config.effort",
+              "budget_path": "none",
+              "verified": false
             }
           }
         }

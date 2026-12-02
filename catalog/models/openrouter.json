@@ -6194,21 +6194,23 @@
       }
     },
     "amazon/ergo-1.0": {
-      "name": "Amazon Ergo",
+      "name": "Amazon Ergo 1.0",
       "context_window": 1048576,
       "max_context_window": 1048576,
       "max_output": 131072,
       "capabilities": {
         "tools": true,
         "reasoning": true,
-        "structured_output": true
+        "structured_output": true,
+        "off_unsupported": true
       },
       "evidence": {
         "source": "https://openrouter.ai/api/v1/models",
         "checked": "2026-12-01",
         "kind": "official-api",
-        "note": "OpenRouter 托管端点资料；未据参数名称推断推理档位。"
-      }
+        "note": "Amazon Ergo 1.0 1M 窗口、131072 输出，推理常驻不可关闭(none 报 400)，档位覆写见端点声明。"
+      },
+      "default_think": "medium"
     },
     "anthropic/claude-fable-5.2": {
       "name": "Claude Fable 5.2",

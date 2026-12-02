@@ -1,0 +1,178 @@
+{
+  "platform": "bedrock",
+  "providers": {
+    "bedrock": {
+      "name": "Amazon Bedrock",
+      "description": "Amazon Bedrock OpenAI-compatible Chat API (Bearer Token)",
+      "wire": "openai-chat-completions",
+      "base_url": "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1",
+      "key_env": "AWS_BEARER_TOKEN_BEDROCK",
+      "default_model": "global.amazon.ergo-1.0",
+      "reasoning_dialect": {
+        "toggle": "none",
+        "effort_path": "reasoning_effort",
+        "delta": "reasoning_content",
+        "replay": "never",
+        "verified": false
+      },
+      "docs_url": "https://docs.aws.amazon.com/bedrock/latest/userguide/",
+      "models": {
+        "global.amazon.ergo-1.0": {
+          "name": "Amazon Ergo 1.0 (Global)",
+          "context_window": 1048576,
+          "max_context_window": 1048576,
+          "max_output": 131072,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "evidence": {
+            "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/; https://huggingface.co/Amazon-FMR/Ergo",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Amazon Ergo 1.0 推理常驻不可关闭(none 报 400)，1M 窗口、128K 输出，走推理配置文件 ID。"
+          }
+        },
+        "us.amazon.ergo-1.0": {
+          "name": "Amazon Ergo 1.0 (US)",
+          "context_window": 1048576,
+          "max_context_window": 1048576,
+          "max_output": 131072,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
+          },
+          "evidence": {
+            "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/; https://huggingface.co/Amazon-FMR/Ergo",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Amazon Ergo 1.0 推理常驻不可关闭(none 报 400)，1M 窗口、128K 输出，走推理配置文件 ID。"
+          }
+        },
+        "us.amazon.nova-2-lite-v1:0": {
+          "name": "Amazon Nova 2 Lite",
+          "context_window": 1000000,
+          "max_output": 65536,
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "image": true,
+            "video": true,
+            "video-recognition": true,
+            "file_input": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        },
+        "us.amazon.nova-premier-v1:0": {
+          "name": "Amazon Nova Premier 1.0",
+          "context_window": 1000000,
+          "max_output": 32000,
+          "capabilities": {
+            "tools": true,
+            "image": true,
+            "video": true,
+            "video-recognition": true,
+            "file_input": true
+          }
+        },
+        "us.amazon.nova-pro-v1:0": {
+          "name": "Amazon Nova Pro 1.0",
+          "context_window": 300000,
+          "max_output": 8192,
+          "capabilities": {
+            "tools": true,
+            "image": true,
+            "video": true,
+            "video-recognition": true,
+            "file_input": true
+          }
+        },
+        "us.amazon.nova-lite-v1:0": {
+          "name": "Amazon Nova Lite 1.0",
+          "context_window": 300000,
+          "max_output": 8192,
+          "capabilities": {
+            "tools": true,
+            "image": true,
+            "video": true,
+            "video-recognition": true,
+            "file_input": true
+          }
+        },
+        "us.amazon.nova-micro-v1:0": {
+          "name": "Amazon Nova Micro 1.0",
+          "context_window": 128000,
+          "max_output": 8192,
+          "capabilities": {
+            "tools": true
+          }
+        }
+      }
+    }
+  }
+}

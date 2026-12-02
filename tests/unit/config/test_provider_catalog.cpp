@@ -799,7 +799,7 @@ TEST_CASE("provider catalog: 2026-12 补齐 Claude Haiku 5.5/Fable 5.2、GPT-6.2
 
     const auto* openrouter = catalog->FindProvider("openrouter");
     REQUIRE(openrouter != nullptr);
-    for (const char* id : {"anthropic/claude-haiku-5.5", "anthropic/claude-fable-5.2",
+    for (const char* id : {"amazon/ergo-1.0", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5.2",
                            "openai/gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-pro",
                            "google/gemini-4-carbon", "google/gemini-4-neon",
                            "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max",
@@ -809,4 +809,27 @@ TEST_CASE("provider catalog: 2026-12 补齐 Claude Haiku 5.5/Fable 5.2、GPT-6.2
         CHECK(openrouter->FindModel(id) != nullptr);
     }
     CHECK(openrouter->FindModel("openrouter/auto") == nullptr);
+
+    const auto* bedrock = catalog->FindProvider("bedrock");
+    REQUIRE(bedrock != nullptr);
+    CHECK(bedrock->wire == config::Wire::ChatCompletions);
+    CHECK(bedrock->key_env == "AWS_BEARER_TOKEN_BEDROCK");
+    CHECK(bedrock->default_model == "global.amazon.ergo-1.0");
+    for (const char* id : {"global.amazon.ergo-1.0", "us.amazon.ergo-1.0"}) {
+        CAPTURE(id);
+        const auto* ergo = bedrock->FindModel(id);
+        REQUIRE(ergo != nullptr);
+        CHECK(ergo->context_window_tokens == std::size_t{1048576});
+        CHECK(ergo->max_output_tokens == std::size_t{131072});
+        CHECK(ergo->capabilities.at("off_unsupported"));
+        CHECK(ergo->reasoning.supported_efforts ==
+              std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    }
+    const auto* or_ergo = openrouter->FindModel("amazon/ergo-1.0");
+    REQUIRE(or_ergo != nullptr);
+    CHECK(or_ergo->capabilities.at("off_unsupported"));
+    CHECK(or_ergo->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(catalog->FindProvider("gateway")->FindModel("amazon/ergo-1.0") != nullptr);
+    CHECK(catalog->FindProvider("huggingface")->FindModel("Amazon-FMR/Ergo") != nullptr);
 }
