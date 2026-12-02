@@ -4228,9 +4228,16 @@ TEST_CASE("ProviderConfig prompt_caching: 解析校验、按需落盘、激活�
     REQUIRE_FALSE(bad.has_value());
     CHECK(bad.error().find("prompt_caching") != std::string::npos);
 
-    const auto merged = config::MergeConfig(EmptyLubancodeEnv(), std::optional(*parsed), std::nullopt);
+    auto merged = config::MergeConfig(EmptyLubancodeEnv(), std::optional(*parsed), std::nullopt);
     REQUIRE(merged.has_value());
+    REQUIRE(config::ApplyConfiguredActiveProvider(*merged));
     CHECK(merged->config.prompt_caching);
+
+    config::Config runtime_cfg;
+    config::ApplyProviderToRuntimeConfig(runtime_cfg, parsed->providers->at(0));
+    CHECK(runtime_cfg.prompt_caching);
+    config::ApplyProviderToRuntimeConfig(runtime_cfg, parsed->providers->at(1));
+    CHECK_FALSE(runtime_cfg.prompt_caching);
 
     config::ProviderConfig p_off = parsed->providers->at(0);
     p_off.prompt_caching = false;
