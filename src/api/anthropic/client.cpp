@@ -193,7 +193,7 @@ std::optional<std::pair<std::size_t, std::size_t>> FindLastCacheableBlock(const 
     if (!messages.is_array()) {
         return std::nullopt;
     }
-    const std::size_t bound = std::min(end_exclusive, messages.size());
+    const std::size_t bound = (std::min)(end_exclusive, messages.size());
     for (std::size_t i = bound; i > 0; --i) {
         const std::size_t msg_idx = i - 1;
         const auto& msg = messages[msg_idx];
