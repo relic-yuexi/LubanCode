@@ -520,6 +520,17 @@ TEST_CASE("ParseProviderCommand: set extra_header 缺头名字(只给了字段�
     CHECK(parsed.action == cli::ProviderCommandAction::Invalid);
 }
 
+TEST_CASE("ParseProviderCommand: set prompt_caching 走固定四词开关解析") {
+    const auto parsed = cli::ParseProviderCommand("set Bailian Prompt_Caching ON");
+    CHECK(parsed.action == cli::ProviderCommandAction::Set);
+    CHECK(parsed.name == "Bailian");
+    CHECK(parsed.field == "prompt_caching");
+    CHECK(parsed.value == "on");
+
+    const auto extra_word = cli::ParseProviderCommand("set Bailian prompt_caching on extra");
+    CHECK(extra_word.action == cli::ProviderCommandAction::Invalid);
+}
+
 // ---------------------------------------------------------------------------
 // /provider edit 解析(容错单)
 // ---------------------------------------------------------------------------

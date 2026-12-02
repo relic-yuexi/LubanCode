@@ -717,3 +717,25 @@ TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoning
     const auto chat_body = api::chat::BuildRequestJson(chat_req);
     CHECK(chat_body["reasoning_effort"] == "medium");
 }
+
+TEST_CASE("内置目录快照: Anthropic 与百炼/OpenRouter Anthropic 预设启用 prompt_caching, 非布尔报错") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+    for (const char* id : {"anthropic", "dashscope-anthropic", "openrouter-anthropic"}) {
+        const auto* preset = catalog->FindProvider(id);
+        REQUIRE_MESSAGE(preset != nullptr, id);
+        CHECK_MESSAGE(preset->prompt_caching, id);
+        const auto derived = config::ProviderConfigFromPreset(*preset);
+        CHECK_MESSAGE(derived.prompt_caching, id);
+    }
+    const auto* vllm = catalog->FindProvider("vllm-anthropic");
+    REQUIRE(vllm != nullptr);
+    CHECK_FALSE(vllm->prompt_caching);
+
+    CHECK_FALSE(config::ParseProviderCatalogJson(R"({
+      "schema_version": 2, "revision": "2026-12-01",
+      "providers": {"d": {"name": "D", "wire": "anthropic-messages",
+        "base_url": "https://a.test", "key_env": "D_KEY", "default_model": "m",
+        "prompt_caching": "on",
+        "models": {"m": {"name": "M"}}}}})", "p").has_value());
+}

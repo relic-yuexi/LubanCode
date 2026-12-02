@@ -8,6 +8,7 @@
       "base_url": "https://api.anthropic.com",
       "key_env": "ANTHROPIC_API_KEY",
       "default_model": "claude-sonnet-5",
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",

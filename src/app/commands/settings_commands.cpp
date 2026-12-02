@@ -982,6 +982,9 @@ void PrintProviderList(const std::vector<lubancode::config::ProviderConfig>& pro
         if (provider.native_web_search) {
             extra += tr("cmd.provider.extra_web_search");
         }
+        if (provider.prompt_caching) {
+            extra += tr("cmd.provider.extra_prompt_caching");
+        }
         // extra_body/extra_headers 只提示"配了几键",绝不把 JSON 原文糊到
         // 屏幕上——那玩意可能一大坨,也可能藏着不方便随手示人的字段值。
         if (!provider.extra_body.empty()) {
@@ -1620,6 +1623,34 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                 // 体验发生——跟 Switch 分支改完就 Rebuild 是同一个道理。
                 if (active_provider == command.name) {
                     config.native_web_search = *enabled;
+                    real_backend.Rebuild(config);
+                    TermOut() << trf("cmd.provider.set_active_applied", command.name) << "\n";
+                }
+                return;
+            }
+            if (command.field == "prompt_caching") {
+                const auto enabled = lubancode::config::ParseBoolToggle(command.value);
+                if (!enabled.has_value()) {
+                    TermOut() << trf("cmd.provider.set_failed", enabled.error()) << "\n";
+                    return;
+                }
+                if (lubancode::config::FindProvider(config.providers, command.name) == nullptr) {
+                    TermOut() << trf("cmd.provider.not_found", command.name) << "\n";
+                    return;
+                }
+                const auto saved =
+                    lubancode::config::SetProviderPromptCachingInGlobalConfig(command.name, *enabled);
+                if (!PublishCommittedProviderConfig(
+                        saved,
+                        [&] { lubancode::config::SetProviderPromptCaching(config.providers, command.name, *enabled); })) {
+                    TermOut() << trf("cmd.provider.set_failed", saved.error()) << "\n";
+                    return;
+                }
+                TermOut() << trf("cmd.provider.set_ok", command.name, command.field, *enabled ? "on" : "off",
+                                 saved->path)
+                          << "\n";
+                if (active_provider == command.name) {
+                    config.prompt_caching = *enabled;
                     real_backend.Rebuild(config);
                     TermOut() << trf("cmd.provider.set_active_applied", command.name) << "\n";
                 }

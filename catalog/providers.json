@@ -1702,6 +1702,7 @@
       "base_url": "https://api.anthropic.com",
       "key_env": "ANTHROPIC_API_KEY",
       "default_model": "claude-sonnet-5",
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",
@@ -9872,6 +9873,7 @@
       "key_env": "DASHSCOPE_API_KEY",
       "default_model": "qwen3.7-plus",
       "native_web_search": true,
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",
@@ -37821,6 +37823,7 @@
       "base_url": "https://openrouter.ai/api",
       "key_env": "OPENROUTER_API_KEY",
       "default_model": "openai/gpt-5.4",
+      "prompt_caching": true,
       "reasoning_dialect": {
         "toggle": "thinking_type",
         "toggle_on": "enabled",

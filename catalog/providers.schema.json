@@ -28,6 +28,7 @@
         "default_model": { "type": "string", "minLength": 1 },
         "model_reasoning_effort": { "type": "string" },
         "native_web_search": { "type": "boolean" },
+        "prompt_caching": { "type": "boolean" },
         "stream_usage": { "type": "boolean" },
         "reasoning_replay": { "enum": ["never", "tool_episode"] },
         "reasoning_delta_field": { "type": "string", "minLength": 1 },

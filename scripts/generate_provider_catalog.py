@@ -57,6 +57,7 @@ PROVIDER_FIELDS = frozenset(PROVIDER_REQUIRED) | {
     "description",
     "model_reasoning_effort",
     "native_web_search",
+    "prompt_caching",
     "stream_usage",
     "reasoning_replay",
     "reasoning_delta_field",
@@ -253,6 +254,8 @@ def validate_provider(provider_id, provider, where):
         raise CatalogError("%s.reasoning_replay 只认 never/tool_episode" % where)
     if "native_web_search" in provider and not isinstance(provider["native_web_search"], bool):
         raise CatalogError("%s.native_web_search 必须是布尔" % where)
+    if "prompt_caching" in provider and not isinstance(provider["prompt_caching"], bool):
+        raise CatalogError("%s.prompt_caching 必须是布尔" % where)
     if "stream_usage" in provider and not isinstance(provider["stream_usage"], bool):
         raise CatalogError("%s.stream_usage 必须是布尔" % where)
     if "reasoning_delta_field" in provider:
