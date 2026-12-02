@@ -1,21 +1,16 @@
-# CI 矩阵(v0.20.x 跨平台单):windows-latest(MSVC)+ ubuntu-latest(g++)
-# + macos-latest(clang)。依赖获取:vcpkg manifest 优先(runner 自带 vcpkg,
-# VCPKG_INSTALLATION_ROOT 指过去),configure 失败自动回退 FetchContent 拉
-# 源码构建。CI 网络直通 github.com,统一传 -DLUBANCODE_USE_CODELOAD=OFF 走
-# 官方地址(codeload 镜像是开发机网络环境的本地对策,见顶层 CMakeLists)。
-#
-# 三条腿都须通过。v0.23.5 在三套 runner 完成 Build + Test 后方可发布；往后平台
-# 回归直接拦住合并，不再把 POSIX 标成观察项。
+# CI 矩阵:windows-latest(MSVC + Ninja + sccache) + ubuntu-latest(g++ / manylinux)
+# + macos-latest(AppleClang + Ninja + sccache)。
+# 全链路统一走 FetchContent(-DLUBANCODE_USE_VCPKG=OFF -DLUBANCODE_USE_CODELOAD=OFF),
+# 与 release.yml 静态打包同源同参,使得:
+#   1. PR 与 main 构建预热的 sccache 编译产物缓存可直接被 release.yml 命中;
+#   2. 消除旧 vcpkg 路每轮重编 Debug+Release 双份 OpenSSL/curl(Windows 甚至失败回退)的数分钟空耗;
+#   3. 门房(changes)与腿选择合一并迁至秒起的 ubuntu-latest,不再排队等 macOS arm64 机器。
 name: ci
 
 on:
   push:
     branches: [main, "worktree-agent-*", "ci/**"]
   pull_request:
-  # 手动单册反复跑:windows 间歇红(flake)诊治用(单子《workspace 索引册
-  # windows 间歇红》)。test_filter 填 ctest -R 正则(如
-  # "integration\.workspace\.workspace_index_ledger"),空 = 全量;dispatch
-  # 一律双平台跑 build-test(诊断 windows 时序,POSIX 腿顺带对账)。
   workflow_dispatch:
     inputs:
       test_filter:
@@ -24,158 +19,109 @@ on:
         default: ""
 
 concurrency:
-  # A branch push and its PR share one run slot; merge-to-main keeps its own slot.
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
-  # 门房:先判这轮改没改真东西。纯 chore(版本号/CHANGELOG/docs/todos)在
-  # 此一鞠躬,重腿全跳,整场一分钟收工;src/tests/CMake/依赖脚本/ci.yml
-  # 任一变动才放行三腿全量。基点取不到(新分支/强推)保险起见全跑。
+  # 门房 + 选腿合一:跑在秒起的 ubuntu-latest 上,纯 chore 15 秒内收工;
+  # 顺手跑完不依赖编译产物的静态门禁(ANSI 裸转义、release 元数据、provider 目录、T16 分账表),
+  # 有错 15 秒即红,不必等编译机器起跑。
   changes:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.c.outputs.code }}
       memory_worker: ${{ steps.c.outputs.memory_worker }}
       agent_lifetime: ${{ steps.c.outputs.agent_lifetime }}
       workflow_threads: ${{ steps.c.outputs.workflow_threads }}
+      legs: ${{ steps.c.outputs.legs }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Classify changed files
+
+      - name: Classify changed files and pick legs
         id: c
         shell: bash
         run: |
-          # 手动 dispatch 不看 diff:指定 ref 上的代码就是要验的代码,直接
-          # 放双平台(build-test);asan/tsan 诊断腿不沾(单册诊断用不着)。
+          set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            echo 'memory_worker=true' >> "$GITHUB_OUTPUT"
-            echo 'agent_lifetime=false' >> "$GITHUB_OUTPUT"
-            echo 'workflow_threads=false' >> "$GITHUB_OUTPUT"
-            echo 'code=true' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            BASE="${{ github.event.pull_request.base.sha }}"
-          elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
-            # Shared push/PR concurrency needs the same code-change scope.
-            BASE="$(git merge-base origin/main "$GITHUB_SHA" 2>/dev/null || true)"
+            memory_worker=true
+            agent_lifetime=false
+            workflow_threads=false
+            code=true
           else
-            BASE="${{ github.event.before }}"
-          fi
-          if ! git cat-file -e "$BASE" 2>/dev/null; then
-            echo 'memory_worker=true' >> "$GITHUB_OUTPUT"
-            echo 'agent_lifetime=true' >> "$GITHUB_OUTPUT"
-            echo "base unreachable, run full" >&2
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "workflow_threads=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          code=false
-          memory_worker=false
-          agent_lifetime=false
-          workflow_threads=false
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            # AR-01(子代理线程寿命)起:子代理派工/装配面改动跑 linux-asan
-            # 腿——悬垂访问这类病在常规腿上安静,AddressSanitizer 一眼红;
-            # 其余 PR 零新增开销(与 memory_worker 同款按路径点腿)。
-            case "$f" in
-              src/tools/*|src/app/tool_runtime.*|tests/unit/agent/*|.github/workflows/ci.yml)
-                agent_lifetime=true ;;
-            esac
-            # 根 CMakeLists.txt(精确匹配,子目录 */CMakeLists.txt 不沾)是
-            # 依赖接线与编译选项唯一出处:FetchContent 新第三方、MSVC 告警
-            # 压制、vcpkg/FetchContent 双路分派——这些只在 windows 腿显形
-            # (vcpkg 路仅 Windows runner 真跑、/w 是 MSVC 专属)。vcpkg.json
-            # 依赖变动被上面豁免、指望 CMakeLists.txt 把门,门自己也得验。
-            # 更新器批一③(miniz 接线)实测:不改这里,普通 PR 快车道只烧
-            # macOS,windows 腿根本不出场。
-            case "$f" in
-              src/memory/*|src/platform/process_win.cpp|tests/support/memory_worker_fixture.cpp|CMakeLists.txt)
-                memory_worker=true ;;
-            esac
-            # AR-03 起 workflow 并发面(节点执行账/并行调度)有 TSan 腿把关:
-            # 改到这些路径的 PR 加跑 workflow-tsan,其余 PR 不烧这笔钱。
-            case "$f" in
-              src/workflow/*|tests/unit/workflows/*)
-                workflow_threads=true ;;
-            esac
-            # Windows 瞬态文件语义敏感面:gateway 控制/任务命令文件的换名短拒
-            # 病灶(防病毒/索引过滤驱动,见 src/gateway/work_pump.cpp 注释)
-            # 与助理任务/审批册(35403217677/35374324620 两案 windows 腿间歇
-            # 红)只在 windows 上显形——改到这些路径的 PR 须双平台验。
-            # telemetry 面(35411986773 案集成册 :1012 间歇红):cursor 原子
-            # 替换会被并发读者句柄短拒、出口持锁整读段文件会被过滤驱动拖
-            # 数秒,同为 windows 独有病灶,同列。
-            # 平台原子写本体(FD-04 提交阶段合同):MoveFileExW 换名、目录
-            # FlushFileBuffers 与过滤驱动短拒分类都在 windows 上显形,改到
-            # 这三个文件的 PR 须双平台验。workspace 登记事务锁(SV-11)同
-            # 宗:owner 账读档/隔离改名/释放删除都会被防病毒/过滤驱动短拒
-            #(ledger 册 2026-09-22 三案 windows 间歇红),锁路径改动须双
-            # 平台验。
-            case "$f" in
-              src/gateway/work_pump.cpp|src/gateway/work_pump.hpp|src/gateway/control_server.cpp|tests/unit/app/test_assistant_task_face.cpp|src/telemetry/*|tests/unit/telemetry/*|tests/integration/telemetry/*|src/platform/atomic_write.cpp|src/platform/atomic_write.hpp|tests/unit/platform/test_atomic_write.cpp|src/workspace/manifest_lock.cpp|src/workspace/manifest_lock.hpp)
-                memory_worker=true ;;
-            esac
-            case "$f" in
-              src/*|tests/*|catalog/*|cmake/*|CMakeLists.txt|*/CMakeLists.txt|third_party/*|scripts/*|skills/*|.github/workflows/ci.yml)
+            if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+              BASE="${{ github.event.pull_request.base.sha }}"
+            elif [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              BASE="$(git merge-base origin/main "$GITHUB_SHA" 2>/dev/null || true)"
+            else
+              BASE="${{ github.event.before }}"
+            fi
+            if ! git cat-file -e "$BASE" 2>/dev/null; then
+              echo "base unreachable, run full" >&2
+              code=true
+              memory_worker=true
+              agent_lifetime=true
+              workflow_threads=true
+            else
+              code=false
+              memory_worker=false
+              agent_lifetime=false
+              workflow_threads=false
+              while IFS= read -r f; do
+                [ -z "$f" ] && continue
                 case "$f" in
-                  # 纯版本号三件套:发布流水线自会全量验证;依赖真变动伴着
-                  # CMakeLists.txt 改动,那道网仍在
-                  src/app/version.hpp|vcpkg.json|CHANGELOG.md) ;;
-                  *) code=true ;;
-                esac ;;
-            esac
-          done <<< "$(git diff --name-only "$BASE" "$GITHUB_SHA")"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "memory_worker=$memory_worker" >> "$GITHUB_OUTPUT"
-          echo "agent_lifetime=$agent_lifetime" >> "$GITHUB_OUTPUT"
-          echo "workflow_threads=$workflow_threads" >> "$GITHUB_OUTPUT"
+                  src/tools/*|src/app/tool_runtime.*|tests/unit/agent/*|.github/workflows/ci.yml)
+                    agent_lifetime=true ;;
+                esac
+                case "$f" in
+                  src/memory/*|src/platform/process_win.cpp|tests/support/memory_worker_fixture.cpp|CMakeLists.txt)
+                    memory_worker=true ;;
+                esac
+                case "$f" in
+                  src/workflow/*|tests/unit/workflows/*)
+                    workflow_threads=true ;;
+                esac
+                case "$f" in
+                  src/gateway/work_pump.cpp|src/gateway/work_pump.hpp|src/gateway/control_server.cpp|tests/unit/app/test_assistant_task_face.cpp|src/telemetry/*|tests/unit/telemetry/*|tests/integration/telemetry/*|src/platform/atomic_write.cpp|src/platform/atomic_write.hpp|tests/unit/platform/test_atomic_write.cpp|src/workspace/manifest_lock.cpp|src/workspace/manifest_lock.hpp)
+                    memory_worker=true ;;
+                esac
+                case "$f" in
+                  src/*|tests/*|catalog/*|cmake/*|CMakeLists.txt|*/CMakeLists.txt|third_party/*|scripts/*|skills/*|.github/workflows/ci.yml)
+                    case "$f" in
+                      src/app/version.hpp|vcpkg.json|CHANGELOG.md) ;;
+                      *) code=true ;;
+                    esac ;;
+                esac
+              done <<< "$(git diff --name-only "$BASE" "$GITHUB_SHA")"
+            fi
+          fi
 
-      # TUI 排版批 8 收口:src/ 禁止八进制 ESC 裸转义(\033)。批 6 已把
-      # 全仓硬编码 ANSI 清零、统一 \x1b 十六进制写法,这道门把成果焊死。
-      # 放门房最划算:checkout 是现成的,重腿没起跑先红;pull_request 事件
-      # 查的是 merge ref,合流带进的回归同样拦。--selftest 先种探针验证
-      # lint 真能红,防"常绿的假门"。
-      - name: Lint src bare ANSI escapes
-        shell: bash
-        run: bash scripts/check_src_ansi.sh --selftest
+          if [[ "$memory_worker" == "true" || ( "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main" ) ]]; then
+            legs='[{"name":"windows-msvc","os":"windows-latest","platform":"windows-x64"},{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]'
+          else
+            legs='[{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]'
+          fi
 
-  # 腿单预备(2026-09-06):job 级 if 不认 matrix 上下文(GitHub 上下文可用
-  # 表没有它,写在 jobs.<id>.if 里整炉 0 秒死于 workflow file issue——
-  # 5daf4989 在 main 上就是这么翻的),按事件现挑腿单,build-test 用
-  # fromJSON 接。分支快车道(agent/ci 分支)只烧 macos 一腿最快出信号;
-  # main 和记忆 worker/Windows 进程/Windows 瞬态文件语义敏感面(gateway
-  # 命令文件 IO、助理任务册、telemetry 册)与依赖接线(根 CMakeLists.txt)
-  # 改动跑双平台，其余 PR 只跑 macOS。
-  lane:
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
-    outputs:
-      legs: ${{ steps.pick.outputs.legs }}
-    steps:
-      - name: Pick legs
-        id: pick
+          {
+            echo "code=$code"
+            echo "memory_worker=$memory_worker"
+            echo "agent_lifetime=$agent_lifetime"
+            echo "workflow_threads=$workflow_threads"
+            echo "legs=$legs"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Static source and metadata gates
         shell: bash
         run: |
-          if [[ "${{ needs.changes.outputs.memory_worker }}" == "true" || ( "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ) ]]; then
-            echo 'legs=[{"name":"windows-msvc","os":"windows-latest"},{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'legs=[{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          bash scripts/check_src_ansi.sh --selftest
+          bash scripts/check_release.sh
+          python3 scripts/generate_provider_catalog.py --check
+          python3 scripts/tests/ctest_format_registry.py --check
 
-  # 安装脚本行为用例(GitHubRelease自动更新单 P0):install.ps1 / install.sh
-  # 的所有权判定(备份/保留/冲突/needs-review)与 manifest 生成器,不依赖
-  # 构建产物,一两分钟收工。windows 腿用 Windows PowerShell 5.1(真实装机
-  # 环境),ubuntu 腿 pwsh + bash 双跑;install.sh 端到端仅 unix。
-  # AR-03(Workflow 并行项共写同一节点执行记录)起:workflow 并发面的
-  # ThreadSanitizer 腿。栅栏夹具钉得住事件交错合同,竞争本身靠 sanitizer
-  # 抓——node_run_id/attempt 串项、NodeRunRecord 锁外读写这类 UB,功能
-  # 断言看不见,TSan 看得见。只编测试靶、只跑 workflows 域,macos-clang
-  # (AppleClang 自带 TSan);门房按 workflow_threads 放行,不烧全量腿的钱。
+  # AR-03:workflow 并发面的 ThreadSanitizer 腿。启用 LUBANCODE_TEST_DOMAIN_FILTER=unit/workflows
+  # 只编 workflows 域测试册(跳过其余 640+ 册与跨进程靶子),配合 sccache 增量缓存。
   workflow-tsan:
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.workflow_threads == 'true'
@@ -184,39 +130,64 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Setup sccache
+        shell: bash
+        run: bash scripts/setup_sccache.sh --platform macos-arm64 --bin-dir "$PWD/.cache/sccache-bin" --cache-dir "$PWD/.cache/sccache" --max-size 2G
+
+      - name: Restore sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sccache
+          key: sccache-workflow-tsan-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-workflow-tsan-${{ runner.os }}-
+
+      - name: Cache FetchContent sources and ripgrep
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/_deps
+            build/_vendor
+            rg-cache
+          key: deps-workflow-tsan-${{ hashFiles('CMakeLists.txt') }}-v2
+          restore-keys: deps-workflow-tsan-
+
       - name: Fetch bundled ripgrep (manifest-pinned)
         shell: bash
         run: bash scripts/fetch_ripgrep.sh --target rg-stage --platform macos-arm64 --cache rg-cache
 
-      # 复用 build-test 腿的依赖缓存键:FetchContent 产物不需重编,未插桩
-      # 的第三方静态链进 TSan 二进制是受支持形态(竞争检测面在自家代码)。
-      - name: Cache FetchContent deps
-        uses: actions/cache@v4
-        with:
-          path: build/_deps
-          key: deps-macos-clang-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v1
-          restore-keys: deps-macos-clang-
-
-      - name: Configure (vcpkg first, FetchContent fallback, TSan)
+      - name: Configure (TSan, workflows domain only)
         shell: bash
         run: |
-          set -x
-          COMMON_FLAGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DLUBANCODE_USE_CODELOAD=OFF -DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec -DCMAKE_CXX_FLAGS=-fsanitize=thread -DCMAKE_C_FLAGS=-fsanitize=thread"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && cmake -B build -S . $COMMON_FLAGS \
-               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
-            echo "configured with vcpkg"
-          else
-            echo "vcpkg configure failed or unavailable, falling back to FetchContent"
-            rm -rf build/CMakeCache.txt build/CMakeFiles
-            cmake -B build -S . $COMMON_FLAGS
-          fi
+          set -ex
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -B build -S . "${GEN[@]}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DLUBANCODE_TEST_DOMAIN_FILTER=unit/workflows \
+            -DLUBANCODE_ENABLE_PCH=OFF \
+            -DLUBANCODE_USE_VCPKG=OFF \
+            -DLUBANCODE_USE_CODELOAD=OFF \
+            -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread" \
+            -DCMAKE_C_FLAGS="-fsanitize=thread"
 
       - name: Build tests (TSan)
         shell: bash
-        run: cmake --build build --config Release --target lubancode_tests -j 4
+        run: |
+          cmake --build build --config Release --target lubancode_tests --parallel
+          "$SCCACHE_BIN" --stop-server || true
 
-      # 只跑 workflows 域(含并行/重试/账本恢复全册):TSan 出手即红,
-      # exitcode 非零被 ctest 原样上抛。
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sccache
+          key: sccache-workflow-tsan-${{ runner.os }}-${{ github.sha }}
+
       - name: Test workflows under TSan
         shell: bash
         run: ctest --test-dir build -C Release -R "unit\.workflows\." --parallel 4 --output-on-failure --no-tests=error
@@ -247,109 +218,101 @@ jobs:
         shell: bash
         run: bash scripts/tests/install.tests.sh
 
-      # 一键整包更新器(GitHubRelease自动更新单 P1):状态机、指针原子性、
-      # 坏包/摘要不符/路径穿越/磁盘不足各失败路保旧版、needs-review 续跑、
-      # 回滚与清理,不依赖构建产物。EXE 探针用例假 exe 是 shell 脚本,只在
-      # POSIX 段跑(Windows 腿照跑 A-D/I/J 各段);真机进程占用/断电类
-      # 如实留单子未勾。
       - name: Updater tests (bash + python)
         shell: bash
         run: bash scripts/tests/updater.tests.sh
 
   build-test:
-    needs: [changes, lane]
+    needs: changes
     if: needs.changes.outputs.code == 'true'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.lane.outputs.legs) }}
+        include: ${{ fromJSON(needs.changes.outputs.legs) }}
 
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check release metadata
+      - name: Setup sccache
         shell: bash
-        run: bash scripts/check_release.sh
+        run: bash scripts/setup_sccache.sh --platform "${{ matrix.platform }}" --bin-dir "$PWD/.cache/sccache-bin" --cache-dir "$PWD/.cache/sccache" --max-size 2G
 
-      # 目录一致性(Provider 目录分片单):维护源(分片/清单/生成器/schema)
-      # 与在库 catalog/providers.json 对账,不合即红——只改目录的提交也过这道
-      # 门,不必等 ctest 起完编译。python3 优先:各腿 runner 的名字不齐。
-      - name: Check provider catalog consistency
-        shell: bash
-        run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/generate_provider_catalog.py --check
+      - name: Restore sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sccache
+          key: sccache-${{ matrix.name }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ matrix.name }}-${{ runner.os }}-
 
-      # T16(V3-ADD-02,SessionV3 清理单 §九):CTest 册 × 会话格式分账门。
-      # tests/CMakeLists.txt 的撤 0 清单(已迁域册不再注入
-      # LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS=0)逐册核验:清单册须真实存在,
-      # 且册内自证格式(EnvGuard/EnvUnset)或完全不经建场口——防笔误把
-      # v2 断言册悄悄推上 v3。纯读源码,不依赖构建。
-      - name: Check test format registry (T16)
-        shell: bash
-        run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/tests/ctest_format_registry.py --check
-
-      # 随包 ripgrep(SearchTool 内置 Ripgrep 后端迁移单 P0-5):三平台各自
-      # 按 committed manifest 下载固定版本资产、重算 SHA-256 对账、跑
-      # --version 精确校版本——这一步既是集成测试的 rg 来源(LUBANCODE_
-      # BUNDLED_RG_DIR 分期入测试运行目录),也是"CI 下载并校验三平台候选
-      # 资产"这道门的本身:哈希/版本不合,这里直接红。
-      # 2026-09-02 主人裁决弃 python(runner 的 python 探测/编码两坑),
-      # 纯 sh:curl+sha256sum+unzip/tar/dpkg-deb 三平台齐备。
-      - name: Fetch bundled ripgrep (manifest-pinned)
-        shell: bash
-        run: |
-          case "${{ matrix.name }}" in
-            windows-msvc) platform=windows-x64 ;;
-            macos-clang)  platform=macos-arm64 ;;
-          esac
-          bash scripts/fetch_ripgrep.sh --target rg-stage --platform "$platform" --cache rg-cache
-
-      # 依赖缓存:_deps(FetchContent 源码+已编产物)按依赖清单指纹钉住,清单
-      # 不变即秒恢复——win/mac 两腿依赖编译是 Build 34 分钟的大头(实测走
-      # FetchContent 后备)。跨 runner 绝对路径恒定,产物可直接复用。
-      - name: Cache FetchContent deps
+      # 依赖缓存键只对 CMakeLists.txt 求哈希(排除每次发版必改 version 的 vcpkg.json),
+      # 防止升版本号击穿三端第三方依赖缓存。
+      - name: Cache FetchContent sources and ripgrep
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: deps-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v1
+          path: |
+            build/_deps
+            build/_vendor
+            rg-cache
+          key: deps-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt') }}-v2
           restore-keys: deps-${{ matrix.name }}-
 
-      # vcpkg manifest 优先:runner 自带的 vcpkg 在 VCPKG_INSTALLATION_ROOT。
-      # configure 失败(vcpkg 缺包/版本冲突等)就清掉构建目录、去掉工具链
-      # 回退 FetchContent 源码构建——顶层 CMakeLists 对两条路都支持。
-      # LUBANCODE_BUNDLED_RG_DIR 把上面校验过的 rg 递给测试分期(真 rg
-      # 集成组启用;configure 再对一遍版本)。
-      - name: Configure (vcpkg first, FetchContent fallback)
+      - name: Fetch bundled ripgrep (manifest-pinned)
+        shell: bash
+        run: bash scripts/fetch_ripgrep.sh --target rg-stage --platform "${{ matrix.platform }}" --cache rg-cache
+
+      - name: Configure (Ninja + sccache, FetchContent static)
         shell: bash
         run: |
-          set -x
-          COMMON_FLAGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DLUBANCODE_USE_CODELOAD=OFF -DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && cmake -B build -S . $COMMON_FLAGS \
-               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
-            echo "configured with vcpkg"
+          set -ex
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            RG_DIR="$(cygpath -m "$PWD/rg-stage/libexec")"
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake -B build -S . -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=ON \
+              -DLUBANCODE_ENABLE_PCH=OFF \
+              -DLUBANCODE_USE_VCPKG=OFF \
+              -DLUBANCODE_USE_CODELOAD=OFF \
+              -DLUBANCODE_BUNDLED_RG_DIR="$RG_DIR" \
+              -DCMAKE_C_COMPILER=cl \
+              -DCMAKE_CXX_COMPILER=cl \
+              -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+              -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN"
           else
-            echo "vcpkg configure failed or unavailable, falling back to FetchContent"
-            # 只清 CMake 账本不动 _deps:上面恢复的依赖缓存要是被 rm -rf
-            # build 刨了,缓存就成了摆设。
-            rm -rf build/CMakeCache.txt build/CMakeFiles
-            cmake -B build -S . $COMMON_FLAGS
+            GEN=()
+            if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+            cmake -B build -S . "${GEN[@]}" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=ON \
+              -DLUBANCODE_ENABLE_PCH=OFF \
+              -DLUBANCODE_USE_VCPKG=OFF \
+              -DLUBANCODE_USE_CODELOAD=OFF \
+              -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
+              -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+              -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN"
           fi
 
       - name: Build
         shell: bash
         run: |
-          cmake --build build --config Release --target lubancode -j 4
-          cmake --build build --config Release --target lubancode_tests -j 4
+          set -e
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancode lubancode_tests --parallel
+          else
+            cmake --build build --config Release --target lubancode lubancode_tests --parallel
+          fi
+          "$SCCACHE_BIN" --stop-server || true
 
-      # T16 勾五:跑测试前把"这一轮跑的到底是什么"记成机器可读的一笔账
-      #(版本/HEAD/工作区 diff 指纹/夹具树 hash/构建产物/环境)。产物随
-      # 测试证据上传;基线更新时对旧账 --compare 点名变化,不复用旧通过
-      # 数字。git 不可用时如实记 unavailable,不伪装干净基线。
+      # 构建完立即落盘 sccache(if: always()),即便后续某册测试偶发失败也不丢已编缓存。
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sccache
+          key: sccache-${{ matrix.name }}-${{ runner.os }}-${{ github.sha }}
+
       - name: Record test baseline (T16)
         shell: bash
         run: |
@@ -363,8 +326,6 @@ jobs:
         id: test
         shell: bash
         run: |
-          # 手动 dispatch 可带 ctest -R 正则单跑一册(windows 间歇红诊治);
-          # 空 = 全量,与 push/PR 行为一字不差。
           FILTER="${{ inputs.test_filter }}"
           if [ -n "$FILTER" ]; then
             ctest --test-dir build -C Release -R "$FILTER" --parallel 4 --output-on-failure --no-tests=error
@@ -380,11 +341,6 @@ jobs:
           path: build/test-evidence/test-baseline.json
           if-no-files-found: warn
 
-      # 外壳冒烟挂 windows 腿(打包发布账 §四.3:发布前回归必跑),复用
-      # 上面现建的 exe,不另编:静态册验两家壳的静态账(触屏折算 +
-      # tauri.conf/gradle/清单),端到端册起真 app-server 走参考前端
-      # 四件套的协议路(playwright 未装时浏览器幕按设计跳,协议与口子
-      # 已钉)。别的腿是内核账,不掺和。
       - name: Shell static smoke (windows only)
         if: matrix.name == 'windows-msvc' && inputs.test_filter == ''
         shell: bash
@@ -393,7 +349,13 @@ jobs:
       - name: Web console end-to-end smoke (windows only)
         if: matrix.name == 'windows-msvc' && inputs.test_filter == ''
         shell: bash
-        run: node scripts/tests/app_server_web_console_smoke.js --binary build/Release/lubancode.exe
+        run: |
+          if [ -f build/lubancode.exe ]; then
+            BIN=build/lubancode.exe
+          else
+            BIN=build/Release/lubancode.exe
+          fi
+          node scripts/tests/app_server_web_console_smoke.js --binary "$BIN"
 
       - name: Report failed CTest cases
         if: ${{ failure() && steps.test.outcome == 'failure' }}
@@ -417,12 +379,8 @@ jobs:
             echo "::error title=CTest failure details::$failure_detail"
           fi
 
-  # Linux 腿(2026-09-06 定稿):manylinux_2_28 容器(glibc 2.28 基线)+ 自带
-  # gcc-toolset-14 编译,静链 libstdc++/libgcc/OpenSSL 3.3.2——产物即"一份
-  # 包吃遍 glibc>=2.28"的通用 Linux 形态,"测的就是发的东西"。旧 ubuntu-gcc
-  # 腿退役:ubuntu-latest 编出的 GLIBC_2.38 符号需求压死 Debian 11/12,
-  # 见 todos/Linux默认兼容发布包 单。编译+全量测试后,产物交三发行版运行
-  # 矩阵(debian11/debian12/ubuntu2404)真跑把关。
+  # Linux 发行同款腿:manylinux_2_28 容器 + gcc-toolset-14 + 静态 OpenSSL 3.3.2 + sccache。
+  # 其 sccache 与 OpenSSL 缓存直接供 release.yml 的 package-linux-x64 复用。
   linux-manylinux:
     needs: changes
     if: needs.changes.outputs.code == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
@@ -439,30 +397,31 @@ jobs:
           set -e
           set +u; . /opt/rh/gcc-toolset-14/enable 2>/dev/null || true; set -u
           g++ --version | sed -n '1p'
-          g++ -dumpversion
           echo "CXX=$(command -v g++)" >> "$GITHUB_ENV"
           echo "CC=$(command -v gcc)" >> "$GITHUB_ENV"
           dnf install -y git perl-IPC-Cmd || microdnf install -y git perl-IPC-Cmd
 
       - uses: actions/checkout@v7
 
-      - name: Check release metadata
-        run: bash scripts/check_release.sh
+      - name: Setup sccache
+        run: bash scripts/setup_sccache.sh --platform linux-x64 --bin-dir "$PWD/.cache/sccache-bin" --cache-dir "$PWD/.cache/sccache" --max-size 2G
 
-      # 目录一致性:同 build-test 腿(manylinux 容器自带 python3)。
-      - name: Check provider catalog consistency
-        run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/generate_provider_catalog.py --check
+      - name: Restore sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sccache
+          key: sccache-linux-manylinux-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-linux-manylinux-${{ runner.os }}-
 
-      - name: Fetch bundled ripgrep (manifest-pinned)
-        run: bash scripts/fetch_ripgrep.sh --target rg-stage --platform linux-x64 --cache rg-cache
-
-      - name: Cache FetchContent deps
+      - name: Cache FetchContent sources and ripgrep
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: deps-linux-manylinux-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v1
+          path: |
+            build/_deps
+            build/_vendor
+            rg-cache
+          key: deps-linux-manylinux-${{ hashFiles('CMakeLists.txt') }}-v2
           restore-keys: deps-linux-manylinux-
 
       - name: Cache static OpenSSL
@@ -471,9 +430,6 @@ jobs:
           path: /opt/openssl-static
           key: openssl-static-3.3.2-manylinux228-v1
 
-      # RHEL 系 openssl-devel 不带 .a,源码 no-shared 自编(首轮约两三分钟,
-      # 缓存后秒过)。动态链 Alma 的 libssl.so.1.1 会压死 Debian 12/Ubuntu
-      # 22.04+(只有 libssl3),静链是"一份包吃遍"的必要条件。
       - name: Build static OpenSSL 3.3.2 (if not cached)
         run: |
           set -e
@@ -489,16 +445,25 @@ jobs:
           make install_sw >/dev/null
           ls /opt/openssl-static/lib/libssl.a /opt/openssl-static/lib/libcrypto.a
 
+      - name: Fetch bundled ripgrep (manifest-pinned)
+        run: bash scripts/fetch_ripgrep.sh --target rg-stage --platform linux-x64 --cache rg-cache
+
       - name: Configure
         run: |
           set -e
-          cmake -B build -S . \
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -B build -S . "${GEN[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
+            -DLUBANCODE_ENABLE_PCH=OFF \
+            -DLUBANCODE_USE_VCPKG=OFF \
             -DLUBANCODE_USE_CODELOAD=OFF \
             -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN" \
             -DCMAKE_CXX_STANDARD=23 \
             -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc -ldl" \
             -DOPENSSL_ROOT_DIR=/opt/openssl-static
@@ -509,8 +474,15 @@ jobs:
       - name: Build
         run: |
           set -e
-          cmake --build build --target lubancode -j "$(nproc)"
-          cmake --build build --target lubancode_tests -j "$(nproc)"
+          cmake --build build --target lubancode lubancode_tests -j "$(nproc)"
+          "$SCCACHE_BIN" --stop-server || true
+
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sccache
+          key: sccache-linux-manylinux-${{ runner.os }}-${{ github.sha }}
 
       - name: Test
         id: test
@@ -533,8 +505,6 @@ jobs:
             cat "$failed_log"
           fi
 
-  # 运行矩阵:manylinux 产物在三发行版裸容器里真跑。全绿才算过——
-  # "都能跑"是验收,不是观察项(2026-09-06 用户定稿)。
   run-on-debian11:
     name: run-on-debian11
     runs-on: ubuntu-latest
@@ -559,7 +529,7 @@ jobs:
     name: run-on-debian12
     runs-on: ubuntu-latest
     needs: [changes, linux-manylinux]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     container:
       image: debian:12-slim
     steps:
@@ -579,7 +549,7 @@ jobs:
     name: run-on-ubuntu2404
     runs-on: ubuntu-latest
     needs: [changes, linux-manylinux]
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main')
     container:
       image: ubuntu:24.04
     steps:
@@ -596,12 +566,8 @@ jobs:
           ./lubancode --help | sed -n '1,3p'
 
   # ---- AR-01(子代理线程寿命):AddressSanitizer 腿 ----------------------------
-  # 悬垂访问/线程寿命这类病在常规腿上安静——后台 worker 晚归读已析构门面,
-  # 多数时候只是"碰巧没红"。本腿用 gcc+ASan 全量编测试二进制,只跑
-  # unit.agent/unit.runtime 两域(派工/装配面的主战场),按 changes 门的
-  # agent_lifetime 输出点腿:子代理派工/装配面改动才出场,其余 PR 零开销。
-  # 不 FetchContent 静编 OpenSSL(ubuntu runner 自带 libssl-dev 即够),也不
-  # 分期随包 rg(这两域的册不依赖它)——省下的时间换 ASan 的插桩开销。
+  # 启用 LUBANCODE_TEST_DOMAIN_FILTER=unit/agent,unit/runtime:只编译这 97 册测试与主库
+  # (省去其余 560+ 册测试及 7 只跨进程靶子的重复编译链接),配合 Ninja + sccache。
   linux-asan:
     name: linux-asan
     runs-on: ubuntu-latest
@@ -611,9 +577,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # 用 g++ 不用 clang:Ubuntu 24.04 自带的 clang 18 编 <expected> 报"no
-      # template named 'expected'"(PCH/std 组合的已知坑);g++ 与 linux-
-      # manylinux 腿同门,工具链已被证明能编全套,ASan 支持同级。
       - name: Pick gcc
         shell: bash
         run: |
@@ -623,26 +586,47 @@ jobs:
           echo "CXX=$CXX" >> "$GITHUB_ENV"
           "$CXX" --version | sed -n '1p'
 
-      - name: Cache FetchContent deps
+      - name: Setup sccache
+        shell: bash
+        run: bash scripts/setup_sccache.sh --platform linux-x64 --bin-dir "$PWD/.cache/sccache-bin" --cache-dir "$PWD/.cache/sccache" --max-size 2G
+
+      - name: Restore sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sccache
+          key: sccache-linux-asan-gcc-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            sccache-linux-asan-gcc-${{ runner.os }}-
+
+      - name: Cache FetchContent sources
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: deps-linux-asan-gcc-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v1
+          path: |
+            build/_deps
+            build/_vendor
+          key: deps-linux-asan-gcc-${{ hashFiles('CMakeLists.txt') }}-v2
           restore-keys: deps-linux-asan-gcc-
 
-      - name: Configure (ASan)
+      - name: Configure (ASan, agent + runtime domains only)
         shell: bash
         env:
           CC: ${{ env.CC }}
           CXX: ${{ env.CXX }}
         run: |
           set -ex
-          cmake -B build -S . \
+          GEN=()
+          if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
+          cmake -B build -S . "${GEN[@]}" \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=ON \
+            -DLUBANCODE_TEST_DOMAIN_FILTER=unit/agent,unit/runtime \
+            -DLUBANCODE_ENABLE_PCH=OFF \
+            -DLUBANCODE_USE_VCPKG=OFF \
             -DLUBANCODE_USE_CODELOAD=OFF \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_CXX_COMPILER="$CXX" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN" \
             -DCMAKE_CXX_STANDARD=23 \
             -DCMAKE_C_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
             -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer" \
@@ -651,20 +635,25 @@ jobs:
 
       - name: Build tests
         shell: bash
-        run: cmake --build build --config Release --target lubancode_tests -j 4
+        run: |
+          cmake --build build --config Release --target lubancode_tests --parallel
+          "$SCCACHE_BIN" --stop-server || true
+
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sccache
+          key: sccache-linux-asan-gcc-${{ runner.os }}-${{ github.sha }}
 
       - name: Test (agent + runtime, ASan)
         id: test
         shell: bash
         env:
-          # 泄漏门暂不开:plugin_lua_host 的 GuardHook 有一笔 83 字节陈账
-          # (Lua 钩子串),与本腿的悬垂/寿命合同无关,另立单子治理后再开。
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         run: |
-          # channel_menu_pump 暂除外:该册对调度时序敏感,ASan 放慢后
-          # "未配对点击"的拒绝态断言抢跑假红;渠道域不是本腿的合同面。
           ctest --test-dir build -C Release -R "^unit\.(agent|runtime)\." \
-            -E "channel_menu_pump" --parallel 4 --output-on-failure --no-tests=error
+            -E "channel_menu_pump" --parallel "$(nproc)" --output-on-failure --no-tests=error
 
       - name: Report failed CTest cases
         if: ${{ failure() && steps.test.outcome == 'failure' }}

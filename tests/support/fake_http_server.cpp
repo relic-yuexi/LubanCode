@@ -249,9 +249,6 @@ FakeHttpServer::FakeHttpServer() : state_(std::make_shared<State>()) {
     if (listener == kInvalidSocket) {
         return;
     }
-    int reuse = 1;
-    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -270,26 +267,54 @@ FakeHttpServer::FakeHttpServer() : state_(std::make_shared<State>()) {
     port_ = ntohs(bound.sin_port);
     state_->listener = listener;
 
-    std::thread([state = state_]() {
-        while (!state->stopping.load()) {
+    accept_thread_ = std::thread([state = state_, listener]() {
+        while (!state->stopping.load(std::memory_order_acquire)) {
             sockaddr_in client_addr{};
             socklen_t client_len = sizeof(client_addr);
             const socket_t client =
-                ::accept(state->listener, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+                ::accept(listener, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
             if (client == kInvalidSocket) {
                 return;  // 监听 socket 关了,收工
+            }
+            if (state->stopping.load(std::memory_order_acquire)) {
+                CloseSocket(client);
+                return;
             }
             state->connections.fetch_add(1);
             std::thread([state, client]() { state->ServeConnection(client); }).detach();
         }
-    }).detach();
+    });
 }
 
 FakeHttpServer::~FakeHttpServer() {
-    state_->stopping.store(true);
-    if (state_->listener != kInvalidSocket) {
-        CloseSocket(state_->listener);
-        state_->listener = kInvalidSocket;
+    state_->stopping.store(true, std::memory_order_release);
+    const socket_t listener = state_->listener;
+    state_->listener = kInvalidSocket;
+    if (listener != kInvalidSocket) {
+#ifdef _WIN32
+        ::shutdown(listener, SD_BOTH);
+#else
+        ::shutdown(listener, SHUT_RDWR);
+#endif
+        // Linux 上阻塞在 accept() 的线程未必被单独 shutdown 唤醒;自连一拍确保立即退环,
+        // 等 accept_thread_ 完全退出后再 close fd,杜绝旧线程抢读下一只 FakeHttpServer 复用的 fd。
+        if (port_ > 0) {
+            const socket_t wake = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (wake != kInvalidSocket) {
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = htons(static_cast<std::uint16_t>(port_));
+                (void)::connect(wake, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                CloseSocket(wake);
+            }
+        }
+    }
+    if (accept_thread_.joinable()) {
+        accept_thread_.join();
+    }
+    if (listener != kInvalidSocket) {
+        CloseSocket(listener);
     }
 }
 

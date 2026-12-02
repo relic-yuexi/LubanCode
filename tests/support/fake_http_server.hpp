@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -64,6 +65,7 @@ public:
 private:
     struct State;
     std::shared_ptr<State> state_;
+    std::thread accept_thread_;
     int port_ = 0;
 };
 

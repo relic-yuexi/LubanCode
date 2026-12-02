@@ -58,6 +58,11 @@ jobs:
       - name: Install Rust (stable, msvc)
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "examples/shells/tauri -> target"
+
       - name: Build NSIS installer
         shell: bash
         run: |

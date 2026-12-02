@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.21)
 
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+if(POLICY CMP0141)
+  cmake_policy(SET CMP0141 NEW)
+endif()
+
 # src/app/version.hpp 是版本号唯一出处。CMake 读取它来填 PROJECT_VERSION，
 # 免得构建元数据与程序 --version 各挂一块旧牌子。
 file(READ "${CMAKE_CURRENT_LIST_DIR}/src/app/version.hpp" _lubancode_version_header)
@@ -16,16 +23,27 @@ project(lubancode VERSION "${LUBANCODE_VERSION}" LANGUAGES CXX)
 
 set(LUBANCODE_RELEASE_VERSION "" CACHE STRING
     "完整发行版本号(含可选预发布后缀,如 0.26.283-beta.3);留空时沿用 src/app/version.hpp")
+set(_lubancode_explicit_build_version "")
 if(LUBANCODE_RELEASE_VERSION)
   if(NOT LUBANCODE_RELEASE_VERSION MATCHES "^${LUBANCODE_VERSION}(-[A-Za-z0-9.-]+)?$")
     message(FATAL_ERROR
       "LUBANCODE_RELEASE_VERSION(${LUBANCODE_RELEASE_VERSION}) 须以源码版本 ${LUBANCODE_VERSION} 开头")
   endif()
-  add_compile_definitions(LUBANCODE_BUILD_VERSION="${LUBANCODE_RELEASE_VERSION}")
+  # 仅当带预发布后缀(与 version.hpp 里的基础版本不同)时才往 lubancode_app 注入
+  # LUBANCODE_BUILD_VERSION:避免顶层 add_compile_definitions 污染第三方库与
+  # engine/runtime/core 的命令行指纹,保证发版流水线可直接命中 main 构建的编译器缓存。
+  if(NOT LUBANCODE_RELEASE_VERSION STREQUAL "${LUBANCODE_VERSION}")
+    set(_lubancode_explicit_build_version "${LUBANCODE_RELEASE_VERSION}")
+  endif()
 endif()
 
 unset(_lubancode_version_header)
 unset(_lubancode_version_match)
+
+option(LUBANCODE_ENABLE_PCH
+       "启用预编译头(启用 sccache/ccache 等编译器缓存时可设 OFF 以换取跨构建全量缓存命中)" ON)
+option(LUBANCODE_USE_VCPKG
+       "允许自动启用 vcpkg 工具链(设 OFF 强制走 FetchContent 静态构建)" ON)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,9 +75,28 @@ if(MSVC)
   # 动态运行时(MultiThreaded[Debug]DLL),跟 cpr/curl 的静态运行时对不上,
   # 链接时会报 LNK2038(RuntimeLibrary 不匹配)。
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  if(CMAKE_CXX_COMPILER_LAUNCHER)
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+  endif()
 else()
   add_compile_options(-Wall -Wextra -Wno-missing-field-initializers)
 endif()
+
+function(_lubancode_apply_pch target_name pch_header)
+  if(LUBANCODE_ENABLE_PCH)
+    target_precompile_headers(${target_name} PRIVATE "${pch_header}")
+  elseif(MSVC)
+    target_compile_options(${target_name} PRIVATE "/FI${pch_header}")
+  else()
+    target_compile_options(${target_name} PRIVATE "SHELL:-include \"${pch_header}\"")
+  endif()
+endfunction()
+
+function(_lubancode_apply_msvc_mp target_name)
+  if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    target_compile_options(${target_name} PRIVATE /MP)
+  endif()
+endfunction()
 
 # ---------------------------------------------------------------------------
 # 依赖下载源开关:本机网络 github.com 主站(git clone / release 下载)连接
@@ -112,12 +149,14 @@ endfunction()
 # 否则回退到 CMake FetchContent 直接拉取 cpr 与 nlohmann-json 源码构建。
 # ---------------------------------------------------------------------------
 set(LUBANCODE_USING_VCPKG OFF)
-if(DEFINED CMAKE_TOOLCHAIN_FILE AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg.cmake")
-  set(LUBANCODE_USING_VCPKG ON)
-elseif(DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-  set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
-      CACHE STRING "Vcpkg toolchain file")
-  set(LUBANCODE_USING_VCPKG ON)
+if(LUBANCODE_USE_VCPKG)
+  if(DEFINED CMAKE_TOOLCHAIN_FILE AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg.cmake")
+    set(LUBANCODE_USING_VCPKG ON)
+  elseif(DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake"
+        CACHE STRING "Vcpkg toolchain file")
+    set(LUBANCODE_USING_VCPKG ON)
+  endif()
 endif()
 
 if(LUBANCODE_USING_VCPKG)
@@ -1083,11 +1122,8 @@ target_link_libraries(lubancode_engine PUBLIC yaml-cpp::yaml-cpp)
 # 头不外递,消费方零感知(同 mbedtls 的挂法)。
 target_link_libraries(lubancode_engine PRIVATE miniz)
 target_compile_features(lubancode_engine PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_engine PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_engine PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_engine "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_engine)
 
 # runtime:事件合同 + 会话/轮次/命令编排。不认终端(守门见
 # test_app_boundary_gate.cpp),链 engine(agent/config/tools 的内核件)。
@@ -1247,11 +1283,8 @@ target_link_libraries(lubancode_runtime PUBLIC lubancode_engine)
 # 的编译用 include 路径与符号,不往 core/app 递。
 target_link_libraries(lubancode_runtime PRIVATE lubancode_lua)
 target_compile_features(lubancode_runtime PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_runtime PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_runtime PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_runtime)
 
 # core:旧名兼容层 = engine + runtime + cli 纯逻辑(不碰键盘/控制台的那半)。
 # cli/setup_wizard.cpp、cli/slash_commands.cpp 等在 cli/ 目录下但逻辑本身
@@ -1373,11 +1406,8 @@ target_include_directories(lubancode_core PUBLIC
 # PUBLIC 递过来(cpr/json/lua/yaml 在 engine 上,这里不再重复挂)。
 target_link_libraries(lubancode_core PUBLIC lubancode_runtime)
 target_compile_features(lubancode_core PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_core PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_core PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_core "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_core)
 
 # app 编排层由主程序与测试共链。此前这些实现各编一遍，Windows 冷构建
 # 为同一批大 TU 付两回账；收成静态库后只编一次，main 只留平台入口。
@@ -1600,11 +1630,12 @@ if(WIN32)
   target_link_libraries(lubancode_app PUBLIC ws2_32)
 endif()
 target_compile_features(lubancode_app PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_app PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_app PRIVATE /MP)
+if(_lubancode_explicit_build_version)
+  target_compile_definitions(lubancode_app PRIVATE
+    LUBANCODE_BUILD_VERSION="${_lubancode_explicit_build_version}")
 endif()
+_lubancode_apply_pch(lubancode_app "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_app)
 
 add_executable(lubancode src/main.cpp)
 target_link_libraries(lubancode PRIVATE lubancode_app)

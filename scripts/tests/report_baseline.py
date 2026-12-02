@@ -107,10 +107,13 @@ def collect_build(build_dir: Path | None) -> dict:
         return {"recorded": False}
     artifacts = []
     for candidate in (
-            build_dir / "Release" / "lubancode.exe", build_dir / "lubancode",
+            build_dir / "Release" / "lubancode.exe", build_dir / "lubancode.exe",
+            build_dir / "lubancode",
             build_dir / "Release" / "lubancode_tests.exe",
+            build_dir / "lubancode_tests.exe",
             build_dir / "lubancode_tests",
             build_dir / "tests" / "Release" / "lubancode_tests.exe",
+            build_dir / "tests" / "lubancode_tests.exe",
             build_dir / "tests" / "lubancode_tests"):
         if candidate.is_file():
             stat = candidate.stat()
