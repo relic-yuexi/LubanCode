@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "tools/command_safety.hpp"
+#include "tools/run_command.hpp"
 
 namespace lubancode::runtime {
 
@@ -34,9 +35,7 @@ PermissionVerdict EvaluatePermission(const PermissionContext& context, const run
         if (const auto it = input.find("command"); it != input.end() && it->is_string()) {
             command = it->get<std::string>();
         }
-        if (const auto it = input.find("shell"); it != input.end() && it->is_string()) {
-            shell = it->get<std::string>();
-        }
+        shell = tools::EffectiveRunCommandShell(input);
     }
 
     // permissions 裁定(deny 压 allow,纯函数,见 config 层)。注意这里用
