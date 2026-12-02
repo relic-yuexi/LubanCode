@@ -29,6 +29,11 @@ if(LUBANCODE_UNCLASSIFIED_TESTS)
     "${LUBANCODE_UNCLASSIFIED_TESTS}")
 endif()
 
+set(LUBANCODE_TEST_DOMAIN_FILTER "" CACHE STRING
+    "可选测试域白名单(逗号或分号分隔 kind/domain,如 unit/agent,unit/runtime);留空编全量")
+string(REPLACE "," ";" _lubancode_domain_filter "${LUBANCODE_TEST_DOMAIN_FILTER}")
+
+set(LUBANCODE_SELECTED_TEST_SOURCES)
 set(LUBANCODE_TEST_ENTRIES)
 set(LUBANCODE_TEST_BASENAMES)
 foreach(test_source IN LISTS LUBANCODE_TEST_SOURCES)
@@ -52,15 +57,28 @@ foreach(test_source IN LISTS LUBANCODE_TEST_SOURCES)
     message(FATAL_ERROR "测试文件重名，无法单册筛选: ${test_basename}")
   endif()
   list(APPEND LUBANCODE_TEST_BASENAMES "${test_basename}")
+
+  if(_lubancode_domain_filter)
+    list(FIND _lubancode_domain_filter "${test_kind}/${test_domain}" _domain_idx)
+    if(_domain_idx EQUAL -1)
+      continue()
+    endif()
+  endif()
+
+  list(APPEND LUBANCODE_SELECTED_TEST_SOURCES "${test_source}")
   list(APPEND LUBANCODE_TEST_ENTRIES
     "${test_kind}|${test_domain}|${test_stem}|${test_basename}")
 endforeach()
 
-list(LENGTH LUBANCODE_TEST_SOURCES LUBANCODE_TEST_SOURCE_COUNT)
+if(NOT LUBANCODE_SELECTED_TEST_SOURCES)
+  message(FATAL_ERROR
+    "LUBANCODE_TEST_DOMAIN_FILTER(${LUBANCODE_TEST_DOMAIN_FILTER}) 未命中任何测试册")
+endif()
+
+list(LENGTH LUBANCODE_SELECTED_TEST_SOURCES LUBANCODE_TEST_SOURCE_COUNT)
 message(STATUS "lubancode: 收录 ${LUBANCODE_TEST_SOURCE_COUNT} 册测试")
 
-add_executable(lubancode_tests
-  support/main.cpp
+set(_lubancode_test_support_non_main
   support/api_fixture.cpp
   # Lua 受控 HTTP 单·阶段 2:本机回环假 HTTP 服务(§13.3 假服务矩阵)。
   support/fake_http_server.cpp
@@ -74,7 +92,18 @@ add_executable(lubancode_tests
   # 多渠道消息接入单阶段 1:纯内存 Channel Bridge v1 假 sidecar,供
   # tests/unit/channel 冒烟测试与未来真渠道适配器 conformance suite 复用。
   support/fake_channel_sidecar.cpp
-  ${LUBANCODE_TEST_SOURCES}
+)
+
+# main.cpp 须先定义 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN,再独自包含 doctest;
+# 单独抽成 OBJECT 库以避开 lubancode_tests 的 target 级 PCH / 强制 -include。
+add_library(lubancode_test_main OBJECT support/main.cpp)
+target_link_libraries(lubancode_test_main PRIVATE doctest::doctest)
+target_compile_features(lubancode_test_main PRIVATE cxx_std_23)
+
+add_executable(lubancode_tests
+  $<TARGET_OBJECTS:lubancode_test_main>
+  ${_lubancode_test_support_non_main}
+  ${LUBANCODE_SELECTED_TEST_SOURCES}
 )
 target_link_libraries(lubancode_tests PRIVATE lubancode_app doctest::doctest)
 # QQ 机器人接入单 Q1:mock WS/TLS 服务端夹具直接用 mbedTLS(服务端握手与
@@ -92,14 +121,25 @@ target_include_directories(lubancode_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_features(lubancode_tests PRIVATE cxx_std_23)
-target_precompile_headers(lubancode_tests PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
-# main.cpp 须先定义 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN，再独自包含 doctest；
-# 若强塞测试 PCH，定义落在包含之后，入口便不会生成。
-set_source_files_properties(support/main.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-if(MSVC)
+_lubancode_apply_pch(lubancode_tests "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
+if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
   target_compile_options(lubancode_tests PRIVATE /MP /FS)
 endif()
+
+function(_lubancode_domain_selected out_var)
+  if(NOT _lubancode_domain_filter)
+    set(${out_var} TRUE PARENT_SCOPE)
+    return()
+  endif()
+  foreach(dom IN LISTS ARGN)
+    list(FIND _lubancode_domain_filter "${dom}" _idx)
+    if(NOT _idx EQUAL -1)
+      set(${out_var} TRUE PARENT_SCOPE)
+      return()
+    endif()
+  endforeach()
+  set(${out_var} FALSE PARENT_SCOPE)
+endfunction()
 
 # M11:test_network_timeout.cpp 手写了个原始 socket 假服务器(模拟连不上/
 # 半路断流),要链 Winsock。
@@ -121,20 +161,28 @@ target_compile_definitions(lubancode_tests PRIVATE
 # abi_tag 填错的 bad_version_plugin。两个库落在同一个输出目录,目录路径
 # 喂给测试(LUBANCODE_TEST_PLUGIN_DIR),PluginHost::LoadDirectory 真扫
 # 真载。CI 的 windows/ubuntu/macos 三条腿各真编各平台的产物。
-add_library(hello_plugin_fixture SHARED
+_lubancode_domain_selected(_need_plugins_fixture integration/plugins)
+if(NOT _need_plugins_fixture)
+  set(_plugins_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_plugins_exclude "")
+endif()
+add_library(hello_plugin_fixture SHARED ${_plugins_exclude}
   ${CMAKE_SOURCE_DIR}/examples/plugins/hello_plugin/hello_plugin.c)
 target_include_directories(hello_plugin_fixture PRIVATE ${CMAKE_SOURCE_DIR}/include)
 if(WIN32)
   set_target_properties(hello_plugin_fixture PROPERTIES OUTPUT_NAME hello_plugin PREFIX "")
 endif()
 
-add_library(bad_version_plugin SHARED fixtures/bad_version_plugin.c)
+add_library(bad_version_plugin SHARED ${_plugins_exclude} fixtures/bad_version_plugin.c)
 target_include_directories(bad_version_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
 if(WIN32)
   set_target_properties(bad_version_plugin PROPERTIES PREFIX "")
 endif()
 
-add_dependencies(lubancode_tests hello_plugin_fixture bad_version_plugin)
+if(_need_plugins_fixture)
+  add_dependencies(lubancode_tests hello_plugin_fixture bad_version_plugin)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_TEST_PLUGIN_DIR="$<TARGET_FILE_DIR:hello_plugin_fixture>")
 
@@ -144,15 +192,32 @@ target_compile_definitions(lubancode_tests PRIVATE
 #    stdout/stderr/退出码(坏 JSON、2 MiB 大帧、拒退、stderr 洪水、再生
 #    孩子……),BundledRipgrepRunner 经 exe_override 起它——真 rg 不肯
 #    配合的路径全靠它。不依赖任何仓库头,独立编。
-add_executable(fake_ripgrep support/fake_ripgrep.cpp)
-add_executable(memory_worker_fixture support/memory_worker_fixture.cpp)
+_lubancode_domain_selected(_need_fake_rg unit/tools integration/tools integration/ptc)
+if(NOT _need_fake_rg)
+  set(_fake_rg_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_fake_rg_exclude "")
+endif()
+add_executable(fake_ripgrep ${_fake_rg_exclude} support/fake_ripgrep.cpp)
+
+_lubancode_domain_selected(_need_memory_fixtures unit/memory integration/memory)
+if(NOT _need_memory_fixtures)
+  set(_memory_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_memory_exclude "")
+endif()
+add_executable(memory_worker_fixture ${_memory_exclude} support/memory_worker_fixture.cpp)
 target_link_libraries(memory_worker_fixture PRIVATE lubancode_core)
 target_compile_features(memory_worker_fixture PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests memory_worker_fixture)
+if(_need_memory_fixtures)
+  add_dependencies(lubancode_tests memory_worker_fixture)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_MEMORY_WORKER_EXE="$<TARGET_FILE:memory_worker_fixture>")
 target_compile_features(fake_ripgrep PRIVATE cxx_std_20)
-add_dependencies(lubancode_tests fake_ripgrep)
+if(_need_fake_rg)
+  add_dependencies(lubancode_tests fake_ripgrep)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_FAKE_RG_EXE="$<TARGET_FILE:fake_ripgrep>")
 
@@ -161,10 +226,18 @@ target_compile_definitions(lubancode_tests PRIVATE
 # 同一份 GatewayLock::TryAcquire。tests/unit/gateway 的竞争册经
 # platform::RunProcess 起它,按事件流时间戳对账"至多一只持锁"——不拿
 # 同进程顺序单测冒充双进程互斥(总装单 §三/§十一"两个 Gateway 同时启动")。
-add_executable(gateway_lock_racer support/gateway_lock_racer.cpp)
+_lubancode_domain_selected(_need_gateway_racer unit/gateway integration/gateway)
+if(NOT _need_gateway_racer)
+  set(_gateway_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_gateway_exclude "")
+endif()
+add_executable(gateway_lock_racer ${_gateway_exclude} support/gateway_lock_racer.cpp)
 target_link_libraries(gateway_lock_racer PRIVATE lubancode_core)
 target_compile_features(gateway_lock_racer PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests gateway_lock_racer)
+if(_need_gateway_racer)
+  add_dependencies(lubancode_tests gateway_lock_racer)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_GATEWAY_RACER_EXE="$<TARGET_FILE:gateway_lock_racer>")
 
@@ -173,10 +246,12 @@ target_compile_definitions(lubancode_tests PRIVATE
 # 不放锁),跑生产同一份 memory::OwnerLock::TryAcquire。tests/unit/memory
 # 的锁合同册经 platform::RunProcessBackground 起它,按 ready/release 文件
 # 屏障控制交错(照 gateway_lock_racer 的册写法)。
-add_executable(memory_lock_racer support/memory_lock_racer.cpp)
+add_executable(memory_lock_racer ${_memory_exclude} support/memory_lock_racer.cpp)
 target_link_libraries(memory_lock_racer PRIVATE lubancode_core)
 target_compile_features(memory_lock_racer PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests memory_lock_racer)
+if(_need_memory_fixtures)
+  add_dependencies(lubancode_tests memory_lock_racer)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_MEMORY_LOCK_RACER_EXE="$<TARGET_FILE:memory_lock_racer>")
 
@@ -186,10 +261,18 @@ target_compile_definitions(lubancode_tests PRIVATE
 # 与测试进程真并发开房(register)。tests/integration/workspace 的竞争册经
 # platform::RunProcessBackground 起它,按 ready/release/go 文件屏障控制交错
 # (照 memory_lock_racer 的册写法)。
-add_executable(workspace_manifest_racer support/workspace_manifest_racer.cpp)
+_lubancode_domain_selected(_need_workspace_racer unit/workspace integration/workspace)
+if(NOT _need_workspace_racer)
+  set(_workspace_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_workspace_exclude "")
+endif()
+add_executable(workspace_manifest_racer ${_workspace_exclude} support/workspace_manifest_racer.cpp)
 target_link_libraries(workspace_manifest_racer PRIVATE lubancode_core)
 target_compile_features(workspace_manifest_racer PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests workspace_manifest_racer)
+if(_need_workspace_racer)
+  add_dependencies(lubancode_tests workspace_manifest_racer)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_WORKSPACE_RACER_EXE="$<TARGET_FILE:workspace_manifest_racer>")
 
@@ -198,10 +281,18 @@ target_compile_definitions(lubancode_tests PRIVATE
 # 同一份 InstallRootLock::TryAcquire。tests/integration/updater 的竞争册经
 # platform::RunProcess 起它,按事件流时间戳对账"至多一只持锁"——不拿
 # 同进程顺序单测冒充双进程互斥(照 gateway_lock_racer 的册写法)。
-add_executable(updater_lock_racer support/updater_lock_racer.cpp)
+_lubancode_domain_selected(_need_updater_fixtures unit/updater integration/updater)
+if(NOT _need_updater_fixtures)
+  set(_updater_exclude EXCLUDE_FROM_ALL)
+else()
+  set(_updater_exclude "")
+endif()
+add_executable(updater_lock_racer ${_updater_exclude} support/updater_lock_racer.cpp)
 target_link_libraries(updater_lock_racer PRIVATE lubancode_core)
 target_compile_features(updater_lock_racer PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests updater_lock_racer)
+if(_need_updater_fixtures)
+  add_dependencies(lubancode_tests updater_lock_racer)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_UPDATER_RACER_EXE="$<TARGET_FILE:updater_lock_racer>")
 
@@ -210,9 +301,11 @@ target_compile_definitions(lubancode_tests PRIVATE
 # 环境变量 LUBANCODE_PROBE_STUB_VERSION 注入(测试册设好再跑引擎,探针子
 # 进程继承)。引擎册的坏包/端到端矩阵用它充当包内 EXE;真 EXE 探针另有
 # 专测,直接用 LUBANCODE_BINARY_DIR 的主程序。
-add_executable(updater_probe_stub support/updater_probe_stub.cpp)
+add_executable(updater_probe_stub ${_updater_exclude} support/updater_probe_stub.cpp)
 target_compile_features(updater_probe_stub PRIVATE cxx_std_23)
-add_dependencies(lubancode_tests updater_probe_stub)
+if(_need_updater_fixtures)
+  add_dependencies(lubancode_tests updater_probe_stub)
+endif()
 target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_UPDATER_PROBE_STUB_EXE="$<TARGET_FILE:updater_probe_stub>")
 

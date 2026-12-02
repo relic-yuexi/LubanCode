@@ -58,6 +58,11 @@ jobs:
       - name: Install Rust (stable, msvc)
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "examples/shells/tauri -> target"
+
       - name: Build NSIS installer
         shell: bash
         run: |
@@ -103,8 +108,14 @@ jobs:
         shell: bash
         run: node scripts/tests/app_shell_smoke.js
 
-      # 仓库无 gradle wrapper:runner 的 JDK 17 + Android SDK(SDK 34)
-      # 镜像自带,这里只钉 gradle 版本。AGP 在 settings.gradle.kts 钉。
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # 仓库无 gradle wrapper:runner 自带 Android SDK(SDK 34),显式钉 JDK 17
+      # (规避新 runner 默认 JDK 25 的 class file version 69 与 Gradle 8.9 不兼容)。
       - name: Set up Gradle (pinned)
         uses: gradle/actions/setup-gradle@v4
         with:
