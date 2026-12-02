@@ -182,8 +182,9 @@ std::size_t SteeringQueue::size() const {
 
 std::size_t SteeringQueue::editable_size() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return static_cast<std::size_t>(
-        std::count_if(items_.begin(), items_.end(), [](const QueuedMessage& item) { return !item.edit_open; }));
+    return static_cast<std::size_t>(std::count_if(items_.begin(), items_.end(), [](const QueuedMessage& item) {
+        return !item.edit_open && item.state != QueueItemState::Claimed;
+    }));
 }
 
 std::vector<QueuedMessage> SteeringQueue::TakeDeliverable(MessageTarget target) {
@@ -286,8 +287,11 @@ bool SteeringQueue::HasDeliverable(MessageTarget target) const {
 
 bool SteeringQueue::HasAnyDeliverable() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return std::any_of(items_.begin(), items_.end(),
-                       [](const QueuedMessage& item) { return IsQueuedItemAutoDeliverable(item); });
+    return std::any_of(items_.begin(), items_.end(), [](const QueuedMessage& item) {
+        // Esc"打断并立即送"与空闲编辑提交只看真正排队待送(Queued)的条目;
+        // 已被会话泵取走正在执行当前轮的 Claimed 条目本身就是正被打断的那一轮,不算待送后继。
+        return item.state == QueueItemState::Queued && IsQueuedItemAutoDeliverable(item);
+    });
 }
 
 std::vector<QueuedMessage> SteeringQueue::ClaimDeliverable(MessageTarget target) {

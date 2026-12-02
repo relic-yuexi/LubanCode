@@ -734,7 +734,16 @@ void RedrawStreamFooterLocked() {
     const MessageTarget queue_page_target = dock_viewed_task_id == 0
                                                 ? MessageTarget::Main()
                                                 : MessageTarget::Agent(dock_viewed_task_id);
-    const std::vector<QueuedMessage> steering_snapshot = steering.Snapshot();
+    const std::vector<QueuedMessage> raw_snapshot = steering.Snapshot();
+    std::vector<QueuedMessage> steering_snapshot;
+    steering_snapshot.reserve(raw_snapshot.size());
+    for (const QueuedMessage& item : raw_snapshot) {
+        // 已被会话泵取走并正在执行当前轮的 Claimed 条目已在上屏回显("> ..."),
+        // 流式底栏只展示仍在等待后续投递的条目,避免用户误以为当前轮消息尚未发出而再按 Esc。
+        if (item.state != QueueItemState::Claimed) {
+            steering_snapshot.push_back(item);
+        }
+    }
     const std::vector<QueuedMessage> steering_page =
         FilterQueueByTarget(steering_snapshot, queue_page_target);
     QueueViewOptions queue_view;

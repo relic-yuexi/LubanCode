@@ -1208,7 +1208,13 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     if (cancelled_out != nullptr) {
         *cancelled_out = turn_result.cancelled;
     }
-    if (turn_result.cancelled && !SessionSteeringQueue().immediate_delivery_requested()) {
+    const bool immediate_requested = SessionSteeringQueue().immediate_delivery_requested();
+    if (immediate_requested) {
+        // 本轮已收口(无论是被"Esc 打断并立即送"中断,还是恰在按下 Esc 的毫秒间隙自然完成):
+        // 消费掉本次立即送标志,避免下一轮流式期间队列标题一直卡在"正在打断并送达"或跨轮污染。
+        SessionSteeringQueue().ClearImmediateDelivery();
+    }
+    if (turn_result.cancelled && !immediate_requested) {
         const std::vector<lubancode::cli::QueueId> held =
             SessionSteeringQueue().HoldUnconsumedOnCancel("previous_turn_cancelled");
         if (!held.empty()) {
