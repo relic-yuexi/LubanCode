@@ -279,3 +279,43 @@ TEST_CASE("子代理目标:claim/commit 状态机与 main 互不串账") {
     CHECK(queue.MarkCommitted({for_agent[0].id}) == 1);
     CHECK(queue.size() == 1);
 }
+
+TEST_CASE("Esc 打断并立即送:多条排队消息不被暂停或丢弃,Claimed 在途不误判为待送/可编辑") {
+    SteeringQueue queue;
+    const cli::QueueId id1 = queue.Enqueue(MessageTarget::Main(), "第一条立即插入");
+    const cli::QueueId id2 = queue.Enqueue(MessageTarget::Main(), "第二条立即插入");
+    REQUIRE(queue.HasAnyDeliverable());
+    CHECK(queue.editable_size() == 2);
+
+    // 用户按 Esc:翻开 immediate_delivery_requested,打断收口后消费该标志且不调 HoldUnconsumedOnCancel。
+    queue.RequestImmediateDelivery();
+    CHECK(queue.immediate_delivery_requested());
+    queue.ClearImmediateDelivery();
+    CHECK_FALSE(queue.immediate_delivery_requested());
+
+    // 会话泵取走第一条进入新回合:id1 处于 Claimed,id2 仍处于 Queued。
+    auto first = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(first.has_value());
+    CHECK(first->id == id1);
+    // id2 仍在等待,因此可编辑数为 1,且本轮若再按 Esc 仍有待送后继(HasAnyDeliverable=true)。
+    CHECK(queue.editable_size() == 1);
+    CHECK(queue.HasAnyDeliverable());
+    CHECK(queue.HasDeliverable(MessageTarget::Main()));
+
+    CHECK(queue.MarkCommittedOne(id1));
+
+    // 会话泵继续取走最后一条 id2:此时队内仅剩 Claimed 的 id2(即当前正在跑的那一轮本身)。
+    auto second = queue.ClaimFirstAutoSendable(MessageTarget::Main());
+    REQUIRE(second.has_value());
+    CHECK(second->id == id2);
+    CHECK(queue.editable_size() == 0);
+    CHECK_FALSE(queue.BeginEditLatest().has_value());
+    // 关键回归:仅剩当前轮自身 Claimed 条目时,HasAnyDeliverable 为假(再按 Esc 只打断当前轮,不误翻立即送),
+    // 而目标忙碌判定 HasDeliverable(Main) 在销账前保持为真。
+    CHECK_FALSE(queue.HasAnyDeliverable());
+    CHECK(queue.HasDeliverable(MessageTarget::Main()));
+
+    CHECK(queue.MarkCommittedOne(id2));
+    CHECK(queue.empty());
+    CHECK_FALSE(queue.HasDeliverable(MessageTarget::Main()));
+}

@@ -195,8 +195,8 @@ public:
     std::vector<QueuedMessage> Snapshot() const;
     bool empty() const;
     std::size_t size() const;
-    // 可取回编辑的条目数(Queued/TargetGone/Failed 都算;投递冻结中的不算
-    // ——它已经有一只编辑事务开着)。
+    // 可取回编辑的条目数(Queued/TargetGone/Failed 都算;编辑冻结中或已被会话泵
+    // Claimed 正在送达的条目不算,与 BeginEditLatest 口径严格一致)。
     std::size_t editable_size() const;
 
     // ---- 投递 ----

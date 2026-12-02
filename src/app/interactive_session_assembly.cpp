@@ -1156,6 +1156,12 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
             if (std::optional<lubancode::api::Message> notice = TakePendingDirectoryNoticeAsMessage()) {
                 return notice;
             }
+            // 用户已按"Esc 打断并立即送"(监听线程先置 immediate 再置 cancel_flag):
+            // 当前轮即将中止收场,绝对不能在收场前的微秒竞态里把排队消息抢进垂死轮并
+            // MarkCommitted 销账,统一留给打断收尾后的主循环会话泵送出。
+            if (SessionSteeringQueue().immediate_delivery_requested()) {
+                return std::nullopt;
+            }
             // 问题二(忙碌期排队的 /context 被当普通消息送模型):取件口
             // 在队列层对 slash 条目让路——这里取到的只有普通文字,slash 留在
             // 队列,由轮末会话泵(主循环取件 → ProcessLine)

@@ -1320,6 +1320,45 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
     // 或者用户 ESC/Ctrl+C(cancel)收场,不靠这里的硬闸。profile_.max_steps_per_turn > 0
     // 时才是"到点就停"的老行为。
     for (int step_index = 0; profile_.max_steps_per_turn <= 0 || step_index < profile_.max_steps_per_turn; ++step_index) {
+        // 步顶取消闸(step_index > 0):上一批工具结果已在上一轮末尾完整入史配对;
+        // 若用户在批次收口或即将跨步时按下 Esc("打断并立即送"或单纯取消),必须在
+        // 拉取 inbox 前立即收场,否则会把排队消息提前注入并销账进一个即将被取消的
+        // 请求,导致排队消息随取消轮一起消失。step_index==0 的首轮 user 消息刚入史,
+        // 仍走下方请求恢复环统一补 "[用户按 ESC 打断了这条回答]" 保配对。
+        if (step_index > 0 && cancel != nullptr && cancel->load()) {
+            RunOutcome outcome{true, false, false, last_stop_reason, steps_used};
+            outcome.output_budget = budget_report;
+            return outcome;
+        }
+
+        // 成本硬线(真机实测 P2-6):时间/token 两根在步顶查——步数那根由
+        // 循环条件执法。放在 inbox 与 delivery_planner 之前:本步不发模型请求,
+        // 绝不提前消费排队消息或异步投递。
+        if (profile_.max_wall_secs > 0 || profile_.max_total_tokens > 0) {
+            const std::int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - run_started)
+                                                .count();
+            const bool over_wall = max_wall_ms > 0 && elapsed_ms >= max_wall_ms;
+            const bool over_tokens = profile_.max_total_tokens > 0 && tokens_seen >= profile_.max_total_tokens;
+            if (over_wall || over_tokens) {
+                RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
+                outcome.hit_time_budget = over_wall;
+                outcome.hit_token_budget = over_tokens;
+                outcome.output_budget = budget_report;
+                return outcome;
+            }
+        }
+        // 整场墙钟预算(one-shot 墙钟预算单):剩余不足保留余量(20 秒)就不
+        // 再发新请求——一发出去多半等不到回话就被评测侧杀进程,Close 与
+        // --output 导出全落空。按时间成本线同款收场(hit_time_budget →
+        // budget_exhausted 分型),history 里到此为止的来回照常交账。
+        if (wiring.wall_budget != nullptr && wiring.wall_budget->ShouldStopRequests()) {
+            RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
+            outcome.hit_time_budget = true;
+            outcome.output_budget = budget_report;
+            return outcome;
+        }
+
         // 回合视觉收束:step 边界。请求还没发,先报"这一拍开始了"——
         // 界面(工具批次分组)凭它知道上一批已换拍。没设回调零影响。
         if (wiring.events != nullptr) {
@@ -1347,34 +1386,6 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             for (api::Message& delivery : wiring.delivery_planner->SelectForRequestBoundary()) {
                 context_.PushMessage(std::move(delivery));
             }
-        }
-
-        // 成本硬线(真机实测 P2-6):时间/token 两根在步顶查——步数那根由
-        // 循环条件执法。断线即收场:不是错误,history 里留着到限为止的全部
-        // 来回,部分结果由调用方按 budget_exhausted 带走,缘由写明哪根线断。
-        if (profile_.max_wall_secs > 0 || profile_.max_total_tokens > 0) {
-            const std::int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                std::chrono::steady_clock::now() - run_started)
-                                                .count();
-            const bool over_wall = max_wall_ms > 0 && elapsed_ms >= max_wall_ms;
-            const bool over_tokens = profile_.max_total_tokens > 0 && tokens_seen >= profile_.max_total_tokens;
-            if (over_wall || over_tokens) {
-                RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
-                outcome.hit_time_budget = over_wall;
-                outcome.hit_token_budget = over_tokens;
-                outcome.output_budget = budget_report;
-                return outcome;
-            }
-        }
-        // 整场墙钟预算(one-shot 墙钟预算单):剩余不足保留余量(20 秒)就不
-        // 再发新请求——一发出去多半等不到回话就被评测侧杀进程,Close 与
-        // --output 导出全落空。按时间成本线同款收场(hit_time_budget →
-        // budget_exhausted 分型),history 里到此为止的来回照常交账。
-        if (wiring.wall_budget != nullptr && wiring.wall_budget->ShouldStopRequests()) {
-            RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
-            outcome.hit_time_budget = true;
-            outcome.output_budget = budget_report;
-            return outcome;
         }
 
         // Soul 会话冻结单 P0(§5.1 锁定边界):首个请求准备一开始就把
@@ -3215,8 +3226,10 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             return std::unexpected("新工具结果整批预算未通过；结果已交持久化，不重跑、不发超限请求: " +
                                    batch_capacity_error);
         }
-        if (interrupted) {
-            return RunOutcome{true, false, false, last_stop_reason, steps_used};
+        if (interrupted || (cancel != nullptr && cancel->load())) {
+            RunOutcome outcome{true, false, false, last_stop_reason, steps_used};
+            outcome.output_budget = budget_report;
+            return outcome;
         }
     }
 

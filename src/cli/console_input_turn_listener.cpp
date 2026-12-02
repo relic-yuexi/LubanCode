@@ -603,6 +603,12 @@ void TurnInputListener::ThreadMain() {
         }
 
         if (key->kind == PK::Esc) {
+            // 本轮已发起打断正在收尾:吸收收尾窗口内的连按 Esc,既避免重复打印
+            // "[已打断]",也防止多余按键残留在输入缓冲里把紧接着由会话泵自动送出的
+            // 下一轮排队消息误打断。
+            if (cancel_flag_.load(std::memory_order_acquire)) {
+                continue;
+            }
             // Esc 逐层退(规格四):队列编辑态先取消编辑;面板层再依次退两段
             // 确认/详情/代理焦点;三者都没有,这一下才打断当前流式响应——
             // 不可第一下便掐掉整轮。
@@ -672,6 +678,9 @@ void TurnInputListener::ThreadMain() {
                 steering.CancelEdit(*edit);
                 close_edit_clear();
                 refresh_footer();
+                continue;
+            }
+            if (cancel_flag_.load(std::memory_order_acquire)) {
                 continue;
             }
             if (steering.HasAnyDeliverable()) {
@@ -924,6 +933,14 @@ void TurnInputListener::ThreadMain() {
         if (const std::optional<KeyEvent> mapped = MapKey(*key); mapped.has_value()) {
             delete_armed = false;
             editor.HandleKey(*mapped);
+            if (!editor.CurrentRenderState().line.empty() && StreamFooterEnabled()) {
+                const std::vector<int> ids = panel_ids_now();
+                if (!ids.empty() && PanelSessionSlot().SnapshotFor(ids).viewed_task_id == 0) {
+                    // 与空闲 composer 同口径:在 main 页敲了正文即离开面板焦点,
+                    // 避免排队提交后按"Esc 打断并立即送"被残留面板焦点吞掉。
+                    PanelSessionSlot().Reset();
+                }
+            }
             refresh_footer();
         }
     }
