@@ -124,6 +124,19 @@ jobs:
           make install_sw >/dev/null
           ls /opt/openssl-static/lib/libssl.a /opt/openssl-static/lib/libcrypto.a
 
+      - name: Prestage curl source with retry (if not cached)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CURL_TAG="curl-8_10_1"
+          if [ ! -f "build/_vendor/curl-${CURL_TAG}/CMakeLists.txt" ]; then
+            mkdir -p build/_vendor
+            curl -fsSL --retry 5 --retry-all-errors \
+              -o build/_vendor/curl.tar.gz \
+              "https://github.com/curl/curl/archive/refs/tags/${CURL_TAG}.tar.gz"
+            tar xzf build/_vendor/curl.tar.gz -C build/_vendor
+          fi
+
       - name: Configure
         shell: bash
         run: |
@@ -176,13 +189,15 @@ jobs:
           CXX: ${{ env.CXX }}
 
       - name: Build
+        id: build
         shell: bash
         run: |
           set -e
           if [ "${{ matrix.name }}" = "windows-x64" ]; then
-            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancode --parallel
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancode -j "${NUMBER_OF_PROCESSORS:-4}"
           else
-            cmake --build build --config Release --target lubancode --parallel
+            JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+            cmake --build build --config Release --target lubancode -j "$JOBS"
           fi
 
       - name: Stop sccache and show stats
@@ -191,7 +206,7 @@ jobs:
         run: '"$SCCACHE_BIN" --stop-server || true'
 
       - name: Save sccache
-        if: always()
+        if: always() && steps.build.outcome != 'skipped'
         uses: actions/cache/save@v4
         with:
           path: .cache/sccache
