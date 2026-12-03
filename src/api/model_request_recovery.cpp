@@ -268,6 +268,7 @@ std::expected<void, Error> RunRequestWithRecovery(const AttemptSender& send_once
         attempt.saw_stream_event = false;
         attempt.saw_headers = false;
         attempt.error_code.clear();
+        attempt.backoff_ms = std::chrono::milliseconds{0};
         emit(RequestAttemptPhase::Started);
         auto result = send_once(attempt);
         if (result.has_value()) {
@@ -289,8 +290,9 @@ std::expected<void, Error> RunRequestWithRecovery(const AttemptSender& send_once
             emit(RequestAttemptPhase::Exhausted);
             return result;
         }
-        emit(RequestAttemptPhase::Retrying);
         const auto wait = BackoffMsForAttempt(attempt.attempt);
+        attempt.backoff_ms = wait;
+        emit(RequestAttemptPhase::Retrying);
         const bool waited = hooks.wait_backoff ? hooks.wait_backoff(wait, cancel)
                                                 : runtime::WaitBackoffCancellable(wait, cancel);
         if (!waited) {

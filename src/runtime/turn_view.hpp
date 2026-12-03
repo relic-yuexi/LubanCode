@@ -89,6 +89,7 @@ struct TurnMetrics {
     std::int64_t wall_duration_ms = 0;    // 整轮墙钟(模型+工具+审批+重试)
     std::int64_t approval_wait_ms = 0;    // 审批等待单记(详细态可写)
     int request_count = 0;                // 本轮模型请求数
+    int retry_count = 0;                  // 本轮模型请求自动重试累计次数
     int tool_count = 0;                   // 本轮工具调用数
     int failed_tool_count = 0;            // 失败(含拒绝/拦下)的工具数
     std::int64_t input_tokens = 0;        // 含 cache_read/creation(完整输入)

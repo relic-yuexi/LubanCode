@@ -595,10 +595,14 @@ HeadlessExecutor::Result HeadlessExecutor::RunTurnOnService(
     if (progress) {
         wiring.on_request_attempt = [progress](const api::ModelRequestAttempt& attempt,
                                               api::RequestAttemptPhase phase) {
-            if (phase == api::RequestAttemptPhase::Retrying || phase == api::RequestAttemptPhase::Exhausted)
-                progress->Note(std::string(phase == api::RequestAttemptPhase::Retrying ? "请求重试" : "请求失败") +
-                    " attempt=" + std::to_string(attempt.attempt) + " code=" +
-                    HeadlessProgressReporter::Preview(attempt.error_code));
+            if (phase == api::RequestAttemptPhase::Retrying) {
+                progress->Note("请求重试 " + std::to_string(attempt.attempt) + "/" +
+                               std::to_string(api::kMaxRequestRetries) + " code=" +
+                               HeadlessProgressReporter::Preview(attempt.error_code));
+            } else if (phase == api::RequestAttemptPhase::Exhausted) {
+                progress->Note("请求失败 attempt=" + std::to_string(attempt.attempt) + " code=" +
+                               HeadlessProgressReporter::Preview(attempt.error_code));
+            }
         };
     }
     // 工具 artifact 落位与 one_shot 同款:会话档内容寻址,随账本持久。

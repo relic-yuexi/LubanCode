@@ -852,6 +852,13 @@ std::string FormatApprovalWaitNote(std::int64_t approval_wait_ms) {
     return " · waited " + FormatTurnDuration(approval_wait_ms) + " for approval";
 }
 
+std::string FormatRetryNote(int retry_count) {
+    if (retry_count <= 0) {
+        return std::string();
+    }
+    return trf("footer.retry_note", retry_count);
+}
+
 namespace format {
 
 std::string AlignLeft(std::string_view text, int width) {

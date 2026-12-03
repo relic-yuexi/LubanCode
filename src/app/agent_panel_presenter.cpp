@@ -74,9 +74,9 @@ std::string SupervisionSegment(const agent::AgentProgressClock& progress,
     }
     std::vector<std::string> parts;
     if (progress.health == H::Recovering) {
-        // 显示的是自动重试次数,因此上限是总尝试数减去首发。
+        // 显示的是自动重试次数,上限即 kMaxRequestRetries。
         parts.push_back(trf("agent_supervision.recovering", progress.retry_count,
-                            api::kMaxRequestAttempts - 1));
+                            api::kMaxRequestRetries));
     } else if (progress.health == H::Degraded) {
         parts.push_back(tr("agent_supervision.degraded"));
     }

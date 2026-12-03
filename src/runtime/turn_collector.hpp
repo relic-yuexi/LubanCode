@@ -260,6 +260,9 @@ public:
     // 紧凑态只写总耗时,token 只进详细态)。
     void OnUsage(const api::UsageReport& report) {
         ++view_.metrics.request_count;
+        if (report.attempts > 1) {
+            view_.metrics.retry_count += report.attempts - 1;
+        }
         view_.metrics.input_tokens += report.usage.input_tokens;
         view_.metrics.cache_read_tokens += report.usage.cache_read_tokens;
         view_.metrics.cache_creation_tokens += report.usage.cache_creation_tokens;
@@ -269,14 +272,19 @@ public:
 
     // 轮收口:终态唯一。wall_duration 由调用方按 steady 钟算好递进来
     //(起点是用户输入交账那一刻,不是 collector 构造那一刻);approval_wait
-    // 由 TurnActivityState 的累计账递进来。
-    void FinishTurn(TurnItemViewState status, std::int64_t wall_duration_ms, std::int64_t approval_wait_ms) {
+    // 由 TurnActivityState 的累计账递进来;retry_count 兜底补足未发
+    // OnUsage 的失败/打断轮重试账。
+    void FinishTurn(TurnItemViewState status, std::int64_t wall_duration_ms, std::int64_t approval_wait_ms,
+                    int retry_count = -1) {
         CloseTextItems();
         view_.status = status;
         view_.finished = true;
         view_.ended_at_ms = NowMs();
         view_.metrics.wall_duration_ms = wall_duration_ms;
         view_.metrics.approval_wait_ms = approval_wait_ms;
+        if (retry_count >= 0 && retry_count > view_.metrics.retry_count) {
+            view_.metrics.retry_count = retry_count;
+        }
     }
 
     TurnItemView* FindItem(const std::string& item_id) {

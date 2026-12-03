@@ -97,6 +97,7 @@ struct StreamFooterState {
     //(正常聊天 turn 不再由 SpinnerBackend 掌活动条;/compact 等单次后台
     // 活照旧走 Spinner)。
     bool turn_working = false;
+    std::string turn_base_label;            // turn 起跑时的基准标签(改宽清扫兼认它)
     std::int64_t turn_started_at_ms = 0;   // turn 起点(epoch ms);秒数从这里算,不归零
     bool turn_interrupt_requested = false; // ESC 已置 cancel:文案换 Stopping...
     int row = -1;             // 整块 footer 顶行,-1 = 没画
@@ -310,10 +311,11 @@ std::function<void(int)>& StreamScreenScrollHookSlot() {
 void SweepStaleWorkingRowsLocked(const StreamFooterState& f, const platform::ScreenInfo& info) {
     const std::string label =
         f.turn_working && f.turn_interrupt_requested ? tr("spinner.stopping") : f.working_label;
-    if (label.empty()) {
+    if (label.empty() && f.turn_base_label.empty()) {
         return;
     }
-    const std::string prefix = "• " + label;
+    const std::string prefix = label.empty() ? std::string() : "• " + label;
+    const std::string base_prefix = f.turn_base_label.empty() ? std::string() : "• " + f.turn_base_label;
     const int viewport_height = info.viewport_height > 0 ? info.viewport_height : info.height;
     const int top = (std::max)(0, info.viewport_y);
     const int bottom = (std::min)(info.height, top + viewport_height);
@@ -322,7 +324,8 @@ void SweepStaleWorkingRowsLocked(const StreamFooterState& f, const platform::Scr
         if (!row.has_value()) {
             break;  // 读不了屏:退化为模型路,别硬扫
         }
-        if (row->rfind(prefix, 0) == 0) {
+        if ((!prefix.empty() && row->rfind(prefix, 0) == 0) ||
+            (!base_prefix.empty() && row->rfind(base_prefix, 0) == 0)) {
             platform::ClearRowHardFrom(0, y, info.width);
         }
     }
@@ -1099,6 +1102,7 @@ void EndStreamFooter() {
     // turn 活动条随 footer 一并收(这条路只在轮收口后走;正常路径由
     // EndTurnActivity 先熄,这里兜异常退场的底,不留幽灵 Working)。
     f.turn_working = false;
+    f.turn_base_label.clear();
     f.turn_started_at_ms = 0;
     f.turn_interrupt_requested = false;
     f.suspend_depth = 0;
@@ -1180,6 +1184,7 @@ void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms) {
         return;
     }
     f.turn_working = true;
+    f.turn_base_label = label;
     f.turn_started_at_ms = started_at_ms;
     f.turn_interrupt_requested = false;
     f.working = true;
@@ -1189,6 +1194,25 @@ void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms) {
     f.activity_beat = 0;
     f.working_highlight = SweepHighlightLocked(f);
     RedrawStreamFooterLocked();
+}
+
+void SetTurnActivityLabel(const std::string& label) {
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    StreamFooterState& f = FooterSlot();
+    if (!f.enabled || !f.turn_working) {
+        return;
+    }
+    if (f.working_label == label) {
+        return;
+    }
+    f.working_label = label;
+    f.working_highlight = SweepHighlightLocked(f);
+    RedrawStreamFooterLocked();
+}
+
+std::string TurnActivityLabelForTest() {
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    return FooterSlot().working_label;
 }
 
 void UpdateTurnActivityElapsed(std::int64_t elapsed_seconds) {
@@ -1237,6 +1261,7 @@ long long EndTurnActivity() {
     }
     const long long final_seconds = f.working_seconds;
     f.turn_working = false;
+    f.turn_base_label.clear();
     f.turn_started_at_ms = 0;
     f.turn_interrupt_requested = false;
     f.working = false;

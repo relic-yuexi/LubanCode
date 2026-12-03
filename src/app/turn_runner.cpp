@@ -95,11 +95,12 @@ void PrintDivider(const lubancode::cli::Theme& theme, bool is_console) {
 // 这是回合的时间账,automation 的 stdout 契约里该有它;开头那条裸分界线
 // 沿老规矩只在真控制台打,两者口径不同(那条是装饰,这条是账)。
 void PrintTurnFooter(const lubancode::cli::Theme& theme, bool is_console, std::int64_t wall_ms,
-                     lubancode::cli::TurnFooterTone tone) {
+                     lubancode::cli::TurnFooterTone tone, int retry_count) {
     const bool plain = theme.reset.empty() || !is_console;
     const std::optional<int> width = lubancode::cli::DetectConsoleWidth();
     const int detected = width.value_or(80);
-    const std::string text = lubancode::cli::FormatTurnFooterText(wall_ms, tone);
+    const std::string text =
+        lubancode::cli::FormatTurnFooterText(wall_ms, tone) + lubancode::cli::FormatRetryNote(retry_count);
     const std::string line = lubancode::cli::BuildTurnFooterLine(text, detected, plain);
     if (line.empty()) {
         return;
@@ -117,6 +118,31 @@ void PrintTurnFooter(const lubancode::cli::Theme& theme, bool is_console, std::i
     }
     TermOut() << theme.stats << line << theme.reset << "\n";
     TermOut().flush();
+}
+
+std::string FormatRequestRetryActivityLabel(const lubancode::api::ModelRequestAttempt& attempt,
+                                            lubancode::api::RequestAttemptPhase phase) {
+    using Phase = lubancode::api::RequestAttemptPhase;
+    switch (phase) {
+        case Phase::Retrying: {
+            const long long backoff_secs = (attempt.backoff_ms.count() + 999) / 1000;
+            if (!attempt.error_code.empty()) {
+                return trf("spinner.retrying_backoff", attempt.attempt, lubancode::api::kMaxRequestRetries,
+                           backoff_secs, attempt.error_code);
+            }
+            return trf("spinner.retrying_backoff_plain", attempt.attempt, lubancode::api::kMaxRequestRetries,
+                       backoff_secs);
+        }
+        case Phase::Started:
+            if (attempt.attempt > 1) {
+                return trf("spinner.retrying", attempt.attempt - 1, lubancode::api::kMaxRequestRetries);
+            }
+            return tr("spinner.thinking");
+        case Phase::Succeeded:
+        case Phase::Exhausted:
+            return tr("spinner.thinking");
+    }
+    return tr("spinner.thinking");
 }
 
 // 鲁班图标:启动、/clear 后各打一次,纯装饰,不承载信息(信息在紧跟着的
@@ -1204,6 +1230,27 @@ RunTurnResult RunTurn(TurnContext ctx) {
                 std::chrono::system_clock::now().time_since_epoch())
                 .count());
     }
+    std::atomic<int> turn_retry_count{0};
+    wiring.on_request_attempt = [&turn_retry_count, silent](const lubancode::api::ModelRequestAttempt& attempt,
+                                                            lubancode::api::RequestAttemptPhase phase) {
+        const bool activity_active = lubancode::cli::TurnActivityActive();
+        if (phase == lubancode::api::RequestAttemptPhase::Retrying) {
+            turn_retry_count.fetch_add(1, std::memory_order_relaxed);
+            if (!activity_active && !silent) {
+                const long long backoff_secs = (attempt.backoff_ms.count() + 999) / 1000;
+                const std::string code = attempt.error_code.empty() ? std::string("unknown") : attempt.error_code;
+                std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+                TermErr() << lubancode::cli::trf("spinner.retry_stderr", attempt.attempt,
+                                                 lubancode::api::kMaxRequestRetries, code, backoff_secs)
+                          << "\n";
+                TermErr().flush();
+            }
+        }
+        if (activity_active) {
+            const std::string label = FormatRequestRetryActivityLabel(attempt, phase);
+            lubancode::cli::PostUiCommand([label] { lubancode::cli::SetTurnActivityLabel(label); });
+        }
+    };
 
     // 0.21.x 流式脚注:流式期间在正文下方常驻一行"⎋ 打断 · 键入并回车 排队
     // 下一条",让用户看见能 ESC 打断、能键入排队(回归前屏上啥都没有)。只在
@@ -1427,10 +1474,12 @@ RunTurnResult RunTurn(TurnContext ctx) {
             case lubancode::cli::TurnFooterTone::Worked:
                 break;
         }
+        const int total_retries =
+            (std::max)(turn_retry_count.load(std::memory_order_relaxed), usage_stats.retry_count());
         // 收口对账(P1):FinishTurn 与会话存档一笔进登记簿的锁(修订号
         // 随收口 +1),终账钉进 ledge——切回 main 的重铺吃这份终账。
         const auto finish_view = [&] {
-            view_collector.FinishTurn(view_status, wall_ms, /*approval_wait=*/0);
+            view_collector.FinishTurn(view_status, wall_ms, /*approval_wait=*/0, total_retries);
             if (turn_view_out != nullptr) {
                 *turn_view_out = view_collector.view();  // 会话层存档:Crtl+L/resume 重放用
             }
@@ -1444,7 +1493,7 @@ RunTurnResult RunTurn(TurnContext ctx) {
         // 静默档(查看态回流)不落:屏幕此刻归用户正看的查看帧;非静默但
         // 当前页不是 main 同样不落(P1 收口 chrome 按页让路)。
         if (main_chrome_visible()) {
-            PrintTurnFooter(theme, is_console, wall_ms, tone);
+            PrintTurnFooter(theme, is_console, wall_ms, tone, total_retries);
         }
     };
 

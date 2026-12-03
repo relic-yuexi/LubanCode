@@ -82,7 +82,11 @@ void PrintDivider(const lubancode::cli::Theme& theme, bool is_console);
 // 每个用户 turn 恰一枚;tone 三档(Worked/Stopped/Failed)对应完成/打断/
 // 失败;wall_ms 是整轮墙钟(steady_clock 差,毫秒)。窄屏退化成纯文案。
 void PrintTurnFooter(const lubancode::cli::Theme& theme, bool is_console, std::int64_t wall_ms,
-                     lubancode::cli::TurnFooterTone tone);
+                     lubancode::cli::TurnFooterTone tone, int retry_count = 0);
+
+// 主回合活动条在请求恢复各相位的文案拼装(纯函数,单测可直验)。
+std::string FormatRequestRetryActivityLabel(const lubancode::api::ModelRequestAttempt& attempt,
+                                            lubancode::api::RequestAttemptPhase phase);
 
 // 工具确认的判断半边(骨架拆解反弹·问题 1):裁定在
 // runtime::EvaluatePermission(档位 + 权限叠加 + 钩子表态,纯逻辑),这里
