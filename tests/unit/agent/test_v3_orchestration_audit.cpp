@@ -382,7 +382,8 @@ TEST_CASE("OCA4MM 回归:256k 窗 + 128k 目录上限在 adapter_budget 下按 3
             saw_projected_overflow = true;
         }
     };
-    agent::Agent loop(backend, registry, profile, agent_wiring);
+    agent::Agent loop(backend, registry, profile);
+    loop.SetWiring(std::move(agent_wiring));
     agent::TurnWiring wiring;
     PreviewCommitHook hook;
     wiring.rewrite_tool_results_for_history = [&hook](api::Message& batch) { return hook(batch); };
