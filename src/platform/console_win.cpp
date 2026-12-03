@@ -15,6 +15,7 @@
 //   ReadLineCooked            <- ReadLineFromConsole
 //   SetupConsoleUtf8          <- wmain 开头的 SetConsoleOutputCP/SetConsoleCP
 #include "platform/console.hpp"
+#include "platform/console_sync_probe.hpp"
 
 #include "platform/paste_burst.hpp"  // ClassifyTextBurst:同批字符折一次粘贴事务的纯判别
 #include "platform/paths.hpp"        // Utf8ToWide/WideToUtf8:输入侧宽窄转换共用 platform 那份(不许抛)
@@ -566,7 +567,7 @@ bool ProbeSyncOutputSupport() {
     }
     // 前置:真控制台且 VT 已开(顺带再试一次打开)。VT 不开的宿主,查询串
     // 会被当正文印到屏上,一发都不能发;那也就无所谓 2026,直接定案。
-    if (!ProbeStdoutConsole().vt_enabled) {
+    if (!ProbeStdoutConsole().vt_enabled || ShouldSkipSyncOutputProbe(CollectSyncProbeEnv())) {
         cached.store(2, std::memory_order_release);
         return false;
     }
@@ -576,6 +577,9 @@ bool ProbeSyncOutputSupport() {
     std::unique_lock<std::recursive_timed_mutex> input_lock(ConsoleInputMutex(), std::defer_lock);
     if (!input_lock.try_lock_for(std::chrono::milliseconds(120))) {
         return false;
+    }
+    if (const int after_lock = cached.load(std::memory_order_acquire); after_lock != 0) {
+        return after_lock == 1;
     }
     std::cout << "\x1b[?2026$p" << std::flush;
 
