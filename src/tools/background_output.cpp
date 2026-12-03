@@ -55,7 +55,9 @@ void AppendAgentSummary(std::ostringstream& oss, const AgentTaskSummary& s) {
         oss << " · 最后工具 " << s.activity.last_tool_name;
     }
     if (s.delivered) {
-        oss << " · 结果已交回";
+        oss << " · 结论已交回";
+    } else if (!IsAliveTaskState(s.state)) {
+        oss << " · 待自动送达(勿重复派发)";
     }
     oss << "\n";
 }
@@ -95,13 +97,13 @@ std::string BackgroundOutputTool::name() const {
 std::string BackgroundOutputTool::description() const {
     // 文案在 src/prompts/tools/<语言>/background_output.md,兜底是迁移前的原文。
     return ToolText("background_output", "description",
-                    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出。"
-                    "不给 task_id 就列出全部后台任务的摘要:task_id、状态(运行中/完成/失败/已停止)、"
-                    "命令、PID、日志文件路径;会话里有后台子代理(agent 工具 background 派的)也一并列出"
-                    "(编号与面板/agent 回执里的 #N 一致)。给 task_id 就返回该任务的详情——后台命令带"
-                    "日志尾部 tail_lines 行(默认 50),后台子代理带状态与进度摘要。"
-                    "任务还在跑也能读,文件允许边写边读。"
-                    "起完一个后台命令或后台子代理后,用它查进度/结果,不用自己再拼 tail 命令。");
+                    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出,"
+                    "也可查看会话内后台子代理的状态与终态结论。不给 task_id 就列出全部后台命令与后台子代理的摘要:"
+                    "task_id、状态、命令或标题、PID 与日志路径。给 task_id 就返回该任务的详情:"
+                    "后台命令返回详情加日志文件尾部 tail_lines 行(默认 50,运行中允许边写边读);"
+                    "后台子代理在运行中返回进度摘要,已结束则返回其完整结论。"
+                    "起完后台命令后用它查进度或读输出,不用自己再拼 tail 命令;"
+                    "等待后台子代理结论时优先直接结束当前回复等系统自动送回,不要靠本工具循环轮询。");
 }
 
 nlohmann::json BackgroundOutputTool::input_schema() const {
@@ -114,7 +116,7 @@ nlohmann::json BackgroundOutputTool::input_schema() const {
     task_id_prop["type"] = "string";
     task_id_prop["description"] =
         ToolText("background_output", "param.task_id",
-                 "要查的后台任务 id(run_command 后台返回的那个编号字符串)。"
+                 "要查的后台任务 id(run_command 后台返回的编号字符串,或后台子代理回执里的任务编号字符串)。"
                  "不给就列出所有后台任务的摘要。");
     properties["task_id"] = task_id_prop;
 
@@ -193,12 +195,25 @@ Tool::Result BackgroundOutputTool::execute(const nlohmann::json& input) {
     if (!info.has_value()) {
         const auto panel_id = ParsePanelTaskId(task_id);
         if (panel_id.has_value()) {
+            TaskLedger* ledger = agent_ledger_provider_ ? agent_ledger_provider_() : nullptr;
+            const std::optional<AgentTaskSnapshot> detail =
+                ledger != nullptr ? ledger->Detail(*panel_id) : std::nullopt;
             for (const auto& s : agents) {
                 if (s.id == *panel_id) {
                     std::ostringstream oss;
                     AppendAgentSummary(oss, s);
-                    oss << "  说明: 编号 " << s.id
-                        << " 是后台子代理(无进程日志可读);面板与 agent_view 可看实时消息账。\n";
+                    if (IsAliveTaskState(s.state)) {
+                        oss << "  说明: 编号 " << s.id
+                            << " 是运行中的后台子代理(无进程日志文件可读)。主会话若手头无其他独立工作,"
+                               "可直接结束当前回复,完成结论会自动注入后续上下文,无需循环轮询。\n";
+                    } else if (detail.has_value() && !detail->result.empty()) {
+                        oss << "  说明: 编号 " << s.id
+                            << " 是已结束的后台子代理,完整结论如下(切勿重复派发):\n\n"
+                            << detail->result << "\n";
+                    } else {
+                        oss << "  说明: 编号 " << s.id
+                            << " 是已结束的后台子代理(无文本结论),切勿重复派发。\n";
+                    }
                     return {oss.str(), false};
                 }
             }

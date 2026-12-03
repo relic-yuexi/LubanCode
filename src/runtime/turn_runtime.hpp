@@ -375,6 +375,10 @@ struct PromptGate {
 PromptGate ApplyUserPromptSubmit(hooks::HookDispatcher* dispatcher, const std::string& user_input,
                                  const std::string& background_notices, api::Message& message);
 
+// 后台子代理回流正文的统一包装:洗净外部编码并附"不可信参考资料"声明。
+// 轮起捎带与步间 inbox 回流共用同一格式;空串原样返回空串。
+std::string FormatBackgroundCompletionNotice(const std::string& background_notices);
+
 // ---------------------------------------------------------------------------
 // 四层生命周期单 P2:Turn/Step 层分层事件的发射口(§四矩阵)。
 // 与工具族同规矩:payload 组装与归并映射归这里,发射本体走 dispatcher;

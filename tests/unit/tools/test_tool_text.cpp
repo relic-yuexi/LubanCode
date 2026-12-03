@@ -35,6 +35,7 @@
 #include "ptc/ptc_tool.hpp"
 #include "tools/agent_message_tool.hpp"
 #include "tools/agent_tool.hpp"
+#include "tools/agent_watch_tool.hpp"
 #include "tools/ask_user.hpp"
 #include "tools/background_output.hpp"
 #include "tools/edit_file.hpp"
@@ -227,11 +228,13 @@ const char* kRunCommandDescBefore =
 #endif
 
 const char* kBackgroundOutputDescBefore =
-    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出。"
-    "不给 task_id 就列出全部后台任务的摘要:task_id、状态(运行中/完成/失败/已停止)、"
-    "命令、PID、日志文件路径。给 task_id 就返回该任务的详情 + 日志文件尾部 tail_lines 行"
-    "(默认 50)。任务还在跑也能读,文件允许边写边读。"
-    "起完一个后台命令后,用它查进度/结果,不用自己再拼 tail 命令。";
+    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出,"
+    "也可查看会话内后台子代理的状态与终态结论。不给 task_id 就列出全部后台命令与后台子代理的摘要:"
+    "task_id、状态、命令或标题、PID 与日志路径。给 task_id 就返回该任务的详情:"
+    "后台命令返回详情加日志文件尾部 tail_lines 行(默认 50,运行中允许边写边读);"
+    "后台子代理在运行中返回进度摘要,已结束则返回其完整结论。"
+    "起完后台命令后用它查进度或读输出,不用自己再拼 tail 命令;"
+    "等待后台子代理结论时优先直接结束当前回复等系统自动送回,不要靠本工具循环轮询。";
 
 const char* kStopBackgroundDescBefore =
     "停掉一个后台命令(run_command run_in_background:true 起的)。Windows 上 "
@@ -339,12 +342,17 @@ TEST_CASE("命令族批: run_command/background_output/stop_background 缺省与
 
     BackgroundOutputTool bg;
     CHECK(bg.description() == kBackgroundOutputDescBefore);
+    CHECK(bg.description().find("agent_view") == std::string::npos);
     const nlohmann::json bs = bg.input_schema();
     CHECK(bs["properties"]["task_id"]["description"] ==
-          "要查的后台任务 id(run_command 后台返回的那个编号字符串)。"
+          "要查的后台任务 id(run_command 后台返回的编号字符串,或后台子代理回执里的任务编号字符串)。"
           "不给就列出所有后台任务的摘要。");
     CHECK(bs["properties"]["tail_lines"]["description"] ==
           "读日志文件的末尾几行,默认 50。给 task_id 时才用;<=0 表示读全文(上限 64KB)。");
+
+    lubancode::tools::AgentWatchTool watch(nullptr);
+    CHECK(watch.description().find("作为工具结果回流") == std::string::npos);
+    CHECK(watch.description().find("不是 tool_result") != std::string::npos);
 
     StopBackgroundTool stop;
     CHECK(stop.description() == kStopBackgroundDescBefore);
@@ -377,8 +385,13 @@ TEST_CASE("命令族批: en 下 run_command/background_output/stop_background �
 
     BackgroundOutputTool bg;
     CHECK(bg.description().find("Check the status and output of background commands") == 0);
+    CHECK(bg.description().find("agent_view") == std::string::npos);
     CHECK(bg.input_schema()["properties"]["tail_lines"]["description"].get<std::string>().find(
               "How many lines to read from the end of the log file") == 0);
+
+    lubancode::tools::AgentWatchTool watch(nullptr);
+    CHECK(watch.description().find("as its tool result") == std::string::npos);
+    CHECK(watch.description().find("not as a tool_result") != std::string::npos);
 
     StopBackgroundTool stop;
     CHECK(stop.description().find("Stop a background command") == 0);

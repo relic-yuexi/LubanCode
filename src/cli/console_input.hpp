@@ -541,6 +541,11 @@ void SetStreamScreenPrintHook(std::function<void()> hook);
 // 依次擦框、打印、作废正文重画锚点并补画 footer。
 void EchoDeliveredQueuedMessages(const std::vector<QueuedMessage>& messages, const Theme& theme);
 
+// 步间收件点把后台子代理完成结果回流进主回合时,在流式屏上落一条与空闲回流
+// 同款的完成通知(擦框 -> 打印标题与 ⎿ 摘要行 -> 作废重画锚点 -> 补画 footer)。
+void EchoDeliveredSubagentCompletions(const std::string& title, const std::vector<std::string>& notes,
+                                      const Theme& theme);
+
 // footer / 状态块贴到缓冲区底时会主动滚屏。滚了几行，须让正文块与工具
 // 条目的绝对锚点一同上移。钩子在持有 StdoutWriteMutex 时调用，不得重锁。
 void SetStreamScreenScrollHook(std::function<void(int)> hook);
