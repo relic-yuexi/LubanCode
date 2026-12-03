@@ -78,13 +78,21 @@ public:
     }
 };
 
-class FixedReplyBackend : public api::Backend {
+class GatedReplyBackend : public api::Backend {
 public:
-    explicit FixedReplyBackend(std::string reply) : reply_(std::move(reply)) {}
+    GatedReplyBackend(std::string reply, const std::atomic<bool>* release_gate = nullptr)
+        : reply_(std::move(reply)), release_gate_(release_gate) {}
 
     std::expected<void, api::Error> send_stream(
         const api::Request& /*request*/, const std::function<void(const api::StreamEvent&)>& on_event,
         const std::atomic<bool>* /*cancel*/ = nullptr) override {
+        if (release_gate_ != nullptr) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!release_gate_->load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
         for (const auto& event : TextScript(reply_)) {
             on_event(event);
         }
@@ -93,13 +101,15 @@ public:
 
 private:
     std::string reply_;
+    const std::atomic<bool>* release_gate_ = nullptr;
 };
 
-// 同步栅栏工具:等全部后台子代理进终态后再返回,确定性复现"工具执行期间后台
-// 子代理完工,紧接着进入本轮下一步请求边界(step_index > 0)"的时序。
+// 同步栅栏工具:先放行后台子代理完成门,再等全部后台子代理进终态后返回,确定性
+// 复现"工具执行期间两只后台子代理双双完工,紧接着进入下一步请求边界(step_index > 0)"。
 class WaitAllSubagentsSettledTool : public tools::Tool {
 public:
-    explicit WaitAllSubagentsSettledTool(tools::AgentTool& agent_tool) : agent_tool_(agent_tool) {}
+    WaitAllSubagentsSettledTool(tools::AgentTool& agent_tool, std::atomic<bool>& release_gate)
+        : agent_tool_(agent_tool), release_gate_(release_gate) {}
 
     std::string name() const override { return "wait_settled_barrier"; }
     std::string description() const override { return "测试用后台任务收敛栅栏"; }
@@ -108,6 +118,7 @@ public:
     }
 
     Result execute(const nlohmann::json& /*input*/) override {
+        release_gate_.store(true, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (agent_tool_.HasRunningTasks() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -121,6 +132,7 @@ public:
 
 private:
     tools::AgentTool& agent_tool_;
+    std::atomic<bool>& release_gate_;
 };
 
 std::string FlattenUserText(const api::Request& request) {
@@ -149,18 +161,20 @@ TEST_CASE("RunTurn 步间回流:同回合等完两只后台子代理后下一步
     auto agent_tool = std::make_unique<tools::AgentTool>(unused_fg_backend, sub_registry, "/work/dir");
     tools::AgentTool* agent_tool_ptr = agent_tool.get();
     std::atomic<int> detached_seq{0};
-    agent_tool_ptr->SetDetachedBackendFactory([&detached_seq]() {
+    std::atomic<bool> release_subagents{false};
+    agent_tool_ptr->SetDetachedBackendFactory([&detached_seq, &release_subagents]() {
         const int n = ++detached_seq;
         tools::DetachedAgentBackend detached;
-        detached.backend = std::make_unique<FixedReplyBackend>(
+        detached.backend = std::make_unique<GatedReplyBackend>(
             n == 1 ? "子代理甲的完整结论: LLM 入口在 AgentLoop::Run"
-                   : "子代理乙的完整结论: 工具调度在 RunOneTool");
+                   : "子代理乙的完整结论: 工具调度在 RunOneTool",
+            &release_subagents);
         return detached;
     });
 
     tools::ToolRegistry main_registry;
     main_registry.Register(std::move(agent_tool));
-    main_registry.Register(std::make_unique<WaitAllSubagentsSettledTool>(*agent_tool_ptr));
+    main_registry.Register(std::make_unique<WaitAllSubagentsSettledTool>(*agent_tool_ptr, release_subagents));
 
     agent::AgentProfile main_profile;
     main_profile.request.model = "model";
@@ -260,7 +274,7 @@ TEST_CASE("RunTurn 准入阻断保账:PreUser 阻断本轮时不消费待投递�
     tools::AgentTool agent_tool(unused_fg_backend, sub_registry, "/work/dir");
     agent_tool.SetDetachedBackendFactory([]() {
         tools::DetachedAgentBackend detached;
-        detached.backend = std::make_unique<FixedReplyBackend>("不可丢失的后台结论正文");
+        detached.backend = std::make_unique<GatedReplyBackend>("不可丢失的后台结论正文");
         return detached;
     });
 
