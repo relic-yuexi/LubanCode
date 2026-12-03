@@ -254,6 +254,9 @@ std::string FormatTurnFooterText(std::int64_t milliseconds, TurnFooterTone tone)
 // 给空串(缺省不写,单子:缺省只留前半句)。
 std::string FormatApprovalWaitNote(std::int64_t approval_wait_ms);
 
+// turn footer 的自动重试附注:本轮发生过退避重试时附带重试次数,retry_count <= 0 给空串。
+std::string FormatRetryNote(int retry_count);
+
 // ---- 列对齐小工具(TUI 界面美化单批 0) ------------------------------------
 // cli::frame::* 的表格/键值对列对齐共用这一把尺;渲染层不许再手写
 // pad/truncate。宽度全按 UTF-8 显示列算(中文/emoji 占双列),截断走

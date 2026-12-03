@@ -333,10 +333,10 @@ TEST_CASE("断流恢复:重试用尽,结构化收口并如实写重试次数") {
     wiring.wait_request_backoff = [](std::chrono::milliseconds, const std::atomic<bool>*) { return true; };
     const auto result = loop.Run("必失败", wiring);
     REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().find("已自动重试 5 次仍失败") != std::string::npos);
+    CHECK(result.error().find("已自动重试 10 次仍失败") != std::string::npos);
     CHECK(result.error().find("总时长") != std::string::npos);
     CHECK(result.error().find("含退避") != std::string::npos);
-    CHECK(backend.calls == 6);  // 首发 + 5 次重试
+    CHECK(backend.calls == 11);  // 首发 + 10 次重试
 }
 
 TEST_CASE("断流恢复:采样实录形态用满预算,失败文案如实带重试次数") {
@@ -373,11 +373,11 @@ TEST_CASE("断流恢复:采样实录形态用满预算,失败文案如实带重�
     };
     const auto result = loop.Run("必失败", wiring);
     REQUIRE_FALSE(result.has_value());
-    CHECK(result.error().find("已自动重试 5 次仍失败") != std::string::npos);
+    CHECK(result.error().find("已自动重试 10 次仍失败") != std::string::npos);
     CHECK(result.error().find("总时长") != std::string::npos);
     CHECK(result.error().find("含退避") != std::string::npos);
     CHECK(result.error().find(api_shape ? "Upstream request failed" : "500") != std::string::npos);
-    CHECK(backend.calls == api::kMaxRequestAttempts);  // 首发 + 5 次重试
+    CHECK(backend.calls == api::kMaxRequestAttempts);  // 首发 + 10 次重试
 }
 
 TEST_CASE("恢复账:尝试相位从环里流出,started 连号、retrying 带稳定码") {

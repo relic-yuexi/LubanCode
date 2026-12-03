@@ -673,6 +673,8 @@ void StopStreamFooterWorking();
 // 没起过的 EndTurn 返回 -1(不误伤 /compact 那类单次 spinner)。
 void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms);
 void UpdateTurnActivityElapsed(std::int64_t elapsed_seconds);
+void SetTurnActivityLabel(const std::string& label);
+std::string TurnActivityLabelForTest();
 void SetTurnActivityInterruptRequested();
 long long EndTurnActivity();
 // 当前 turn 活动条是否亮着(装配层判断要不要抢 Spinner 的绘制权)。

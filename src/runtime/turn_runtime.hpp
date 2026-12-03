@@ -221,6 +221,16 @@ struct TurnUsageStats {
 
     int request_count() const { return static_cast<int>(steps.size()); }
 
+    int retry_count() const {
+        int total = 0;
+        for (const auto& step : steps) {
+            if (step.attempts > 1) {
+                total += step.attempts - 1;
+            }
+        }
+        return total;
+    }
+
     std::int64_t input_tokens() const {
         std::int64_t total = 0;
         for (const auto& step : steps) total += step.input_tokens;

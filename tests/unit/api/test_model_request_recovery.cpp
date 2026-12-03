@@ -26,6 +26,7 @@ public:
     std::vector<std::expected<void, api::Error>> script;
     std::vector<int> attempts_started;
     std::vector<api::RequestAttemptPhase> phases;
+    std::vector<std::chrono::milliseconds> retrying_backoffs;
     std::vector<std::chrono::milliseconds> waits;
     int calls = 0;
 
@@ -44,8 +45,10 @@ public:
 api::RequestRecoveryHooks RecordingHooks(ScriptedSender& sender) {
     api::RequestRecoveryHooks hooks;
     hooks.on_attempt = [&sender](const api::ModelRequestAttempt& attempt, api::RequestAttemptPhase phase) {
-        (void)attempt;
         sender.phases.push_back(phase);
+        if (phase == api::RequestAttemptPhase::Retrying) {
+            sender.retrying_backoffs.push_back(attempt.backoff_ms);
+        }
     };
     hooks.wait_backoff = [&sender](std::chrono::milliseconds wait, const std::atomic<bool>* cancel) {
         sender.waits.push_back(wait);
@@ -169,20 +172,24 @@ TEST_CASE("恢复环:401 确定性错误零重试零等待") {
     CHECK(sender.waits.empty());
 }
 
-TEST_CASE("恢复环:fake clock 钉住五段等待,第 6 次尝试后收口") {
+TEST_CASE("恢复环:fake clock 钉住十次退避重试,第 11 次尝试后收口") {
+    static_assert(api::kMaxRequestRetries == 10, "最大自动重试次数应为 10 次");
+    static_assert(api::kMaxRequestAttempts == 11, "首发 + 10 次重试 = 11 次尝试");
     ScriptedSender sender;
     sender.script.assign(api::kMaxRequestAttempts,
                          std::unexpected(api::Error{api::ErrorKind::Network, "reset", 0}));
     const auto result = api::RunRequestWithRecovery(sender.Sender(), RecordingHooks(sender), nullptr);
     REQUIRE_FALSE(result.has_value());
-    CHECK(sender.calls == 6);
-    CHECK(sender.attempts_started == std::vector<int>{1, 2, 3, 4, 5, 6});
-    REQUIRE(sender.waits.size() == 5);
+    CHECK(sender.calls == 11);
+    CHECK(sender.attempts_started == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+    REQUIRE(sender.waits.size() == 10);
+    CHECK(sender.retrying_backoffs == sender.waits);
     constexpr std::array<std::pair<long long, long long>, 5> ranges{{
         {1000, 2000}, {4000, 8000}, {15000, 30000}, {30000, 60000}, {60000, 120000}}};
     for (std::size_t i = 0; i < sender.waits.size(); ++i) {
-        CHECK(sender.waits[i].count() >= ranges[i].first);
-        CHECK(sender.waits[i].count() <= ranges[i].second);
+        const std::size_t idx = (std::min<std::size_t>)(i, ranges.size() - 1);
+        CHECK(sender.waits[i].count() >= ranges[idx].first);
+        CHECK(sender.waits[i].count() <= ranges[idx].second);
     }
 }
 
