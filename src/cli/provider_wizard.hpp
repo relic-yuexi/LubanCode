@@ -30,10 +30,10 @@ struct ProviderWizardOutcome {
     bool save_requested = false;  // 最后一问"确认写入?"用户是否同意
 };
 
-// 八步的显式次序(见文件头)。顺序就是枚举顺序,别乱动——进度 N/8、后退
+// 九步的显式次序(见文件头)。顺序就是枚举顺序,别乱动——进度 N/9、后退
 // 目标、汇总页跳回全按这个序算。
-enum class ProviderWizardStep { Name, Wire, BaseUrl, Auth, Model, Effort, ExtraBody, Confirm };
-constexpr std::size_t kProviderWizardStepCount = 8;
+enum class ProviderWizardStep { Name, Wire, BaseUrl, Auth, Model, Effort, ExtraBody, UserAgent, Confirm };
+constexpr std::size_t kProviderWizardStepCount = 9;
 
 // step -> 0 基下标 / 下标 -> step(越界钳到两端,进度与跳转统一走这两个)。
 std::size_t ProviderWizardStepIndex(ProviderWizardStep step);
@@ -57,6 +57,7 @@ struct ProviderWizardState {
     bool model_set = false;
     bool effort_set = false;
     bool extra_body_set = false;
+    bool user_agent_set = false;
     bool models_valid = false;                 // 模型列表缓存可用
     // key_env 是不是显式给的(edit 预填、preset 带的、env 子页敲过/确认过)。
     // env 子页的回车默认值按它走:显式给的回车保留,否则按 wire 现算默认

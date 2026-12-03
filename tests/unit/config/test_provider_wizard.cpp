@@ -80,9 +80,9 @@ api::Error HttpError(int status, const std::string& body = "") {
 // 前进:八步走全
 // ---------------------------------------------------------------------------
 
-TEST_CASE("RunProviderAddWizard: 八步前进,inline key + 手填模型 + effort + extra_body,确认写入") {
+TEST_CASE("RunProviderAddWizard: 九步前进,inline key + 手填模型 + effort + extra_body + 默认 UA,确认写入") {
     ScriptedIO scripted;
-    scripted.lines = {"2", "3"};  // wire=responses, auth=inline
+    scripted.lines = {"2", "3", "1"};  // wire=responses, auth=inline, user_agent=默认
     scripted.Say("sub-openai");   // 1) 名字
     scripted.Say("https://cc.moontidef.work/v1/");  // 3) base_url,带尾斜杠
     scripted.Say("sk-test-key-1234567890");      // 4) inline key
@@ -110,7 +110,7 @@ TEST_CASE("RunProviderAddWizard: 八步前进,inline key + 手填模型 + effort
 
 TEST_CASE("RunProviderAddWizard: wire 先于 base_url——responses 的探测地址带 /models") {
     ScriptedIO scripted;
-    scripted.lines = {"2", "2"};  // wire=responses, auth=env
+    scripted.lines = {"2", "2", "1"};  // wire=responses, auth=env, user_agent=默认
     scripted.Say("p1");
     scripted.Say("https://api.example.test/v1");
     scripted.Say("");  // env 名:回车用默认(wire=responses -> OPENAI_API_KEY)
@@ -127,7 +127,7 @@ TEST_CASE("RunProviderAddWizard: wire 先于 base_url——responses 的探测�
 
 TEST_CASE("RunProviderAddWizard: auth=env 且环境变量未设置时,模型步提前说清") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "2"};  // wire=anthropic, auth=env
+    scripted.lines = {"1", "2", "1"};  // wire=anthropic, auth=env, user_agent=默认
     scripted.Say("p1");
     scripted.Say("https://api.example.test");
     scripted.Say("SOME_UNSET_ENV_FOR_TEST");
@@ -148,7 +148,7 @@ TEST_CASE("RunProviderAddWizard: auth=none,拉模型时 key 是空串(请求不�
                         const std::string&) -> std::expected<std::vector<api::ModelInfo>, api::Error> {
         return std::vector<api::ModelInfo>{{"model-a", "Model A"}};
     };
-    scripted.lines = {"2", "1", "1"};  // wire=responses, auth=none, 模型列表选 1
+    scripted.lines = {"2", "1", "1", "1"};  // wire=responses, auth=none, 模型列表选 1, user_agent=默认
     scripted.Say("local");
     scripted.Say("http://127.0.0.1:8000/v1");
     scripted.Say("");   // 5) model:回车拉列表
@@ -166,7 +166,7 @@ TEST_CASE("RunProviderAddWizard: auth=none,拉模型时 key 是空串(请求不�
 
 TEST_CASE("RunProviderAddWizard: 命令行给了合法名字就跳过名字步") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3"};
+    scripted.lines = {"1", "3", "1"};
     scripted.Say("https://api.example.test");
     scripted.Say("the-key");
     scripted.Say("MyModel");
@@ -186,7 +186,7 @@ TEST_CASE("RunProviderAddWizard: 命令行给了合法名字就跳过名字步")
 
 TEST_CASE("RunProviderAddWizard: 名字输中文报错并给 slug 建议,改正后过") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3"};
+    scripted.lines = {"1", "3", "1"};
     scripted.Say("本地服务器");   // 不合规
     scripted.Say("local-server");  // 改正
     scripted.Say("https://api.example.test");
@@ -204,7 +204,7 @@ TEST_CASE("RunProviderAddWizard: 名字输中文报错并给 slug 建议,改正�
 
 TEST_CASE("RunProviderAddWizard: base_url 漏协议被拒,改正后过") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3"};
+    scripted.lines = {"1", "3", "1"};
     scripted.Say("p1");
     scripted.Say("not-a-url");                // 拒
     scripted.Say("ftp://example.test");       // 也拒
@@ -223,7 +223,7 @@ TEST_CASE("RunProviderAddWizard: base_url 漏协议被拒,改正后过") {
 TEST_CASE("RunProviderAddWizard: OpenAI 兼容地址没带 /v1,给采用与否两个选项") {
     SUBCASE("采用 /v1") {
         ScriptedIO scripted;
-        scripted.lines = {"2", "1", "1", "1"};  // wire=responses, v1 offer 采用, auth=none, 列表选 1
+        scripted.lines = {"2", "1", "1", "1", "1"};  // wire=responses, v1 offer 采用, auth=none, 列表选 1, user_agent=默认
         scripted.Say("p1");
         scripted.Say("http://127.0.0.1:8000");
         scripted.fetch = [](config::Wire, const std::string&,
@@ -241,7 +241,7 @@ TEST_CASE("RunProviderAddWizard: OpenAI 兼容地址没带 /v1,给采用与否�
     }
     SUBCASE("保持原样") {
         ScriptedIO scripted;
-        scripted.lines = {"2", "2", "1"};  // wire=responses, v1 offer 选 2(保持), auth=none
+        scripted.lines = {"2", "2", "1", "1"};  // wire=responses, v1 offer 选 2(保持), auth=none, user_agent=默认
         scripted.Say("p1");
         scripted.Say("http://127.0.0.1:8000");
         scripted.Say("m");
@@ -257,7 +257,7 @@ TEST_CASE("RunProviderAddWizard: OpenAI 兼容地址没带 /v1,给采用与否�
 
 TEST_CASE("RunProviderAddWizard: extra_body 坏 JSON 重问,合法 object 才过") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3"};
+    scripted.lines = {"1", "3", "1"};
     scripted.Say("p1");
     scripted.Say("https://api.example.test");
     scripted.Say("the-key");
@@ -283,8 +283,8 @@ TEST_CASE("RunProviderAddWizard: 模型步 Back 回密钥步,回车保留旧值,
                         const std::string&) -> std::expected<std::vector<api::ModelInfo>, api::Error> {
         return std::vector<api::ModelInfo>{{"model-a", ""}};
     };
-    scripted.lines = {"1", "2", "2", "1"};
-    //            wire, auth=env, 退回后再选 env, 列表选 1
+    scripted.lines = {"1", "2", "2", "1", "1"};
+    //            wire, auth=env, 退回后再选 env, 列表选 1, user_agent=默认
     scripted.Say("p1");
     scripted.Say("https://a.test");
     scripted.Say("");    // env 名:默认 ANTHROPIC_AUTH_TOKEN
@@ -308,8 +308,8 @@ TEST_CASE("RunProviderAddWizard: 汇总页跳回 base_url 改值,改完直回汇
                         const std::string&) -> std::expected<std::vector<api::ModelInfo>, api::Error> {
         return std::vector<api::ModelInfo>{{"model-a", ""}};
     };
-    scripted.lines = {"1", "3", "1"};
-    //            wire anthropic, auth=inline, 模型列表选 1
+    scripted.lines = {"1", "3", "1", "1"};
+    //            wire anthropic, auth=inline, 模型列表选 1, user_agent=默认
     scripted.Say("p1");
     scripted.Say("https://a.test");
     scripted.Say("the-key");
@@ -338,8 +338,8 @@ TEST_CASE("RunProviderAddWizard: 汇总页跳回 wire 改协议,模型缓存作�
         (void)base_url;
         return std::vector<api::ModelInfo>{{"model-a", ""}};
     };
-    scripted.lines = {"1", "3", "1", "2", "1"};
-    //           wire anthropic, inline key, 列表选 1, 跳回 wire 后选 2, 列表再选 1
+    scripted.lines = {"1", "3", "1", "1", "2", "1"};
+    //           wire anthropic, inline key, 列表选 1, user_agent 默认, 跳回 wire 后选 2, 列表再选 1
     scripted.Say("p1");
     scripted.Say("https://a.test");
     scripted.Say("the-key");
@@ -347,9 +347,9 @@ TEST_CASE("RunProviderAddWizard: 汇总页跳回 wire 改协议,模型缓存作�
     scripted.Say("");    // effort
     scripted.Say("");    // extra_body
     scripted.Say("2");   // 汇总页:跳回第 2 项 wire
-    // wire 步:lines[3]="2" 选 responses -> 改完直回汇总
+    // wire 步:lines[4]="2" 选 responses -> 改完直回汇总
     scripted.Say("5");   // 汇总页:跳回第 5 项 model
-    scripted.Say("");    // model 回车 -> 缓存已作废,重拉(第 2 次),lines[4]="1"
+    scripted.Say("");    // model 回车 -> 缓存已作废,重拉(第 2 次),lines[5]="1"
     scripted.Say("Y");
     auto io = scripted.Build();
     const auto outcome = cli::RunProviderAddWizard(io, "", {});
@@ -373,8 +373,8 @@ TEST_CASE("RunProviderAddWizard: 拉取 404 可直达 base_url,改完再拉") {
     };
     // lines: wire=responses(2), auth=none(1), 失败页选"返回检查 base_url"(选 3:
     // add_v1 不出现——地址已带 /v1;选项序 手填1/wire2/url3/重试4),改完前进
-    // 再过一遍 auth(none),列表选 1。
-    scripted.lines = {"2", "1", "3", "1", "1"};
+    // 再过一遍 auth(none),列表选 1, user_agent 默认(1)。
+    scripted.lines = {"2", "1", "3", "1", "1", "1"};
     scripted.Say("p1");
     scripted.Say("https://a.test/v1");
     scripted.Say("");    // model 回车 -> 404 失败页
@@ -404,8 +404,8 @@ TEST_CASE("RunProviderAddWizard: OpenAI 地址没 /v1 又吃 404,可选'加上 /
         fail = false;
         return std::vector<api::ModelInfo>{{"m", ""}};
     };
-    // lines: wire=responses(2), auth=none(1), 失败页第 1 项 = 加 /v1 重试, 列表选 1
-    scripted.lines = {"2", "1", "1", "1"};
+    // lines: wire=responses(2), auth=none(1), 失败页第 1 项 = 加 /v1 重试, 列表选 1, user_agent 默认(1)
+    scripted.lines = {"2", "1", "1", "1", "1"};
     scripted.Say("p1");
     scripted.Say("http://127.0.0.1:8000");
     scripted.Say("");  // model 回车 -> 404(地址没 /v1,失败页多一项)
@@ -426,8 +426,8 @@ TEST_CASE("RunProviderAddWizard: 拉取失败仍可手填模型名,空串报错�
                         const std::string&) -> std::expected<std::vector<api::ModelInfo>, api::Error> {
         return std::unexpected(api::Error{api::ErrorKind::Network, "connect refused", 0});
     };
-    // lines: wire=1, auth=3(inline), 失败页选手填(1)
-    scripted.lines = {"1", "3", "1"};
+    // lines: wire=1, auth=3(inline), 失败页选手填(1), user_agent 默认(1)
+    scripted.lines = {"1", "3", "1", "1"};
     scripted.Say("p1");
     scripted.Say("https://a.test");
     scripted.Say("the-key");
@@ -473,7 +473,7 @@ TEST_CASE("RunProviderAddWizard: Ctrl+C 事件直接取消,不写盘") {
 
 TEST_CASE("RunProviderAddWizard: 第一步 Back 弹退出确认,回车默认不退") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3"};
+    scripted.lines = {"1", "3", "1"};
     scripted.Back();   // 名字步 Back -> 退出确认
     scripted.Say("");  // 默认 N:不退,留在名字步
     scripted.Say("p1");
@@ -501,7 +501,7 @@ TEST_CASE("RunProviderAddWizard: 第一步 Back 后答 y,退出向导") {
 
 TEST_CASE("RunProviderAddWizard: 回到密钥步不回显明文 key") {
     ScriptedIO scripted;
-    scripted.lines = {"1", "3", "3"};
+    scripted.lines = {"1", "3", "1", "3"};
     scripted.Say("p1");
     scripted.Say("https://a.test");
     scripted.Say("sk-secret-key-9876543210");
@@ -509,7 +509,7 @@ TEST_CASE("RunProviderAddWizard: 回到密钥步不回显明文 key") {
     scripted.Say("");
     scripted.Say("");
     scripted.Say("4");   // 汇总页跳回第 4 项 auth
-    // auth 步:lines[2]="3" 再选 inline -> 子页显示"已设置明文密钥(掩码)"
+    // auth 步:lines[3]="3" 再选 inline -> 子页显示"已设置明文密钥(掩码)"
     scripted.Say("");    // 回车保留旧 key
     scripted.Say("Y");
     auto io = scripted.Build();
@@ -590,7 +590,7 @@ TEST_CASE("RunProviderPresetWizard: 首项是自定义,选 1 回到全手填向�
         "p");
     REQUIRE(catalog.has_value());
     ScriptedIO scripted;
-    scripted.lines = {"1", "3", "3"};  // 目录选自定义(置顶第 1 项), wire=chat(3), auth=inline(3)
+    scripted.lines = {"1", "3", "3", "1"};  // 目录选自定义(置顶第 1 项), wire=chat(3), auth=inline(3), user_agent=默认(1)
     scripted.Say("custom");
     scripted.Say("https://custom.test/v1");
     scripted.Say("key");
@@ -726,7 +726,7 @@ TEST_CASE("RunProviderEditWizard: 前进——回车逐项保留,一个不改,�
 
 TEST_CASE("RunProviderEditWizard: 后退——从 effort 一路退回 auth 再前进,全程保留旧值") {
     ScriptedIO scripted;
-    scripted.lines = {"3"};  // auth 选择页选 3(inline,保持原模式)
+    scripted.lines = {"3", "1"};  // auth 选择页选 3(inline), user_agent 选 1(默认)
     scripted.Say("6");       // 汇总跳第 6 项 effort
     scripted.Back();         // effort -> 模型步(回程票被 Back 撕掉)
     scripted.Back();         // 模型步 -> 密钥步(选择页,吃 lines[0])
@@ -860,7 +860,7 @@ TEST_CASE("ProviderEditDiffLines: 改哪行哪行带箭头,没改的原样,全�
         config::ProviderConfig draft = original;
         draft.base_url = "https://new.example.test/v1";
         const auto lines = cli::ProviderEditDiffLines(original, draft);
-        REQUIRE(lines.size() == 7);  // 7 行汇总;有改动就不附"没有改动"说明
+        REQUIRE(lines.size() == 8);  // 8 行汇总;有改动就不附"没有改动"说明
         CHECK(lines[0].find("custom") != std::string::npos);
         CHECK(lines[0].find("不支持改名") != std::string::npos);
         bool diff_seen = false;
@@ -884,7 +884,7 @@ TEST_CASE("ProviderEditDiffLines: 改哪行哪行带箭头,没改的原样,全�
 
     SUBCASE("一个没改") {
         const auto lines = cli::ProviderEditDiffLines(original, original);
-        REQUIRE(lines.size() == 8);  // 7 行汇总 + 1 行"本次没有字段改动"
+        REQUIRE(lines.size() == 9);  // 8 行汇总 + 1 行"本次没有字段改动"
         CHECK(lines.back().find("本次没有字段改动") != std::string::npos);
         for (const std::string& line : lines) {
             CHECK(line.find("→") == std::string::npos);
@@ -892,7 +892,91 @@ TEST_CASE("ProviderEditDiffLines: 改哪行哪行带箭头,没改的原样,全�
     }
 }
 
-TEST_CASE("ProviderWizardStepIndex: 八步序是枚举序") {
+TEST_CASE("RunProviderAddWizard & EditWizard: 支持选择内置软件 User-Agent 预设、自定义串与 403 切换重试") {
+    SUBCASE("向导步直接选中 Claude Code 预设") {
+        ScriptedIO scripted;
+        // wire=1(anthropic), auth=3(inline), user_agent=2(第1个预设 Claude Code)
+        scripted.lines = {"1", "3", "2"};
+        scripted.Say("cc-relay");
+        scripted.Say("https://relay.example.test");
+        scripted.Say("sk-key-12345678");
+        scripted.Say("claude-sonnet-4");
+        scripted.Say("");
+        scripted.Say("");
+        scripted.Say("Y");
+        auto io = scripted.Build();
+        const auto outcome = cli::RunProviderAddWizard(io, "", {});
+        REQUIRE(outcome.has_value());
+        CHECK(outcome->provider.user_agent == "claude-cli/2.1.76 (external, cli)");
+        CHECK(scripted.AnyPrintedContains("Claude Code"));
+    }
+
+    SUBCASE("自定义 User-Agent 拒绝换行注入,改正后通过") {
+        ScriptedIO scripted;
+        const std::string custom_opt = std::to_string(config::UserAgentPresets().size() + 2);
+        scripted.lines = {"3", "3", custom_opt};
+        scripted.Say("my-custom");
+        scripted.Say("https://custom.example.test/v1");
+        scripted.Say("sk-key-12345678");
+        scripted.Say("my-model");
+        scripted.Say("");
+        scripted.Say("");
+        scripted.Say("BadUA\r\nX-Injected: 1");  // 含换行被拒
+        scripted.Say("MyCodingApp/2.5 (Desktop)");
+        scripted.Say("Y");
+        auto io = scripted.Build();
+        const auto outcome = cli::RunProviderAddWizard(io, "", {});
+        REQUIRE(outcome.has_value());
+        CHECK(outcome->provider.user_agent == "MyCodingApp/2.5 (Desktop)");
+    }
+
+    SUBCASE("编辑向导按 8 切换 Kimi CLI 预设并展示 diff") {
+        ScriptedIO scripted;
+        scripted.lines = {"4"};  // 1=默认, 2=claude-code, 3=codex, 4=kimi-cli
+        scripted.Say("8");       // 汇总页跳第 8 项 user_agent
+        scripted.Say("Y");
+        auto io = scripted.Build();
+        const auto outcome = cli::RunProviderEditWizard(io, EditableProvider());
+        REQUIRE(outcome.has_value());
+        CHECK(outcome->save_requested);
+        CHECK(outcome->provider.user_agent == "KimiCLI/1.12.0");
+        CHECK(scripted.AnyPrintedContains("Kimi CLI (KimiCLI/1.12.0)"));
+    }
+
+    SUBCASE("拉模型遇 HTTP 403 可当场切换 User-Agent 后成功重拉") {
+        ScriptedIO scripted;
+        std::string last_seen_ua;
+        // wire=3(chat), auth=3(inline), 403失败页第5项(切换UA), UA菜单选4(Kimi CLI), 模型列表选1, 随后第8步回车保持
+        scripted.lines = {"3", "3", "5", "4", "1", ""};
+        scripted.Say("kimi-plan");
+        scripted.Say("https://api.kimi.com/coding/v1");
+        scripted.Say("sk-kimi-12345678");
+        scripted.Say("");  // model 回车 -> 首次无 UA 返回 403 -> 选第5项去设 UA -> 回程票直回 model 步
+        scripted.Say("");  // model 再回车 -> 这次带 KimiCLI/1.12.0 拉列表成功!
+        scripted.Say("");  // effort
+        scripted.Say("");  // extra_body -> 前进到 UserAgent 步(回车保留 KimiCLI) -> Confirm
+        scripted.Say("Y");
+        auto io = scripted.Build();
+        io.fetch_models_with_headers =
+            [&last_seen_ua](config::Wire, const std::string&, const std::string&,
+                            const std::map<std::string, std::string>& headers)
+            -> std::expected<std::vector<api::ModelInfo>, api::Error> {
+            const auto it = headers.find("User-Agent");
+            last_seen_ua = (it != headers.end()) ? it->second : std::string();
+            if (last_seen_ua.find("KimiCLI/") == std::string::npos) {
+                return std::unexpected(HttpError(403, "only available for Coding Agents"));
+            }
+            return std::vector<api::ModelInfo>{{"k3", "Kimi K3"}};
+        };
+        const auto outcome = cli::RunProviderAddWizard(io, "", {});
+        REQUIRE(outcome.has_value());
+        CHECK(outcome->provider.model == "k3");
+        CHECK(outcome->provider.user_agent == "KimiCLI/1.12.0");
+        CHECK(last_seen_ua == "KimiCLI/1.12.0");
+    }
+}
+
+TEST_CASE("ProviderWizardStepIndex: 九步序是枚举序") {
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Name) == 0);
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Wire) == 1);
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::BaseUrl) == 2);
@@ -900,7 +984,8 @@ TEST_CASE("ProviderWizardStepIndex: 八步序是枚举序") {
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Model) == 4);
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Effort) == 5);
     CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::ExtraBody) == 6);
-    CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Confirm) == 7);
-    CHECK(cli::kProviderWizardStepCount == 8);
+    CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::UserAgent) == 7);
+    CHECK(cli::ProviderWizardStepIndex(cli::ProviderWizardStep::Confirm) == 8);
+    CHECK(cli::kProviderWizardStepCount == 9);
     CHECK(cli::ProviderWizardStepAt(99) == cli::ProviderWizardStep::Confirm);
 }

@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -150,5 +151,12 @@ ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset);
 // extra_headers 可写 ${LUBANCODE_API_KEY}，真正发请求前才替换，不把密钥写进目录。
 std::map<std::string, std::string> ResolveProviderHeaderTemplates(
     const std::map<std::string, std::string>& headers, const std::string& api_key);
+
+// 组装出站额外 HTTP 头:先展开 extra_headers 里的密钥占位符,再在 user_agent
+// 非空时写入归一化后的 User-Agent(预设名自动展开为对应软件 UA,并先清理同名的
+// 大小写异体键如 user-agent)。user_agent 为空时原样返回模板展开结果。
+std::map<std::string, std::string> ResolveEffectiveProviderHeaders(
+    const std::map<std::string, std::string>& headers, const std::string& api_key,
+    std::string_view user_agent = {});
 
 }  // namespace lubancode::config

@@ -148,6 +148,7 @@ lubancode 要跟大模型对话,得知道 `wire`(协议)、`base_url`、`api_key
 | `channels` | JSON object | 未配置 | 聊天平台渠道账号(QQ Bot/微信等)。**只认全局配置**——项目级出现 `channels` 段整份加载明拒;没写时零行为变化,不起线程不开端口。字段与策略见[渠道配置冻结](../architecture/channels/configuration.md)。 |
 | `extra_body` | JSON object | 空 object | 顶层单 provider 写法下,每次请求浅合并进请求体顶层的额外字段,详见下节。 |
 | `extra_headers` | JSON object(字符串到字符串) | 空 | 每次请求附带的额外 HTTP 头,详见下节。 |
+| `user_agent` | 字符串,支持内置软件预设名或自定义 UA | 空串 | 模型 API 与 `/models` 列表请求的 `User-Agent` 头。支持 `claude-code`、`codex`、`kimi-cli`、`roocode`、`cline`、`cursor`、`opencode` 等预设名或任意自定义字符串；空串表示不覆盖底层默认请求头。 |
 | `providers` | 数组,每项见下方 provider 字段表 | 空 | 多端模型配置,详见"provider 实战"一节。 |
 | `connect_timeout_ms` | 正整数(毫秒) | `15000` | TCP+TLS 握手阶段超时上限。 |
 | `stream_idle_timeout_secs` | 正整数(秒) | `60` | 流式(SSE)读空闲超时——连续这么多秒没收到字节就判定假死。 |
@@ -283,20 +284,23 @@ Git 主工作树与 linked worktree 按 common git dir 共用一份记忆。正�
 | `stream_usage` | 布尔,可选 | 该端支持 Chat 流式 `stream_options.include_usage`;写了键就算声明(显式 `false` = 确认不支持),没写时启动会提醒"统计可能恒为 0"。 |
 | `extra_body` | JSON object | 该端每次请求浅合并的额外顶层字段。 |
 | `extra_headers` | JSON object | 该端每次请求追加/覆盖的 HTTP 头。 |
+| `user_agent` | 字符串,可选 | 该端请求模型 API 与 `/models` 时使用的 `User-Agent` 头,支持内置预设名(`claude-code`、`codex`、`kimi-cli`、`roocode`、`cline`、`cursor`、`opencode`)或任意自定义字符串。 |
 
-### `/provider` 命令用法
+### `/provider` 与 `/user-agent` (`/ua`) 命令用法
 
 ```
 /provider list
 /provider refresh                       从 GitHub 更新常见厂家目录
 /provider add                          从常见厂家目录选择；末项为全手填
 /provider add <名字>                    同上，预填本地 provider 名
-/provider add <名字> <base_url> <规范 wire> [--key-env 变量名] [--key 明文key] [--model 模型] [--effort 档位] [--window 大小]
+/provider add <名字> <base_url> <规范 wire> [--key-env 变量名] [--key 明文key] [--model 模型] [--effort 档位] [--window 大小] [--user-agent UA或预设]
 /provider switch <名字> [模型]
 /provider remove <名字>
 /provider set <名字> native_web_search on|off
 /provider set <名字> extra_body <JSON object>
 /provider set <名字> extra_header <头名> <值>
+/provider set <名字> user_agent <预设或自定义UA>
+/user-agent [预设名|自定义UA|list|clear]   交互式选择软件预设或直接切换(/ua 同义)
 ```
 
 `/provider switch` 校验成功便记住选择。项目配置已写 `active_provider` 时继续写回项目；其余场景写入全局 `~/.lubancode/config.json`。这里只存名字，密钥仍留在 provider 的 `api_key` 或 `key_env`。`LUBANCODE_*` 专属环境变量照旧压在最上。
@@ -319,10 +323,12 @@ Git 主工作树与 linked worktree 按 common git dir 共用一份记忆。正�
 | `LUBAN_BASE_URL` | `base_url` | 模型服务根地址；优先于 `LUBANCODE_BASE_URL`。 |
 | `LUBAN_API_KEY` | `api_key` | 模型服务认证值；优先于 `LUBANCODE_API_KEY`。 |
 | `LUBAN_MODEL` | `model` | 模型名；优先于 `LUBANCODE_MODEL`。 |
+| `LUBAN_USER_AGENT` | `user_agent` | 模型请求 `User-Agent`(支持软件预设名或任意自定义字符串)；优先于 `LUBANCODE_USER_AGENT`。 |
 | `LUBANCODE_WIRE` | `wire` | 四条规范名；旧名 `anthropic`、`responses`、`chat_completions`、`chat` 也认。 |
 | `LUBANCODE_BASE_URL` | `base_url` | 模型服务根地址。 |
 | `LUBANCODE_API_KEY` | `api_key` | 模型服务认证值。 |
 | `LUBANCODE_MODEL` | `model` | 模型名。 |
+| `LUBANCODE_USER_AGENT` | `user_agent` | 模型请求 `User-Agent`(支持软件预设名或任意自定义字符串)。 |
 | `LUBANCODE_MAX_CONTEXT` | (已拆除) | 旧的字节轴裁剪阈值。设了只打一条弃用提示,不再生效;上下文窗口走 `LUBANCODE_CONTEXT_WINDOW`。 |
 | `LUBANCODE_MAX_STEPS_PER_TURN` | `max_steps_per_turn` | 非负整数;`0` = 不设上限,负数或无效值当没设。旧名 `LUBANCODE_MAX_TURNS` 仍可读入(兼容期);两者同设且值不同会明报冲突并采用新名。 |
 | `LUBANCODE_THEME` | `theme` | `dark`、`light` 或 `plain`。 |

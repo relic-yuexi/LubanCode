@@ -4259,3 +4259,88 @@ TEST_CASE("ProviderConfig prompt_caching: 解析校验、按需落盘、激活�
     CHECK_FALSE(written["providers"][0].contains("prompt_caching"));
     CHECK(written["providers"][1]["prompt_caching"] == true);
 }
+
+TEST_CASE("UserAgentPresets & ResolveUserAgentValue: 预设名/别名/自定义串/清空词与控制字符拦截") {
+    CHECK(config::ResolveUserAgentValue("claude-code") == "claude-cli/2.1.76 (external, cli)");
+    CHECK(config::ResolveUserAgentValue("CLAUDE") == "claude-cli/2.1.76 (external, cli)");
+    CHECK(config::ResolveUserAgentValue("codex") == "codex_cli_rs/0.98.0");
+    CHECK(config::ResolveUserAgentValue("kimi") == "KimiCLI/1.12.0");
+    CHECK(config::ResolveUserAgentValue("roocode") == "RooCode/3.36.0");
+    CHECK(config::ResolveUserAgentValue("cline") == "Cline/3.45.0");
+    CHECK(config::ResolveUserAgentValue("cursor") == "Cursor/0.49.6");
+    CHECK(config::ResolveUserAgentValue("opencode") == "opencode/1.2.0");
+    CHECK(config::ResolveUserAgentValue("  MyApp/1.0 (Linux)  ") == "MyApp/1.0 (Linux)");
+    CHECK(config::ResolveUserAgentValue("").empty());
+    CHECK(config::ResolveUserAgentValue("clear").empty());
+    CHECK(config::ResolveUserAgentValue("DEFAULT").empty());
+    CHECK(config::ResolveUserAgentValue("off").empty());
+
+    CHECK(config::ValidateUserAgentValue("MyApp/1.0").has_value());
+    CHECK_FALSE(config::ValidateUserAgentValue("Bad\r\nHeader: x").has_value());
+    CHECK_FALSE(config::ValidateUserAgentValue("Bad\nLine").has_value());
+}
+
+TEST_CASE("user_agent 配置全链路: 环境变量优先级、顶层与 providers 解析落盘、连接指纹") {
+    // 1. 顶层与 providers 段的解析及坏类型/换行拦截
+    const auto bad_type = config::ParseFileConfigJson(R"({"user_agent": 123})", "test.json");
+    CHECK_FALSE(bad_type.has_value());
+    const auto bad_crlf = config::ParseFileConfigJson("{\"user_agent\": \"a\\nb\"}", "test.json");
+    CHECK_FALSE(bad_crlf.has_value());
+
+    const auto global_parsed = config::ParseFileConfigJson(
+        R"({"user_agent":"claude-code","active_provider":"p1","providers":[)"
+        R"({"name":"p1","base_url":"https://a.test/v1","wire":"openai-chat-completions","auth":"none","model":"m1"},)"
+        R"({"name":"p2","base_url":"https://b.test/v1","wire":"openai-chat-completions","auth":"none","model":"m2","user_agent":"kimi-cli"}]})",
+        "global.json");
+    REQUIRE(global_parsed.has_value());
+    CHECK(global_parsed->providers->at(0).user_agent.empty());
+    CHECK(global_parsed->providers->at(1).user_agent == "kimi-cli");
+
+    // 2. provider 未单独设 user_agent 时沿用顶层默认;provider 设了则覆盖同级顶层
+    auto merged_p1 = config::MergeConfig(config::LubancodeEnvValues{}, std::nullopt, *global_parsed);
+    REQUIRE(merged_p1.has_value());
+    config::ApplyConfiguredActiveProvider(*merged_p1);
+    CHECK(merged_p1->config.user_agent == "claude-code");
+
+    config::FileConfig switch_p2 = *global_parsed;
+    switch_p2.active_provider = "p2";
+    auto merged_p2 = config::MergeConfig(config::LubancodeEnvValues{}, std::nullopt, switch_p2);
+    REQUIRE(merged_p2.has_value());
+    config::ApplyConfiguredActiveProvider(*merged_p2);
+    CHECK(merged_p2->config.user_agent == "kimi-cli");
+
+    // 3. LUBAN_USER_AGENT > LUBANCODE_USER_AGENT > provider/配置文件
+    config::LubancodeEnvValues env;
+    env.user_agent = "codex";
+    auto merged_env = config::MergeConfig(env, std::nullopt, switch_p2);
+    REQUIRE(merged_env.has_value());
+    config::ApplyConfiguredActiveProvider(*merged_env);
+    CHECK(merged_env->config.user_agent == "codex");
+    CHECK(merged_env->sources.user_agent == config::Source::LubancodeEnv);
+
+    env.luban_user_agent = "cursor";
+    auto merged_luban_env = config::MergeConfig(env, std::nullopt, switch_p2);
+    REQUIRE(merged_luban_env.has_value());
+    config::ApplyConfiguredActiveProvider(*merged_luban_env);
+    CHECK(merged_luban_env->config.user_agent == "cursor");
+    CHECK(merged_luban_env->sources.user_agent == config::Source::LubanEnv);
+
+    // 4. ProvidersToJson 非空才写 user_agent,UpdateUserAgentInConfigFile 支持写与删,指纹感知变更
+    TempCwdDir cwd;
+    const std::filesystem::path path = std::filesystem::path(cwd.Path()) / ".lubancode" / "config.json";
+    cwd.WriteFile(".lubancode/config.json", R"({"model":"m"})");
+    REQUIRE(config::UpdateProvidersInConfigFile(path.string(), *global_parsed->providers).has_value());
+    const nlohmann::json written = nlohmann::json::parse(cwd.ReadFile(".lubancode/config.json"));
+    CHECK_FALSE(written["providers"][0].contains("user_agent"));
+    CHECK(written["providers"][1]["user_agent"] == "kimi-cli");
+
+    REQUIRE(config::UpdateUserAgentInConfigFile(path.string(), "RooCode/3.36.0").has_value());
+    CHECK(nlohmann::json::parse(cwd.ReadFile(".lubancode/config.json"))["user_agent"] == "RooCode/3.36.0");
+    REQUIRE(config::UpdateUserAgentInConfigFile(path.string(), "").has_value());
+    CHECK_FALSE(nlohmann::json::parse(cwd.ReadFile(".lubancode/config.json")).contains("user_agent"));
+
+    const std::string fp_before = config::ProviderConnectionFingerprint(global_parsed->providers->at(0));
+    auto modified = global_parsed->providers->at(0);
+    modified.user_agent = "KimiCLI/1.12.0";
+    CHECK(config::ProviderConnectionFingerprint(modified) != fp_before);
+}

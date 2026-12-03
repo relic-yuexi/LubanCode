@@ -1817,8 +1817,8 @@ void TerminalSessionController::AssembleDispatchContext() {
     };
     materials.model.fetch_models = [this]()
         -> std::expected<std::vector<std::pair<std::string, std::string>>, std::string> {
-        const auto headers = lubancode::config::ResolveProviderHeaderTemplates(
-            config.extra_headers, config.auth_token);
+        const auto headers = lubancode::config::ResolveEffectiveProviderHeaders(
+            config.extra_headers, config.auth_token, config.user_agent);
         auto listed = lubancode::api::ListModels(config.wire, config.base_url, config.auth_token,
                                                  config.connect_timeout_ms,
                                                  config.request_timeout_secs, headers);

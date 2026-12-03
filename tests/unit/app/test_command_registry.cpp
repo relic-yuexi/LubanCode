@@ -38,6 +38,7 @@ const std::vector<lubancode::cli::SlashCommand>& AllCommandEnums() {
     static const std::vector<lubancode::cli::SlashCommand> all = {
         lubancode::cli::SlashCommand::Image,      lubancode::cli::SlashCommand::Help,
         lubancode::cli::SlashCommand::Model,      lubancode::cli::SlashCommand::Provider,
+        lubancode::cli::SlashCommand::UserAgent,
         lubancode::cli::SlashCommand::Config,     lubancode::cli::SlashCommand::Update,
         lubancode::cli::SlashCommand::Init,       lubancode::cli::SlashCommand::Language,
         lubancode::cli::SlashCommand::Worktree,   lubancode::cli::SlashCommand::Clear,
@@ -73,9 +74,9 @@ const std::vector<lubancode::cli::SlashCommand>& AllCommandEnums() {
 
 }  // namespace
 
-TEST_CASE("命令注册表:58 案齐整,枚举可对") {
+TEST_CASE("命令注册表:59 案齐整,枚举可对") {
     const std::vector<lubancode::app::SlashCommandSpec>& table = lubancode::app::SlashCommandTable();
-    REQUIRE(table.size() == 58);
+    REQUIRE(table.size() == 59);
 
     SUBCASE("枚举逐一在表,无重复") {
         std::set<int> seen;
