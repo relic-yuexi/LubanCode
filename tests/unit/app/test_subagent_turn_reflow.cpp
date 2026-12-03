@@ -23,7 +23,6 @@
 #include "cli/transcript.hpp"
 #include "hooks/dispatcher.hpp"
 #include "hooks/middleware.hpp"
-#include "runtime/hook_host_services.hpp"
 #include "runtime/id_authority.hpp"
 #include "runtime/turn_event_adapter.hpp"
 #include "tools/agent_tool.hpp"
@@ -108,7 +107,7 @@ public:
         return nlohmann::json{{"type", "object"}, {"properties", nlohmann::json::object()}};
     }
 
-    Result execute(const nlohmann::json& /*input*/, const tools::ToolExecutionContext& /*ctx*/) override {
+    Result execute(const nlohmann::json& /*input*/) override {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (agent_tool_.HasRunningTasks() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -163,7 +162,11 @@ TEST_CASE("RunTurn 步间回流:同回合等完两只后台子代理后下一步
     main_registry.Register(std::move(agent_tool));
     main_registry.Register(std::make_unique<WaitAllSubagentsSettledTool>(*agent_tool_ptr));
 
-    agent::Agent loop(main_backend, main_registry, "model", "system", /*max_steps=*/8);
+    agent::AgentProfile main_profile;
+    main_profile.request.model = "model";
+    main_profile.system_prompt = "system";
+    main_profile.runtime.max_steps_per_turn = 8;
+    agent::Agent loop(main_backend, main_registry, std::move(main_profile));
     bool base_inbox_polled = false;
     {
         agent::AgentWiring pre_wiring;
@@ -202,7 +205,7 @@ TEST_CASE("RunTurn 步间回流:同回合等完两只后台子代理后下一步
     ctx.user_input = "并行摸排两处链路并汇总";
     ctx.auto_confirm = true;
     ctx.always_allowed_tools = &session_allowed;
-    ctx.theme = cli::MakePlainTheme();
+    ctx.theme = cli::Theme{};
     ctx.context_tracker = &tracker;
     ctx.registry = &main_registry;
     ctx.is_console = false;
@@ -273,7 +276,6 @@ TEST_CASE("RunTurn 准入阻断保账:PreUser 阻断本轮时不消费待投递�
 
     // 配一只 PreUser 拒绝中间件:本轮在准入口被拦下,模型零请求。
     hooks::middleware::MiddlewarePool pool;
-    runtime::AddBuiltinRequestSlots(pool);
     hooks::middleware::MiddlewareDefinition deny_def;
     deny_def.point = hooks::middleware::HookPoint::PreUser;
     deny_def.name = "test.block_user";
@@ -292,7 +294,11 @@ TEST_CASE("RunTurn 准入阻断保账:PreUser 阻断本轮时不消费待投递�
         std::make_shared<hooks::middleware::MiddlewareDispatcher>(std::move(*published)));
 
     tools::ToolRegistry main_registry;
-    agent::Agent loop(main_backend, main_registry, "model", "system", /*max_steps=*/4);
+    agent::AgentProfile loop_profile;
+    loop_profile.request.model = "model";
+    loop_profile.system_prompt = "system";
+    loop_profile.runtime.max_steps_per_turn = 4;
+    agent::Agent loop(main_backend, main_registry, std::move(loop_profile));
     std::set<std::string> session_allowed;
     cli::ContextTracker tracker(128000);
     std::vector<cli::TranscriptItem> transcript;
@@ -307,7 +313,7 @@ TEST_CASE("RunTurn 准入阻断保账:PreUser 阻断本轮时不消费待投递�
         blocked_ctx.user_input = "被拦截的输入";
         blocked_ctx.auto_confirm = true;
         blocked_ctx.always_allowed_tools = &session_allowed;
-        blocked_ctx.theme = cli::MakePlainTheme();
+        blocked_ctx.theme = cli::Theme{};
         blocked_ctx.context_tracker = &tracker;
         blocked_ctx.registry = &main_registry;
         blocked_ctx.hook_dispatcher = &blocking_dispatcher;
@@ -336,7 +342,7 @@ TEST_CASE("RunTurn 准入阻断保账:PreUser 阻断本轮时不消费待投递�
     pass_ctx.user_input = "放行的下一轮输入";
     pass_ctx.auto_confirm = true;
     pass_ctx.always_allowed_tools = &session_allowed;
-    pass_ctx.theme = cli::MakePlainTheme();
+    pass_ctx.theme = cli::Theme{};
     pass_ctx.context_tracker = &tracker;
     pass_ctx.registry = &main_registry;
     pass_ctx.is_console = false;
