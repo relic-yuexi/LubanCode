@@ -96,6 +96,27 @@ TEST_CASE("ResolveProviderHeaderTemplates: 只在发请求前替换 key 占位�
     CHECK(headers.at("X-Mix") == "a-secret-b");
 }
 
+TEST_CASE("ResolveEffectiveProviderHeaders: user_agent 预设展开、自定义串与大小写去重") {
+    // 1. user_agent 为空时保持模板展开结果原样(含 extra_headers 自带 User-Agent)
+    const auto untouched = config::ResolveEffectiveProviderHeaders(
+        {{"x-api-key", "${LUBANCODE_API_KEY}"}, {"user-agent", "legacy-ua/1.0"}}, "secret", "");
+    CHECK(untouched.at("x-api-key") == "secret");
+    CHECK(untouched.at("user-agent") == "legacy-ua/1.0");
+    CHECK(untouched.count("User-Agent") == 0);
+
+    // 2. 预设名展开并先清理小写异体键 user-agent,不留同名双键
+    const auto preset_headers = config::ResolveEffectiveProviderHeaders(
+        {{"x-api-key", "${LUBANCODE_API_KEY}"}, {"user-agent", "legacy-ua/1.0"}}, "secret", "kimi");
+    CHECK(preset_headers.at("x-api-key") == "secret");
+    CHECK(preset_headers.count("user-agent") == 0);
+    CHECK(preset_headers.at("User-Agent") == "KimiCLI/1.12.0");
+
+    // 3. 任意自定义字符串原样写入 User-Agent
+    const auto custom_headers = config::ResolveEffectiveProviderHeaders(
+        {}, "", "MyCustomIDE/3.2 (Windows NT 10.0)");
+    CHECK(custom_headers.at("User-Agent") == "MyCustomIDE/3.2 (Windows NT 10.0)");
+}
+
 TEST_CASE("内置 Claude 5 档位直接写在模型 reasoning 里") {
     const auto catalog = config::ParseProviderCatalogJson(
         config::embedded::kProviderCatalogJson, "<embedded>");

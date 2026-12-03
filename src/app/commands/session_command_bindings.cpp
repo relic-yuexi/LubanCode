@@ -34,7 +34,7 @@ std::vector<SlashCommandSpec> BuildSessionSlashCommandTable(const SessionCommand
     // 枚举与执行器:命令词汇在 cli::SlashCommandDescriptors(),这里不
     // 重写名字(HC-05);材料在绑定期闭包捕获(HC-06)。
     std::vector<SlashCommandSpec> table;
-    table.reserve(58);
+    table.reserve(59);
 
     // 过渡域:/insights 与 /prompt(audit 委托在 FD-06 占件里)的 handler
     // 仍吃 SlashDispatchContext,这里包一层;FD-06 合入迁走后删。
@@ -82,6 +82,11 @@ std::vector<SlashCommandSpec> BuildSessionSlashCommandTable(const SessionCommand
     table.push_back({lubancode::cli::SlashCommand::Provider,
                      SlashCommandHandler{[settings](const lubancode::cli::ParsedSlashCommand& parsed) {
                          return HandleSlashProvider(settings, parsed);
+                     }},
+                     false, false});
+    table.push_back({lubancode::cli::SlashCommand::UserAgent,
+                     SlashCommandHandler{[settings](const lubancode::cli::ParsedSlashCommand& parsed) {
+                         return HandleSlashUserAgent(settings, parsed);
                      }},
                      false, false});
     table.push_back({lubancode::cli::SlashCommand::Config,

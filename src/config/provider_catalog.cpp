@@ -905,4 +905,27 @@ std::map<std::string, std::string> ResolveProviderHeaderTemplates(
     return resolved;
 }
 
+std::map<std::string, std::string> ResolveEffectiveProviderHeaders(
+    const std::map<std::string, std::string>& headers, const std::string& api_key,
+    std::string_view user_agent) {
+    auto resolved = ResolveProviderHeaderTemplates(headers, api_key);
+    const std::string effective_ua = ResolveUserAgentValue(user_agent);
+    if (!effective_ua.empty() && ValidateUserAgentValue(effective_ua).has_value()) {
+        for (auto it = resolved.begin(); it != resolved.end();) {
+            std::string lower_name;
+            lower_name.reserve(it->first.size());
+            for (const char ch : it->first) {
+                lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+            }
+            if (lower_name == "user-agent") {
+                it = resolved.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        resolved["User-Agent"] = effective_ua;
+    }
+    return resolved;
+}
+
 }  // namespace lubancode::config

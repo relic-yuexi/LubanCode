@@ -197,6 +197,13 @@ ParsedProviderCommand ParseProviderCommand(const std::string& args) {
             parsed.value = Trim(args.substr(pos));
             return parsed;
         }
+        if (field_lower == "user_agent" || field_lower == "user-agent") {
+            parsed.action = ProviderCommandAction::Set;
+            parsed.name = *name_tok;
+            parsed.field = "user_agent";
+            parsed.value = Trim(args.substr(pos));
+            return parsed;
+        }
         if (field_lower == "extra_header") {
             // header 名字保留原始大小写——HTTP 头名字大小写是用户自己敲的
             // 原样,这一层不该悄悄改掉。
@@ -258,6 +265,7 @@ ParsedProviderCommand ParseProviderCommand(const std::string& args) {
     bool saw_model = false;
     bool saw_effort = false;
     bool saw_window = false;
+    bool saw_user_agent = false;
     for (std::size_t i = 4; i < words.size();) {
         if (i + 1 >= words.size()) {
             parsed.action = ProviderCommandAction::Invalid;
@@ -280,6 +288,9 @@ ParsedProviderCommand ParseProviderCommand(const std::string& args) {
         } else if (option == "--window" && !saw_window) {
             parsed.window = value;
             saw_window = true;
+        } else if (option == "--user-agent" && !saw_user_agent) {
+            parsed.user_agent = value;
+            saw_user_agent = true;
         } else {
             parsed.action = ProviderCommandAction::Invalid;
             return parsed;
@@ -843,6 +854,8 @@ const std::vector<SlashCommandDescriptor>& SlashCommandDescriptors() {
         {SlashCommand::Help, "help", "slash.desc.help", true},
         {SlashCommand::Model, "model", "slash.desc.model", true},
         {SlashCommand::Provider, "provider", "slash.desc.provider", true},
+        {SlashCommand::UserAgent, "user-agent", "slash.desc.user_agent", true},
+        {SlashCommand::UserAgent, "ua", nullptr, false},
         {SlashCommand::Worktree, "worktree", "slash.desc.worktree", true},
         {SlashCommand::Config, "config", "slash.desc.config", true},
         {SlashCommand::Update, "update", "slash.desc.update", true},

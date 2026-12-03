@@ -249,6 +249,11 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
 // (沿用 /model 那套 UpdateLanguageInConfigFile),没有就提示只在本会话生效。
 void HandleLanguageCommand(const std::string& args, std::optional<std::string>& config_file_path);
 
+void HandleUserAgentCommand(const std::string& raw_args, lubancode::config::ConfigResult& config_result,
+                            std::string& active_provider, RebuildableBackend& real_backend,
+                            std::optional<std::string>& config_file_path,
+                            const lubancode::cli::Theme& theme);
+
 
 // --config、/config 共用:打印最终生效的配置和每个字段的来源。session_model
 // 有值时(/config 场景)额外打一行"本会话实际在用的 model"——/model 切换
@@ -309,6 +314,8 @@ struct SettingsCommandContext {
 
 CommandFlow HandleSlashProvider(const SettingsCommandContext& ctx,
                                 const lubancode::cli::ParsedSlashCommand& parsed);
+CommandFlow HandleSlashUserAgent(const SettingsCommandContext& ctx,
+                                 const lubancode::cli::ParsedSlashCommand& parsed);
 CommandFlow HandleSlashConfig(const SettingsCommandContext& ctx,
                               const lubancode::cli::ParsedSlashCommand& parsed);
 CommandFlow HandleSlashUpdate(const SettingsCommandContext& ctx,

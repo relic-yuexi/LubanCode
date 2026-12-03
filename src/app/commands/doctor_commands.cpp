@@ -1204,7 +1204,8 @@ void RunStreamUsageProbe(const DoctorContext& context) {
     // 探针 backend:与正常请求同一套地址/密钥/超时/extra_body,唯独
     // stream_usage 强制为 true——要试的就是这个能力。
     const auto headers =
-        lubancode::config::ResolveProviderHeaderTemplates(config.extra_headers, config.auth_token);
+        lubancode::config::ResolveEffectiveProviderHeaders(config.extra_headers, config.auth_token,
+                                                           config.user_agent);
     lubancode::api::chat::ChatRequestOptions options;
     options.reasoning_param = config.think_param;
     options.stream_usage = true;

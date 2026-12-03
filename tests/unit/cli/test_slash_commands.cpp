@@ -780,7 +780,7 @@ TEST_CASE("AllSlashReservedWords: 保留词覆盖帮助名单与全部隐藏词/
         CHECK_MESSAGE(reserved_set.count(word) == 1, word);
     }
     // 纯别名不进帮助面。
-    for (const char* alias : {"/quit", "/lang", "/bg"}) {
+    for (const char* alias : {"/quit", "/lang", "/bg", "/ua"}) {
         CHECK_MESSAGE(help_names.count(alias) == 0, alias);
     }
 }
@@ -866,4 +866,30 @@ TEST_CASE("ParseSlashCommand: /instructions 认词,二级解析四路分明") {
     const auto bad = cli::ParseInstructionsCommand("Frobnicate x");
     CHECK(bad.action == IA::Invalid);
     CHECK(bad.bad_word == "Frobnicate");
+}
+
+TEST_CASE("ParseSlashCommand & ParseProviderCommand: /user-agent (/ua) 与 provider user_agent 子命令") {
+    const auto full = cli::ParseSlashCommand("/user-agent claude-code");
+    CHECK(full.command == cli::SlashCommand::UserAgent);
+    CHECK(full.args == "claude-code");
+
+    const auto alias = cli::ParseSlashCommand("/UA claude-cli/2.1.76 (external, cli)");
+    CHECK(alias.command == cli::SlashCommand::UserAgent);
+    CHECK(alias.args == "claude-cli/2.1.76 (external, cli)");
+
+    const auto set_ua = cli::ParseProviderCommand("set kimi user_agent claude-cli/2.1.76 (external, cli)");
+    CHECK(set_ua.action == cli::ProviderCommandAction::Set);
+    CHECK(set_ua.name == "kimi");
+    CHECK(set_ua.field == "user_agent");
+    CHECK(set_ua.value == "claude-cli/2.1.76 (external, cli)");
+
+    const auto clear_ua = cli::ParseProviderCommand("set kimi user-agent");
+    CHECK(clear_ua.action == cli::ProviderCommandAction::Set);
+    CHECK(clear_ua.field == "user_agent");
+    CHECK(clear_ua.value.empty());
+
+    const auto add_ua = cli::ParseProviderCommand(
+        "add demo https://api.example.com/v1 chat --key sk-1 --model m1 --user-agent kimi-cli");
+    CHECK(add_ua.action == cli::ProviderCommandAction::Add);
+    CHECK(add_ua.user_agent == "kimi-cli");
 }

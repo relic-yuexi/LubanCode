@@ -137,6 +137,17 @@ std::string AuthDisplayLine(const config::ProviderConfig& draft) {
     return std::string();
 }
 
+std::string UserAgentDisplayLine(const config::ProviderConfig& draft) {
+    if (draft.user_agent.empty()) {
+        return tr("provider_wizard.user_agent.unset");
+    }
+    if (const config::UserAgentPreset* preset = config::MatchUserAgentPresetByValue(draft.user_agent);
+        preset != nullptr) {
+        return preset->name + " (" + preset->value + ")";
+    }
+    return draft.user_agent;
+}
+
 // 面板标题:add 与 edit 各一顶帽子,一眼分清这次进来是添新的还是改旧的。
 std::string WizardTitle(const ProviderWizardState& state) {
     return tr(state.edit_mode ? "provider_wizard.edit.title" : "provider_wizard.title");
@@ -661,8 +672,13 @@ StepResult RunModelStep(WizardIO& io, ProviderWizardState& state) {
 
 StepResult TryFetchAndPick(WizardIO& io, ProviderWizardState& state) {
     if (!state.models_valid) {
-        const auto fetched =
-            io.fetch_models(state.draft.wire, state.draft.base_url, FetchKeyForDraft(state.draft));
+        const std::string key = FetchKeyForDraft(state.draft);
+        const auto fetched = io.fetch_models_with_headers
+                                 ? io.fetch_models_with_headers(
+                                       state.draft.wire, state.draft.base_url, key,
+                                       config::ResolveEffectiveProviderHeaders(state.draft.extra_headers, key,
+                                                                               state.draft.user_agent))
+                                 : io.fetch_models(state.draft.wire, state.draft.base_url, key);
         if (!fetched.has_value()) {
             // 失败页:错误要短、贴着当前字段;去路摆明。
             state.last_fetch_error = fetched.error();
@@ -720,6 +736,8 @@ StepResult RunModelFetchFailed(WizardIO& io, ProviderWizardState& state, const a
     const bool offer_add_v1 = error.kind == api::ErrorKind::HttpStatus && error.http_status == 404 &&
                               is_openai_compatible &&
                               state.draft.base_url.find("/v1") == std::string::npos;
+    const bool offer_user_agent =
+        error.kind == api::ErrorKind::HttpStatus && (error.http_status == 401 || error.http_status == 403);
 
     while (true) {
         std::vector<WizardChoiceItem> items;
@@ -731,6 +749,10 @@ StepResult RunModelFetchFailed(WizardIO& io, ProviderWizardState& state, const a
         items.push_back({tr("provider_wizard.model.opt_back_wire"), {}});
         items.push_back({tr("provider_wizard.model.opt_back_url"), {}});
         items.push_back({tr("provider_wizard.model.opt_retry"), {}});
+        if (offer_user_agent) {
+            items.push_back({tr("provider_wizard.model.opt_user_agent"),
+                             UserAgentDisplayLine(state.draft)});
+        }
 
         WizardFrame frame;
         frame.title = WizardTitle(state);
@@ -764,9 +786,12 @@ StepResult RunModelFetchFailed(WizardIO& io, ProviderWizardState& state, const a
                 return Goto(ProviderWizardStep::Wire);  // 直达接口格式,不层层倒退
             case 2:
                 return Goto(ProviderWizardStep::BaseUrl);
-            default:
+            case 3:
                 state.models_valid = false;
                 return TryFetchAndPick(io, state);  // 重试
+            default:
+                state.return_to = ProviderWizardStep::Model;
+                return Goto(ProviderWizardStep::UserAgent);
         }
     }
 }
@@ -833,7 +858,7 @@ StepResult RunExtraBodyStep(WizardIO& io, ProviderWizardState& state) {
         }
         state.extra_body_set = true;
         state.last_error.clear();
-        return AfterEdit(state, ProviderWizardStep::Confirm);
+        return AfterEdit(state, ProviderWizardStep::UserAgent);
     }
     nlohmann::json parsed;
     try {
@@ -849,7 +874,112 @@ StepResult RunExtraBodyStep(WizardIO& io, ProviderWizardState& state) {
     state.draft.extra_body = std::move(parsed);
     state.extra_body_set = true;
     state.last_error.clear();
-    return AfterEdit(state, ProviderWizardStep::Confirm);
+    return AfterEdit(state, ProviderWizardStep::UserAgent);
+}
+
+StepResult RunUserAgentStep(WizardIO& io, ProviderWizardState& state) {
+    const auto& presets = config::UserAgentPresets();
+    while (true) {
+        std::vector<WizardChoiceItem> items;
+        items.reserve(presets.size() + 2);
+        items.push_back({tr("provider_wizard.user_agent.opt_default"),
+                         tr("provider_wizard.user_agent.desc_default")});
+        for (const auto& preset : presets) {
+            items.push_back({preset.name, preset.value});
+        }
+        items.push_back({tr("provider_wizard.user_agent.opt_custom"),
+                         tr("provider_wizard.user_agent.desc_custom")});
+
+        std::size_t default_index = 0;
+        if (!state.draft.user_agent.empty()) {
+            default_index = items.size() - 1;
+            if (const auto* matched = config::MatchUserAgentPresetByValue(state.draft.user_agent);
+                matched != nullptr) {
+                for (std::size_t i = 0; i < presets.size(); ++i) {
+                    if (presets[i].id == matched->id) {
+                        default_index = i + 1;
+                        break;
+                    }
+                }
+            }
+        }
+
+        WizardFrame frame;
+        frame.title = WizardTitle(state);
+        frame.progress = trf("provider_wizard.progress", 8, kProviderWizardStepCount);
+        frame.body = {tr("provider_wizard.user_agent.hint")};
+        if (state.user_agent_set || !state.draft.user_agent.empty()) {
+            frame.body.push_back(trf("provider_wizard.current_value", UserAgentDisplayLine(state.draft)));
+        }
+        frame.error = state.last_error;
+        frame.footer = tr("provider_wizard.footer.back");
+
+        const ChoiceNav choice = ReadChoiceNav(io, frame, items, default_index);
+        if (!choice.index.has_value()) {
+            if (choice.nav == WizardInputEvent::Kind::Back) {
+                return Goto(ProviderWizardStep::ExtraBody);
+            }
+            return Cancel();
+        }
+        state.last_error.clear();
+        if (*choice.index == 0) {
+            if (!state.draft.user_agent.empty()) {
+                state.models_valid = false;
+            }
+            state.draft.user_agent.clear();
+            state.user_agent_set = true;
+            return AfterEdit(state, ProviderWizardStep::Confirm);
+        }
+        if (*choice.index <= presets.size()) {
+            const std::string& next_ua = presets[*choice.index - 1].value;
+            if (state.draft.user_agent != next_ua) {
+                state.models_valid = false;
+            }
+            state.draft.user_agent = next_ua;
+            state.user_agent_set = true;
+            return AfterEdit(state, ProviderWizardStep::Confirm);
+        }
+
+        // 自定义输入子页:Back 回到上面的预设选择菜单,不直接退到 extra_body。
+        while (true) {
+            WizardFrame custom_frame;
+            custom_frame.title = WizardTitle(state);
+            custom_frame.progress = trf("provider_wizard.progress", 8, kProviderWizardStepCount);
+            custom_frame.body = {tr("provider_wizard.user_agent.custom_hint")};
+            if (!state.draft.user_agent.empty()) {
+                custom_frame.body.push_back(trf("provider_wizard.current_value", state.draft.user_agent));
+            }
+            custom_frame.error = state.last_error;
+            custom_frame.prompt = tr("provider_wizard.user_agent.prompt");
+            custom_frame.footer = tr("provider_wizard.footer.back");
+
+            const WizardInputEvent event = ReadTextEvent(io, custom_frame);
+            if (event.kind == WizardInputEvent::Kind::Back) {
+                state.last_error.clear();
+                break;  // 回到选择菜单
+            }
+            if (event.kind != WizardInputEvent::Kind::Submitted) {
+                return Cancel();
+            }
+            if (event.text.empty()) {
+                state.user_agent_set = true;
+                state.last_error.clear();
+                return AfterEdit(state, ProviderWizardStep::Confirm);
+            }
+            if (const auto valid = config::ValidateUserAgentValue(event.text); !valid.has_value()) {
+                state.last_error = valid.error();
+                continue;
+            }
+            const std::string resolved = config::ResolveUserAgentValue(event.text);
+            if (state.draft.user_agent != resolved) {
+                state.models_valid = false;
+            }
+            state.draft.user_agent = resolved;
+            state.user_agent_set = true;
+            state.last_error.clear();
+            return AfterEdit(state, ProviderWizardStep::Confirm);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -874,6 +1004,7 @@ std::vector<std::string> SummaryLines(const ProviderWizardState& state) {
         trf("provider_wizard.summary.extra_body",
             p.extra_body.empty() ? tr("provider_wizard.extra_body.unset")
                                   : trf("provider_wizard.extra_body.summary", p.extra_body.size())),
+        trf("provider_wizard.summary.user_agent", UserAgentDisplayLine(p)),
     };
     if (p.context_window_tokens > 0) {
         lines.push_back(trf("provider_wizard.summary.window", p.context_window_tokens));
@@ -885,7 +1016,7 @@ StepResult RunConfirmStep(WizardIO& io, ProviderWizardState& state) {
     while (true) {
         WizardFrame frame;
         frame.title = WizardTitle(state);
-        frame.progress = trf("provider_wizard.progress", 8, kProviderWizardStepCount);
+        frame.progress = trf("provider_wizard.progress", 9, kProviderWizardStepCount);
         frame.body = SummaryLines(state);
         frame.body.push_back(tr("provider_wizard.confirm.hint"));
         frame.error = state.last_error;
@@ -894,7 +1025,7 @@ StepResult RunConfirmStep(WizardIO& io, ProviderWizardState& state) {
 
         const WizardInputEvent event = ReadTextEvent(io, frame);
         if (event.kind == WizardInputEvent::Kind::Back) {
-            return Goto(ProviderWizardStep::ExtraBody);
+            return Goto(ProviderWizardStep::UserAgent);
         }
         if (event.kind != WizardInputEvent::Kind::Submitted) {
             return Cancel();
@@ -906,9 +1037,9 @@ StepResult RunConfirmStep(WizardIO& io, ProviderWizardState& state) {
             return NoSave();
         }
         // 数字 = 跳回对应单项改,改完回汇总,后续无关步骤不重走。
-        // 中文输入法送来的全角 １..７ 也认，免得看着是数字却报坏输入。
+        // 中文输入法送来的全角 １..８ 也认，免得看着是数字却报坏输入。
         const std::optional<int> item_number = ParseConfirmItemNumber(event.text);
-        if (!item_number.has_value() || *item_number < 1 || *item_number > 7) {
+        if (!item_number.has_value() || *item_number < 1 || *item_number > 8) {
             state.last_error = tr("provider_wizard.confirm.bad_number");
             continue;
         }
@@ -956,6 +1087,9 @@ std::optional<ProviderWizardOutcome> RunWizardLoop(WizardIO& io, ProviderWizardS
                 break;
             case ProviderWizardStep::ExtraBody:
                 result = RunExtraBodyStep(io, state);
+                break;
+            case ProviderWizardStep::UserAgent:
+                result = RunUserAgentStep(io, state);
                 break;
             case ProviderWizardStep::Confirm:
                 result = RunConfirmStep(io, state);
@@ -1102,6 +1236,7 @@ std::optional<ProviderWizardOutcome> RunProviderEditWizard(WizardIO& io,
     state.model_set = true;
     state.effort_set = true;
     state.extra_body_set = true;
+    state.user_agent_set = true;
     state.key_env_explicit = true;  // 配置里带的 key_env 是显式值,回车保留
     state.models_valid = false;  // 编辑模式模型步回车=保留,列表缓存压根不用
     state.step = ProviderWizardStep::Confirm;  // 起手直接进汇总页
@@ -1144,6 +1279,9 @@ std::vector<std::string> ProviderEditDiffLines(const config::ProviderConfig& ori
                           effort_of(o), effort_of(p)));
     lines.push_back(field(o.extra_body != p.extra_body, "provider_wizard.summary.extra_body",
                           "provider_wizard.edit.diff.extra_body", extra_of(o), extra_of(p)));
+    lines.push_back(field(o.user_agent != p.user_agent, "provider_wizard.summary.user_agent",
+                          "provider_wizard.edit.diff.user_agent", UserAgentDisplayLine(o),
+                          UserAgentDisplayLine(p)));
     if (!any_changed) {
         lines.push_back(tr("provider_wizard.edit.diff_none"));
     }
@@ -1248,6 +1386,7 @@ std::optional<ProviderWizardOutcome> RunProviderPresetWizard(
         confirm_state.model_set = true;
         confirm_state.effort_set = true;
         confirm_state.extra_body_set = true;
+        confirm_state.user_agent_set = true;
         confirm_state.key_env_explicit = true;
         confirm_state.models.reserve(preset.models.size());
         for (const auto& model : preset.models) {

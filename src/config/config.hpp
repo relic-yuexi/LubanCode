@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -200,6 +201,23 @@ enum class ProviderAuthMode { None, Env, Inline };
 std::expected<ProviderAuthMode, std::string> ParseProviderAuthMode(const std::string& raw);
 std::string ProviderAuthModeName(ProviderAuthMode mode);
 
+// 内置软件 User-Agent 预设(方便兼容 Coding Plan / 中转服务的客户端白名单校验)。
+// 用户既可写预设 id / 别名(如 "claude-code"、"kimi"、"codex"),也可写任意自定义
+// User-Agent 字符串;空串或 default/off/none/clear 表示恢复默认(不覆盖 User-Agent)。
+struct UserAgentPreset {
+    std::string id;                    // 规范标识,如 "claude-code"
+    std::string name;                  // 展示名称,如 "Claude Code"
+    std::string value;                 // 实际发送的 HTTP User-Agent 头值
+    std::vector<std::string> aliases;  // 可选简写别名,如 {"claude", "claude-cli"}
+};
+
+const std::vector<UserAgentPreset>& UserAgentPresets();
+const UserAgentPreset* FindUserAgentPreset(std::string_view token);
+const UserAgentPreset* MatchUserAgentPresetByValue(std::string_view ua_value);
+std::expected<void, std::string> ValidateUserAgentValue(std::string_view raw);
+std::string ResolveUserAgentValue(std::string_view raw);
+bool IsClearUserAgentToken(std::string_view raw);
+
 // 一家模型服务端的会话配置。默认走 key_env(只记密钥所在环境变量的名字，
 // 不落明文)；/provider add 向导允许直接贴 key 落盘到 api_key 字段。走哪条
 // 路由 auth 显式决定(三态见上);旧配置没有 auth 时按 api_key 有无迁移。
@@ -287,6 +305,10 @@ struct ProviderConfig {
     // (包括 Authorization——想用自定义鉴权头,用户自己对后果负责)。默认
     // 空,表示不加任何额外头。
     std::map<std::string, std::string> extra_headers;
+    // user_agent:该端请求模型 API 与 /models 列表时发送的 User-Agent(可填
+    // 内置软件预设名如 claude-code/codex/kimi-cli/roocode/cline/cursor/
+    // opencode,或任意自定义 UA 字符串)。空 = 不覆盖底层默认头。
+    std::string user_agent;
 };
 
 // tool_search(延迟挂载)的阈值默认值:注册表总工具数超过这个数才启用
@@ -655,6 +677,10 @@ struct Config {
     // 不加任何东西)。
     nlohmann::json extra_body = nlohmann::json::object();
     std::map<std::string, std::string> extra_headers;
+    // user_agent:模型 API 与 /models 探测请求使用的 User-Agent。优先级:
+    // LUBAN_USER_AGENT > LUBANCODE_USER_AGENT > 项目级/全局级配置与激活的
+    // provider 条目 > 空(不覆盖)。出站前经 ResolveUserAgentValue 展开预设名。
+    std::string user_agent;
     // (旧字段 max_context_chars 已随字节轴裁剪拆除:合并层不再有这只字段,
     // 旧配置文件/环境变量里的同名键读入后只打弃用提示,不生效。)
     // max_steps_per_turn(旧名 max_turns):agent 主循环一次 Run() 最多跟
@@ -828,6 +854,7 @@ struct ConfigSources {
     Source active_provider = Source::Default;
     Source extra_body = Source::Default;
     Source extra_headers = Source::Default;
+    Source user_agent = Source::Default;
     Source providers = Source::Default;
     Source status_panel = Source::Default;
     Source subagent = Source::Default;  // 子代理段:配置文件或默认
@@ -954,6 +981,7 @@ struct FileConfig {
     // mcpServers——只从配置文件来,没有环境变量、没有内置默认值这两级)。
     std::optional<nlohmann::json> extra_body;
     std::optional<std::map<std::string, std::string>> extra_headers;
+    std::optional<std::string> user_agent;
     // tool_search:延迟挂载阈值,非负整数(0 = 永不延迟)。
     std::optional<int> tool_search_threshold;
     // 动态工具 P4:延迟挂载的 token 预算门,非负整数(0 = 关掉这道门,
@@ -1010,10 +1038,12 @@ struct LubancodeEnvValues {
     std::optional<std::string> luban_base_url;
     std::optional<std::string> luban_api_key;
     std::optional<std::string> luban_model;
+    std::optional<std::string> luban_user_agent;  // LUBAN_USER_AGENT
     std::optional<std::string> wire;
     std::optional<std::string> base_url;
     std::optional<std::string> api_key;
     std::optional<std::string> model;
+    std::optional<std::string> user_agent;        // LUBANCODE_USER_AGENT
     // 已死字段 max_context_chars(LUBANCODE_MAX_CONTEXT)的影子位:字节轴
     // 裁剪拆除后不再生效,只为 MergeConfig 打弃用提示留记号,值不参与合并。
     std::optional<std::size_t> max_context_chars;
@@ -1163,6 +1193,8 @@ bool SetProviderStreamUsage(std::vector<ProviderConfig>& providers, const std::s
 // 值"的头,而是压根不发)。找不到 name 返回 false、原样不动。
 bool SetProviderExtraHeader(std::vector<ProviderConfig>& providers, const std::string& name,
                              const std::string& header_name, const std::string& value);
+bool SetProviderUserAgent(std::vector<ProviderConfig>& providers, const std::string& name,
+                          const std::string& user_agent);
 
 // 纯函数,不摸文件:把 name 对应那条 provider 的鉴权模式整个换成 mode
 // (连同字段语义一起换:none 允许 key_env 空、inline 要求 api_key 非空)。
@@ -1324,6 +1356,9 @@ std::expected<bool, std::string> UpdateProviderModelInConfigFile(const std::stri
 // 调用,沿用 /model 那套写回)。
 std::expected<void, std::string> UpdateLanguageInConfigFile(const std::string& file_path,
                                                               const std::string& language);
+// 只更新顶层 user_agent 字段(空串表示删除该字段),其余字段原样保留。
+std::expected<void, std::string> UpdateUserAgentInConfigFile(const std::string& file_path,
+                                                             const std::string& user_agent);
 
 // 渠道向导的定点更新口(QQBot Windows 修复单 §5.2):读整份原始 JSON
 //(文件不存在回空 object),供调用方只改 channels 子树后走原子写回。
@@ -1403,6 +1438,8 @@ std::expected<ProviderCommitReceipt, std::string> SetProviderStreamUsageInGlobal
 // 报错、不碰文件。
 std::expected<ProviderCommitReceipt, std::string> SetProviderExtraHeaderInGlobalConfig(
     const std::string& name, const std::string& header_name, const std::string& value);
+std::expected<ProviderCommitReceipt, std::string> SetProviderUserAgentInGlobalConfig(
+    const std::string& name, const std::string& user_agent);
 
 // /provider set auth 用:把全局配置里对应 provider 的鉴权模式换成 mode 再
 // 落盘(实际改字段那一步走 SetProviderAuthMode)。找不到名字报错、不碰文件。

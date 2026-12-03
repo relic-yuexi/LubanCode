@@ -1338,9 +1338,11 @@ int RunCli(const std::vector<std::string>& args) {
             // 才采用;失败静默回落兜底值。优先级:显式配置 > 目录 > 探测 > 兜底。
             if (!catalog_apply.context_window_tokens.has_value() &&
                 config_result->sources.context_window_tokens == lubancode::config::Source::Default) {
+                const auto probe_headers = lubancode::config::ResolveEffectiveProviderHeaders(
+                    once_config.extra_headers, once_config.auth_token, once_config.user_agent);
                 if (const auto probed = lubancode::api::ProbeModelContextWindow(
                         once_config.wire, once_config.base_url, once_config.auth_token, once_config.model,
-                        once_config.extra_headers);
+                        probe_headers);
                     probed.has_value()) {
                     once_config.context_window_tokens = *probed;
                     lubancode::platform::LogSink::Instance().Info(
