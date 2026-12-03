@@ -10,7 +10,7 @@
 
 task_ids 不填:main 看全部运行中的根任务,子代理只看自己的直接子任务;显式点名最多 16 只。include=summary(缺省)只回短快照;include=events 另回该任务 after_revision 之后至多 50 枚结构化事件(只有事件类型与工具名,不含正文与思考);include=diagnostic 只对 main 开放,回诊断计数与稳定错误码,同样不含正文、思考、Secret 与完整工具参数。
 
-看结果怎么说:health=healthy 属正常;recovering 表示断流后自动重连中(带第几次);suspect_* 表示宿主已按阶段软线显黄,硬超时与总墙钟照旧兜底,不需要你恐慌性干预。任务进终态(done/failed/cancelled)时结果与短因在 tasks[].state,详细结论等它作为工具结果回流,不要靠本工具反复打探。
+看结果怎么说:health=healthy 属正常;recovering 表示断流后自动重连中(带第几次);suspect_* 表示宿主已按阶段软线显黄,硬超时与总墙钟照旧兜底,不需要恐慌性干预。不传 task_ids 时只列运行中的任务,返回空数组代表根任务均已结束。任务进终态(done/failed/cancelled)时状态与短因在 tasks[].state,完整结论由宿主在紧接着的下一次请求边界或下一回合作为用户侧参考资料自动注入(不是 tool_result),切勿因未见 tool_result 而误判重派;若主会话无其他独立工作,直接结束当前回复等宿主自动唤醒即可,不要靠本工具循环干等。
 
 ## param.task_ids
 

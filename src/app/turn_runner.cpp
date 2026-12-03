@@ -37,6 +37,7 @@
 #include "cli/format_utils.hpp"
 #include "cli/global_notice.hpp"  // P3:无法归属的诊断进显式全局通知区
 #include "cli/i18n.hpp"
+#include "cli/queue_model.hpp"
 #include "cli/terminal_port.hpp"
 #include "cli/tool_confirm_ui.hpp"
 #include "config/model_catalog.hpp"
@@ -873,8 +874,6 @@ RunTurnResult RunTurn(TurnContext ctx) {
                       << theme.reset << "\n";
         }
     }
-    const std::string background_results =
-        completion_agent != nullptr ? completion_agent->DrainCompletionNotices() : std::string();
 
     // canonical turn id(收口审计单 P0:Hook 的 turn_id 另造一本账):每轮只
     // mint 一枚,且必须在 UserPromptSubmit 之前定下——宿主(trace 口径)发
@@ -943,26 +942,27 @@ RunTurnResult RunTurn(TurnContext ctx) {
 
     // UserPromptSubmit:用户 prompt 送模型前。可阻断(continue=false/exit 2,
     // 这一轮不发模型、不算错误),可追加 developer context(原 prompt 不动,
-    // 注入文本带来源标识单独成块,不串成一坨)。背景回流通知的"不可信参考
-    // 资料"声明也走同一口(P3 起决策与组装在 runtime::ApplyUserPromptSubmit,
-    // 这里只接阻断的收口与上屏)。此刻 hooks 上下文已带着本轮 canonical 号,
-    // prompt Hook 的 stdin payload 与后续工具/Stop 钩子挂同一轮。老路保留给
-    // 未迁移挂点;PreUser 中间件(新核)已在上面跑过,两池互不重放。
+    // 注入文本带来源标识单独成块,不串成一坨)。此刻 hooks 上下文已带着本轮
+    // canonical 号,prompt Hook 的 stdin payload 与后续工具/Stop 钩子挂同一轮。
+    // 老路保留给未迁移挂点;PreUser 中间件(新核)已在上面跑过,两池互不重放。
+    // 注意:后台子代理完成通知必须在全部前置可阻断钩子(PreUser/UserPromptSubmit/
+    // PostUser/PreTurn)放行之后才 Drain——否则钩子一拦早退,delivered 已被翻真,
+    // 子代理结论会随栈变量无声遗失。
     const lubancode::runtime::PromptGate gate = lubancode::runtime::ApplyUserPromptSubmit(
-        hook_dispatcher, effective_user_input, background_results, prepared_input->message);
+        hook_dispatcher, effective_user_input, std::string(), prepared_input->message);
     if (gate.blocked) {
         TermErr() << theme.error << tr("error.prefix") << "UserPromptSubmit 钩子阻断本轮: " << gate.block_reason
                   << theme.reset << "\n";
         return RunTurnResult{0};
     }
-    for (const std::string& ctx : gate.additional_context) {
-        prepared_input->message.content.push_back(lubancode::api::TextBlock{ctx});
+    for (const std::string& hook_ctx : gate.additional_context) {
+        prepared_input->message.content.push_back(lubancode::api::TextBlock{hook_ctx});
     }
     // PreUser 已采用的附加上下文(带来源前缀,单独成块;§4.47 追加隐藏
     // 上下文不回写原 user)。
-    for (const std::string& ctx : pre_user.additional_context) {
+    for (const std::string& hook_ctx : pre_user.additional_context) {
         prepared_input->message.content.push_back(
-            lubancode::api::TextBlock{"[PreUser 钩子附加上下文,非用户手敲]\n" + ctx});
+            lubancode::api::TextBlock{"[PreUser 钩子附加上下文,非用户手敲]\n" + hook_ctx});
     }
 
     // LuaHook 单 P0-B:PostUser(user 消息与接纳关系落稳后、模型请求准备前,
@@ -974,9 +974,9 @@ RunTurnResult RunTurn(TurnContext ctx) {
                   << theme.reset << "\n";
         return RunTurnResult{0};
     }
-    for (const std::string& ctx : post_user.context_appends) {
+    for (const std::string& hook_ctx : post_user.context_appends) {
         prepared_input->message.content.push_back(
-            lubancode::api::TextBlock{"[PostUser 钩子附加上下文,非用户手敲]\n" + ctx});
+            lubancode::api::TextBlock{"[PostUser 钩子附加上下文,非用户手敲]\n" + hook_ctx});
     }
 
     // 四层生命周期单 P2:PreTurn——用户输入被接受(UserPromptSubmit 之后)、
@@ -992,8 +992,20 @@ RunTurnResult RunTurn(TurnContext ctx) {
                       << "PreTurn 钩子否决本轮: " << pre_turn.block_reason << theme.reset << "\n";
             return RunTurnResult{0};
         }
-        for (const std::string& ctx : pre_turn.additional_context) {
-            prepared_input->message.content.push_back(lubancode::api::TextBlock{ctx});
+        for (const std::string& hook_ctx : pre_turn.additional_context) {
+            prepared_input->message.content.push_back(lubancode::api::TextBlock{hook_ctx});
+        }
+    }
+
+    // 前置准入钩子已全部放行:本轮铁定开跑,此刻安全消费待投递的后台子代理结果。
+    if (completion_agent != nullptr && completion_agent->HasUndeliveredCompletions()) {
+        if (ctx.before_drain_completions) {
+            ctx.before_drain_completions(/*mid_turn=*/false);
+        }
+        const std::string background_results = completion_agent->DrainCompletionNotices();
+        if (!background_results.empty()) {
+            prepared_input->message.content.push_back(
+                lubancode::api::TextBlock{lubancode::runtime::FormatBackgroundCompletionNotice(background_results)});
         }
     }
 
@@ -1334,6 +1346,79 @@ RunTurnResult RunTurn(TurnContext ctx) {
             }
         });
     }
+    // 步间后台子代理回流(与子代理 sub_wiring.inbox 对称):主回合在跑期间若后台
+    // 子代理完工,在下一个 step_index > 0 的安全请求边界当场 Drain 注入当前轮,
+    // 不必苦等本轮结束再开新回合(解决模型调 agent_watch / background_output
+    // 等到终态却始终收不到结论、误判重派 foreground 的病根)。通知条目先暂存本
+    // 线程向量,待 StopUiPump 后与 transcript 单写者收口一并归档,零并发竞争。
+    std::vector<std::vector<std::string>> midturn_completion_notices;
+    struct RestoreAgentWiring {
+        lubancode::agent::Agent& target;
+        lubancode::agent::AgentWiring previous;
+        bool active = false;
+        ~RestoreAgentWiring() {
+            if (active) {
+                target.SetWiring(std::move(previous));
+            }
+        }
+    } wiring_restore{loop, loop.wiring(), completion_agent != nullptr};
+    if (completion_agent != nullptr) {
+        lubancode::agent::AgentWiring turn_agent_wiring = wiring_restore.previous;
+        const lubancode::agent::InboxPoll base_inbox = wiring_restore.previous.inbox;
+        turn_agent_wiring.inbox = [base_inbox, completion_agent, &cancel_flag, &ctx, is_console, silent, &theme,
+                                   &main_chrome_visible,
+                                   &midturn_completion_notices]() -> std::optional<lubancode::api::Message> {
+            if (base_inbox) {
+                if (std::optional<lubancode::api::Message> incoming = base_inbox()) {
+                    return incoming;
+                }
+            }
+            // 当前轮已被打断或置"Esc 立即送":绝不把完成结论投进即将中止的请求,
+            // 留在台账交给后续回合处理。
+            if (cancel_flag.load(std::memory_order_acquire) ||
+                lubancode::cli::SessionSteeringQueue().immediate_delivery_requested()) {
+                return std::nullopt;
+            }
+            if (!completion_agent->HasUndeliveredCompletions()) {
+                return std::nullopt;
+            }
+            const bool viewing = lubancode::cli::CurrentAgentViewedTaskId() != 0;
+            std::string reflow_ids;
+            if (viewing) {
+                for (const int id : completion_agent->UndeliveredCompletionTaskIds()) {
+                    if (!reflow_ids.empty()) {
+                        reflow_ids += " ";
+                    }
+                    reflow_ids += "#" + std::to_string(id);
+                }
+            }
+            const std::vector<std::string> notice_lines = completion_agent->CompletionNoticeLines();
+            if (ctx.before_drain_completions) {
+                ctx.before_drain_completions(/*mid_turn=*/true);
+            }
+            const std::string drained = completion_agent->DrainCompletionNotices();
+            if (drained.empty()) {
+                return std::nullopt;
+            }
+            midturn_completion_notices.push_back(notice_lines);
+            if (is_console && !silent) {
+                if (viewing) {
+                    lubancode::cli::ShowPanelToast(trf("agent_panel.reflow_toast", reflow_ids));
+                } else if (main_chrome_visible()) {
+                    const std::string notice_title = tr("agent_panel.completion_notice");
+                    lubancode::cli::RunUiSync([&notice_title, &notice_lines, &theme]() {
+                        lubancode::cli::EchoDeliveredSubagentCompletions(notice_title, notice_lines, theme);
+                    });
+                }
+            }
+            lubancode::api::Message inject;
+            inject.role = lubancode::api::Role::User;
+            inject.content.push_back(
+                lubancode::api::TextBlock{lubancode::runtime::FormatBackgroundCompletionNotice(drained)});
+            return inject;
+        };
+        loop.SetWiring(std::move(turn_agent_wiring));
+    }
     try {
         lubancode::agent::DriveOptions drive_options;
         drive_options.cancel = &cancel_flag;
@@ -1375,6 +1460,11 @@ RunTurnResult RunTurn(TurnContext ctx) {
     // 画面全回到本线程,与老路一字不差;续跑轮迟到的流式事件在停表之后,
     // 泵自动退化成就地画。收口事件(usage/Finish)本就只走就地路,不丢。
     terminal_sink.StopUiPump();
+    for (const auto& notes : midturn_completion_notices) {
+        transcript.push_back(lubancode::cli::MakeNoticeItem(
+            static_cast<int>(transcript.size()) + 1, tr("agent_panel.completion_notice"),
+            lubancode::cli::TranscriptStatus::Ok, notes));
+    }
     // 收口 chrome 的提交护栏(P1 起,P2 换统一提交锁):StopUiPump 之后
     // 本线程就是唯一的写者,这把锁把"收口 chrome/FinalizeRepaint/统计行"
     // 与"换页事务(登记簿的 WithMainRenderLock)"串起来——收口途中切页,

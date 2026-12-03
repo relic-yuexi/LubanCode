@@ -378,6 +378,26 @@ void EchoDeliveredQueuedMessages(const std::vector<QueuedMessage>& messages, con
     RedrawStreamFooterLocked();
 }
 
+void EchoDeliveredSubagentCompletions(const std::string& title, const std::vector<std::string>& notes,
+                                      const Theme& theme) {
+    if (title.empty() && notes.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    EraseStreamFooterLocked();
+    if (!title.empty()) {
+        TermOut() << theme.tool_line << title << theme.reset << "\n";
+    }
+    for (const auto& note : notes) {
+        TermOut() << theme.stats << "  ⎿ " << note << theme.reset << "\n";
+    }
+    TermOut().flush();
+    if (const auto& hook = StreamScreenPrintHookSlot()) {
+        hook();
+    }
+    RedrawStreamFooterLocked();
+}
+
 // 帧账的"保锚可见"原语(规格见 console_input.hpp):全程序独此一处管
 // "要画的行必须落在可视区里"。从 top_row 起 rows_needed 行若伸出可视窗
 // 口底,先平移视口(经典 conhost 长缓冲:窗口之下还有缓冲行,内容与绝对

@@ -25,7 +25,7 @@
 
 ## param.execution_mode
 
-执行模式,缺省 auto。auto:交互会话里默认后台独立跑(结论完成后自动交回主对话,主对话可继续干别的)——不要习惯性写 foreground,只有下一步非等这份结果不可才显式写;管道/单发场景 auto 等价前台(阻塞等结论)。background:立刻返回任务编号,后台独立跑;background 任务不能弹权限确认,未预先放行的操作会被拒绝。foreground:本次调用阻塞等子代理结论。旧参数 run_in_background 仍认(true=background,false=foreground);两者都给时,显式(非 auto)的 execution_mode 优先。
+执行模式,缺省 auto。auto:交互会话里默认后台独立跑,结论完成后会在后续请求边界或下一回合自动附入主对话上下文。派发后台任务后若还有其他独立工作可继续推进;若只等汇总子代理结论且手头无其他工作,直接结束当前回复等宿主自动唤醒送回即可,不要同回合循环调 agent_watch 干等。只有单只任务且下一步非等它不可时才显式写 foreground(注意同批多只 foreground 会串行阻塞,要并发跑多只请保持 auto 或 background)。管道/单发场景 auto 等价前台(阻塞等结论)。background:立刻返回任务编号,后台独立跑;background 任务不能弹权限确认,未预先放行的操作会被拒绝。foreground:本次调用阻塞等子代理结论。旧参数 run_in_background 仍认(true=background,false=foreground);两者都给时,显式(非 auto)的 execution_mode 优先。
 
 ## param.run_in_background
 

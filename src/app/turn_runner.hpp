@@ -142,6 +142,10 @@ struct TurnContext {
 
     // ---- 周边接线 ----
     lubancode::tools::AgentTool* completion_agent = nullptr;  // 后台子代理结果回流口
+    // 后台子代理结果即将被本轮 Drain 走前的旁听(轮起捎带 mid_turn=false 与步间
+    // inbox 回流 mid_turn=true 共用;此刻 delivered 尚未置位,可读未投递任务号):
+    // 交互会话在此折 goal 二级证据与 usage 账。
+    std::function<void(bool mid_turn)> before_drain_completions;
     lubancode::skills::WorkflowRecorder* recorder = nullptr;   // 生成技能录制(旁听)
     // Plan 模式(只读研究硬闸):ModePolicy 闸,空 = 没装。
     std::function<std::string(const std::string&, const nlohmann::json&)> mode_gate;

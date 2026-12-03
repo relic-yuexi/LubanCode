@@ -1102,6 +1102,14 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     turn.allow_commands = settings_local.allow_commands;
     turn.deny_commands = settings_local.deny_commands;
     turn.completion_agent = session_agent_tool();
+    turn.before_drain_completions = [this, origin](bool mid_turn) {
+        // 空闲回流轮(BackgroundCompletion, mid_turn=false)在起轮前已喂过一遭
+        // goal 账,这里不双计;用户/排队轮捎带(mid_turn=false)与任意轮的步间
+        // 回流(mid_turn=true)都在 Drain 置位前补记 goal 证据与 usage 账。
+        if (mid_turn || origin != memory::QueryOrigin::BackgroundCompletion) {
+            goal_wiring_.NoteSubagentCompletion();
+        }
+    };
     turn.recorder = is_user_turn ? record_wiring_.recorder() : nullptr;
     turn.silent = silent;
     turn.turn_events = &turn_events;

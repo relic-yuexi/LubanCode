@@ -6,6 +6,7 @@
 
 #include <utility>
 
+#include "platform/text_encoding.hpp"
 #include "tools/command_safety.hpp"
 #include "tools/run_command.hpp"
 
@@ -307,11 +308,18 @@ bool HasStepHooks(const hooks::HookDispatcher* dispatcher) {
 
 // ---- prompt 预处理 ------------------------------------------------------------
 
+std::string FormatBackgroundCompletionNotice(const std::string& background_notices) {
+    if (background_notices.empty()) {
+        return std::string();
+    }
+    return std::string(kBackgroundNoticePrefix) + platform::SanitizeExternalText(background_notices);
+}
+
 PromptGate ApplyUserPromptSubmit(hooks::HookDispatcher* dispatcher, const std::string& user_input,
                                  const std::string& background_notices, api::Message& message) {
     PromptGate gate;
     if (!background_notices.empty()) {
-        message.content.push_back(api::TextBlock{kBackgroundNoticePrefix + background_notices});
+        message.content.push_back(api::TextBlock{FormatBackgroundCompletionNotice(background_notices)});
     }
     if (dispatcher == nullptr || dispatcher->Empty() ||
         !dispatcher->HasHandlersFor(hooks::HookEvent::UserPromptSubmit)) {
