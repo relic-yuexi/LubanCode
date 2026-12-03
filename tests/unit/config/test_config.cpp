@@ -4297,7 +4297,7 @@ TEST_CASE("user_agent 配置全链路: 环境变量优先级、顶层与 provide
     CHECK(global_parsed->providers->at(1).user_agent == "kimi-cli");
 
     // 2. provider 未单独设 user_agent 时沿用顶层默认;provider 设了则覆盖同级顶层
-    auto merged_p1 = config::MergeConfig(config::LubancodeEnvValues{}, std::nullopt, global_parsed);
+    auto merged_p1 = config::MergeConfig(config::LubancodeEnvValues{}, std::nullopt, *global_parsed);
     REQUIRE(merged_p1.has_value());
     config::ApplyConfiguredActiveProvider(*merged_p1);
     CHECK(merged_p1->config.user_agent == "claude-code");
