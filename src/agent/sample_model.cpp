@@ -15,7 +15,8 @@ SampleResult SampleModel(api::Backend& backend, const SampleRequest& request, co
     wire.system = request.system;
     wire.messages = request.messages;
     wire.max_tokens = request.max_tokens;
-    wire.reasoning_effort = request.reasoning_effort;
+    wire.disable_thinking = request.disable_thinking;
+    wire.reasoning_effort = request.disable_thinking ? std::string() : request.reasoning_effort;
 
     if (request.enforce_output_limit && request.max_tokens) {
         backend.ForceMaxOutputTokensOverride(wire, *request.max_tokens);

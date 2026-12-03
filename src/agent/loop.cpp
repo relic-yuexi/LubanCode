@@ -1613,8 +1613,9 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*snapshot);
                     working_view_tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
                     const auto limit = backend_.GetEffectiveOutputLimit(candidate);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
-                                             ? static_cast<std::size_t>(*limit.tokens) : estimate_output_reserve;
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
+                                             ? static_cast<std::size_t>(*limit.tokens)
+                                             : estimate_output_reserve;
                     projected = working_view_tokens + reserve + kContextPreflightHeadroomTokens;
                 } else {
                     // Text compression cannot establish a missing media/signature
@@ -1869,8 +1870,9 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*snapshot);
                 const auto tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
                 const auto limit = backend_.GetEffectiveOutputLimit(request);
-                const auto reserve = limit.tokens && *limit.tokens > 0
-                                         ? static_cast<std::size_t>(*limit.tokens) : estimate_output_reserve;
+                const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
+                                         ? static_cast<std::size_t>(*limit.tokens)
+                                         : estimate_output_reserve;
                 if (ExceedsContextWindow(tokens, reserve, window_tokens)) {
                     return std::unexpected(
                         "context.adapter_input_exceeds_capacity: final UTF-8 bytes/4 input + output + margin"
@@ -1880,6 +1882,15 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                         " output_reserve=" + std::to_string(reserve) +
                         " margin=" + std::to_string(kContextPreflightHeadroomTokens) +
                         " window=" + std::to_string(window_tokens) + ")");
+                }
+                const std::size_t declared_for_degrade =
+                    limit.overridden && limit.tokens && *limit.tokens > 0
+                        ? static_cast<std::size_t>(*limit.tokens)
+                        : declared_output_reserve;
+                if (ExceedsContextWindow(tokens, declared_for_degrade, window_tokens)) {
+                    const std::size_t degraded = window_tokens - tokens - kContextPreflightHeadroomTokens;
+                    request.max_tokens = static_cast<int>(degraded);
+                    backend_.ForceMaxOutputTokensOverride(request, static_cast<int>(degraded));
                 }
                 // 冻结预算快照(V3-REAL-07):adapter 路的判定预留与最终硬闸
                 // 同一枚(覆盖值优先,缺省吃封顶预留),Hook 与硬闸不再各拿
@@ -3048,6 +3059,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             continue;  // 下一步循环:不带空消息发请求
         }
         std::string batch_capacity_error;
+        bool unestimated_from_tool_result = false;
         api::Request batch_request = request;
         bool batch_measured = false;
         if (wiring.rewrite_tool_results_for_history) {
@@ -3094,6 +3106,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 const auto input = api::ModelInputSnapshotFromWire(wire);
                 if (!input) batch_capacity_error = input.error();
                 else if (unestimated_result_media || api::HasUnestimatedInput(*input)) {
+                    unestimated_from_tool_result = unestimated_result_media;
                     // 安全诊断同最终闸:结构与计数,不带字段值。
                     batch_capacity_error = "tool_batch.unestimated_media_or_reasoning (" +
                                            api::DiagnoseUnestimatedInput(*input).Summary() + ")";
@@ -3101,7 +3114,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*input);
                     const auto fixed_bytes = measured.at("inputUtf8Bytes").get<std::size_t>();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
                                              : estimate_output_reserve;
                     std::size_t input_tokens = window_tokens;
@@ -3153,7 +3166,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*input);
                     const auto tokens = measured.at("estimatedInputTokens").get<std::size_t>();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
                                              : estimate_output_reserve;
                     if (ExceedsContextWindow(tokens, reserve, window_tokens)) {
@@ -3223,8 +3236,13 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         }
 
         if (!batch_capacity_error.empty()) {
-            return std::unexpected("新工具结果整批预算未通过；结果已交持久化，不重跑、不发超限请求: " +
-                                   batch_capacity_error);
+            const char* prefix =
+                (batch_capacity_error.find("tool_batch.unestimated_media_or_reasoning") !=
+                     std::string::npos &&
+                 !unestimated_from_tool_result)
+                    ? "会话历史或当前轮推理/媒体载荷超出可估算边界；工具结果已交持久化，不重跑、不发超限请求: "
+                    : "新工具结果整批预算未通过；结果已交持久化，不重跑、不发超限请求: ";
+            return std::unexpected(std::string(prefix) + batch_capacity_error);
         }
         if (interrupted || (cancel != nullptr && cancel->load())) {
             RunOutcome outcome{true, false, false, last_stop_reason, steps_used};

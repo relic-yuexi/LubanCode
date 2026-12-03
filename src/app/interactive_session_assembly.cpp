@@ -2133,11 +2133,13 @@ lubancode::agent::CompactOptions TerminalSessionController::BuildCompactOptions(
     // 未校验",不假装核过。cheap 与 normal 窗口不同,分块按 cheap 的窗口
     // 算(规格"预算来源")。
     const auto compact_route = model_router->RouteInfo(lubancode::agent::TaskKind::Compact);
-    if (compact_route.context_window.has_value()) {
-        options.budget.window_tokens = compact_route.context_window;
-    } else if (const auto* entry = model_catalog.FindBySlug(compact_route.model); entry != nullptr) {
-        options.budget.window_tokens = entry->context_window_tokens;
-    }
+    const bool session_window_explicit =
+        config_result.sources.context_window_tokens != lubancode::config::Source::Default ||
+        context_tracker.window_tokens() != config.context_window_tokens;
+    options.budget.window_tokens = lubancode::app::ResolveCompactWindowTokens(
+        compact_route, config, active_provider,
+        current_model != nullptr ? *current_model : std::string(),
+        context_tracker.window_tokens(), session_window_explicit, &model_catalog);
     // 预算总账(第四期):协议余量按统一公式算(协议头 + 估算误差边),
     // /context 展示的与 compact 拦截用的是同一本账,不再各写各的魔数。
     {

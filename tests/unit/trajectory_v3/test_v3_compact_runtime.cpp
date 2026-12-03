@@ -2516,3 +2516,59 @@ TEST_CASE("AR-10 未注口:旧路一字不变") {
         CHECK(VerifyV3File(harness.jsonl).ok);
     }
 }
+
+TEST_CASE("SerializeV3CompactMaterialPrompt: 序列化历史工具与思考为单条纯文本,不残留结构块") {
+    const std::vector<nlohmann::json> material = {
+        nlohmann::json::object({{"role", "user"}, {"content", "排查 OCA4MM 压缩报错"}}),
+        nlohmann::json::object(
+            {{"role", "assistant"},
+             {"content", nlohmann::json::array(
+                             {nlohmann::json{{"type", "text"}, {"text", "[历史思考记录]\n先看日志"}},
+                              nlohmann::json{{"type", "text"}, {"text", "我来搜索 compact 事件"}}})},
+             {"tool_calls",
+              nlohmann::json::array({nlohmann::json::object(
+                  {{"id", "toolu_01"},
+                   {"type", "function"},
+                   {"function",
+                    nlohmann::json{{"name", "search"}, {"arguments", "{\"q\":\"compact\"}"}}}})})}}),
+        nlohmann::json::object(
+            {{"role", "tool"}, {"tool_call_id", "toolu_01"}, {"content", "命中 3 条记录"}}),
+        nlohmann::json::object(
+            {{"role", "user"}, {"content", "请把以下材料压缩成交接摘要,输出末尾 JSON manifest。"}}),
+    };
+    const std::string prompt = lubancode::runtime::SerializeV3CompactMaterialPrompt(material);
+    CHECK(prompt.find("<conversation_material>") != std::string::npos);
+    CHECK(prompt.find("</conversation_material>") != std::string::npos);
+    CHECK(prompt.find("排查 OCA4MM 压缩报错") != std::string::npos);
+    CHECK(prompt.find("[历史思考记录]\n先看日志") != std::string::npos);
+    CHECK(prompt.find("[工具调用 search (id=toolu_01)]") != std::string::npos);
+    CHECK(prompt.find("{\"q\":\"compact\"}") != std::string::npos);
+    CHECK(prompt.find("[消息 3 | tool_result id=toolu_01]") != std::string::npos);
+    CHECK(prompt.find("命中 3 条记录") != std::string::npos);
+    CHECK(prompt.rfind("请把以下材料压缩成交接摘要,输出末尾 JSON manifest。") >
+          prompt.find("</conversation_material>"));
+}
+
+TEST_CASE("EstimateV3CurrentChainTokens 与失败时 tokens_before 同尺落值") {
+    Harness harness("chain-tokens-fail");
+    auto writer = harness.Start();
+    REQUIRE(writer.has_value());
+    harness.SeedTurn(*writer, "turn-1", BigText(800, 'a'));
+    harness.SeedTurn(*writer, "turn-2", BigText(800, 'b'));
+    const std::uint64_t live_chain_tokens =
+        lubancode::runtime::EstimateV3CurrentChainTokens(*writer);
+    CHECK(live_chain_tokens > 0);
+
+    StubClient fail_client;
+    fail_client.respond = [] {
+        V3CompactModelReply reply;
+        reply.ok = false;
+        reply.error_code = "provider_error";
+        reply.error_detail = "Upstream returned an empty response. Please retry.";
+        return reply;
+    };
+    const V3CompactRunResult failed =
+        lubancode::runtime::RunV3Compact(*writer, fail_client, BaseProfile(), ManualInput());
+    CHECK_FALSE(failed.applied);
+    CHECK(failed.tokens_before == live_chain_tokens);
+}

@@ -288,4 +288,13 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 // 估算口径(§1.14 首版):ceil(utf8 字节数 / 4)。公开给测试与显示侧对表。
 std::uint64_t EstimateV3TokensUtf8Div4(std::string_view utf8);
 
+// 压缩材料纯文本序列化:把 BuildCompactMaterialView 产出的历史消息视图与末尾
+// 压缩指令拼成单条 user 纯文本提示词,彻底避免无 tools 声明时携带 tool_use /
+// tool_result 结构块、相邻同角色消息与签名思考块引发的上游协议拒绝或空响应。
+std::string SerializeV3CompactMaterialPrompt(const std::vector<nlohmann::json>& messages);
+
+// 当前 v3 主链(system + 链上有效消息)的 bytes/4 估算总和,与 RunV3Compact 的
+// tokens_before / tokens_after 同尺;读账失败返回 0。供自动压缩滞回判定对账。
+std::uint64_t EstimateV3CurrentChainTokens(const trajectory::v3::V3Writer& writer);
+
 }  // namespace lubancode::runtime

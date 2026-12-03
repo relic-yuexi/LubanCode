@@ -768,13 +768,22 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
     // ---- T12-B 干跑的数字面:结构可回收量,同一把尺(bytes/4)。只报
     // 结构数字,不编造摘要实际 token(tokens_after 恒 0)。 ----
-    const auto fill_dry_numbers = [&]() {
-        std::uint64_t system_message_tokens = 0;
-        if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
-            system_message_tokens = EstimateMessageTokens(*system_line);
+    std::uint64_t system_message_tokens = 0;
+    std::string main_system_text;
+    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
+        system_message_tokens = EstimateMessageTokens(*system_line);
+        const auto content_it = system_line->message.find("content");
+        if (content_it != system_line->message.end() && content_it->is_string()) {
+            main_system_text = content_it->get<std::string>();
         }
+    }
+    const std::uint64_t initial_tokens_before =
+        system_message_tokens + plan.RemovedTokens() + plan.RetainedTokens();
+    result.tokens_before = initial_tokens_before;
+
+    const auto fill_dry_numbers = [&]() {
         result.dry_run = true;
-        result.tokens_before = system_message_tokens + plan.RemovedTokens() + plan.RetainedTokens();
+        result.tokens_before = initial_tokens_before;
         result.removed_messages = plan.RemovedIds().size();
         result.retained_messages = plan.RetainedIds().size();
         result.removed_tokens = plan.RemovedTokens();
@@ -1399,15 +1408,6 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     };
 
     // 收益/容量用同一把尺先算好(§4.11:同一时点、同一估算口径)。
-    std::uint64_t system_message_tokens = 0;
-    std::string main_system_text;
-    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
-        system_message_tokens = EstimateMessageTokens(*system_line);
-        const auto content_it = system_line->message.find("content");
-        if (content_it != system_line->message.end() && content_it->is_string()) {
-            main_system_text = content_it->get<std::string>();
-        }
-    }
     const std::uint64_t tokens_before = system_message_tokens + plan.RemovedTokens() +
                                         plan.RetainedTokens();
     const std::uint64_t summary_tokens = EstimateUtf8Div4(reply.text);
@@ -1709,6 +1709,137 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
 std::uint64_t EstimateV3TokensUtf8Div4(std::string_view utf8) {
     return EstimateUtf8Div4(utf8);
+}
+
+namespace {
+
+std::string FormatMaterialMessageSection(const nlohmann::json& body, std::size_t index) {
+    const std::string role = body.is_object() ? body.value("role", std::string("user"))
+                                              : std::string("user");
+    std::string out = "[消息 " + std::to_string(index) + " | ";
+    if (role == "tool") {
+        out += "tool_result";
+        const std::string tool_call_id = body.value("tool_call_id", std::string());
+        if (!tool_call_id.empty()) {
+            out += " id=" + tool_call_id;
+        }
+        if (body.value("is_error", false)) {
+            out += " error";
+        }
+        out += "]\n";
+        out += ToolResultBodyText(body.contains("content") ? body["content"] : nlohmann::json());
+        return out;
+    }
+
+    out += role + "]";
+    auto append_piece = [&out](const std::string& piece) {
+        if (piece.empty()) {
+            return;
+        }
+        out += "\n" + piece;
+    };
+
+    if (body.is_object() && body.contains("content")) {
+        const auto& content = body["content"];
+        if (content.is_string()) {
+            append_piece(content.get<std::string>());
+        } else if (content.is_array()) {
+            for (const auto& part : content) {
+                if (!part.is_object()) {
+                    continue;
+                }
+                const std::string type = part.value("type", std::string());
+                if (type == "text" && part.contains("text") && part["text"].is_string()) {
+                    append_piece(part["text"].get<std::string>());
+                } else if (type == "thinking" && part.contains("text") && part["text"].is_string()) {
+                    const std::string text = part["text"].get<std::string>();
+                    if (!NormalizeWhitespace(text).empty()) {
+                        append_piece("[历史思考记录]\n" + text);
+                    }
+                } else if (type == "tool_use") {
+                    const std::string id = part.value("id", std::string());
+                    const std::string name = part.value("name", std::string("unknown"));
+                    const std::string args =
+                        part.contains("input") ? part["input"].dump() : std::string("{}");
+                    append_piece("[工具调用 " + name + (id.empty() ? "" : " (id=" + id + ")") +
+                                 "]\n参数: " + args);
+                } else if (type == "tool_result") {
+                    const std::string use_id = part.value("tool_use_id", std::string());
+                    const bool is_error = part.value("is_error", false);
+                    const std::string result_text = ToolResultBodyText(
+                        part.contains("content") ? part["content"] : nlohmann::json());
+                    append_piece("[工具结果" + (use_id.empty() ? "" : " " + use_id) +
+                                 (is_error ? " (error)" : "") + "]\n" + result_text);
+                } else if (type == "image" || type == "audio" || type == "video" || type == "file") {
+                    append_piece("[" + type + " 载荷已省略]");
+                }
+            }
+        }
+    }
+
+    if (body.is_object() && body.contains("tool_calls") && body["tool_calls"].is_array()) {
+        for (const auto& call : body["tool_calls"]) {
+            if (!call.is_object()) {
+                continue;
+            }
+            const std::string id = call.value("id", std::string());
+            std::string name = "unknown";
+            std::string args = "{}";
+            if (call.contains("function") && call["function"].is_object()) {
+                name = call["function"].value("name", std::string("unknown"));
+                args = call["function"].value("arguments", std::string("{}"));
+            }
+            append_piece("[工具调用 " + name + (id.empty() ? "" : " (id=" + id + ")") +
+                         "]\n参数: " + args);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string SerializeV3CompactMaterialPrompt(const std::vector<nlohmann::json>& messages) {
+    if (messages.empty()) {
+        return {};
+    }
+    const bool has_trailing_instruction =
+        messages.size() >= 2 && messages.back().is_object() &&
+        messages.back().value("role", std::string()) == "user" &&
+        messages.back().contains("content") && messages.back()["content"].is_string();
+    const std::size_t material_count =
+        has_trailing_instruction ? messages.size() - 1 : messages.size();
+
+    std::string prompt = "<conversation_material>\n";
+    for (std::size_t i = 0; i < material_count; ++i) {
+        if (i > 0) {
+            prompt += "\n\n";
+        }
+        prompt += FormatMaterialMessageSection(messages[i], i + 1);
+    }
+    prompt += "\n</conversation_material>";
+    if (has_trailing_instruction) {
+        prompt += "\n\n" + messages.back()["content"].get<std::string>();
+    }
+    return prompt;
+}
+
+std::uint64_t EstimateV3CurrentChainTokens(const trajectory::v3::V3Writer& writer) {
+    auto ledger_or = trajectory::v3::ReadV3Ledger(writer.path());
+    if (!ledger_or.has_value()) {
+        return 0;
+    }
+    const auto& ledger = *ledger_or;
+    std::uint64_t total = 0;
+    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
+        total += EstimateMessageTokens(*system_line);
+    }
+    const auto& chain = writer.context().chain;
+    for (std::size_t i = 1; i < chain.size(); ++i) {
+        if (const MessageLine* line = ledger.FindMessage(chain[i].message_ref)) {
+            total += EstimateMessageTokens(*line);
+        }
+    }
+    return total;
 }
 
 }  // namespace lubancode::runtime

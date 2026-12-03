@@ -27,6 +27,7 @@
 #include "agent/loop.hpp"
 #include "agent/token_calibrator.hpp"
 #include "api/backend.hpp"
+#include "api/anthropic/client.hpp"
 #include "api/chat/request.hpp"
 #include "api/model_input_snapshot.hpp"
 #include "api/types.hpp"
@@ -216,6 +217,9 @@ bool OldMessagesStable(const api::Request& older, const api::Request& newer) {
             } else if (const auto* ux = std::get_if<api::ToolUseBlock>(&x)) {
                 const auto& uy = std::get<api::ToolUseBlock>(y);
                 if (ux->id != uy.id || ux->name != uy.name) return false;
+            } else if (const auto* thx = std::get_if<api::ThinkingBlock>(&x)) {
+                const auto& thy = std::get<api::ThinkingBlock>(y);
+                if (thx->text != thy.text || thx->signature != thy.signature) return false;
             }
         }
     }
@@ -302,4 +306,97 @@ TEST_CASE("TEST-GAP-01: 同一请求的 bytes/4 估算不随 usage 反馈变化"
         CHECK(hot_estimate.at("inputUtf8Bytes") == clean_estimate.at("inputUtf8Bytes"));
         CHECK(hot_estimate.at("estimator") == "utf8_bytes_div4");
     }
+}
+
+TEST_CASE("OCA4MM 回归:256k 窗 + 128k 目录上限在 adapter_budget 下按 32k 封顶预留,16.6KB 签名不误拦且保前缀缓存") {
+    class AnthropicAdapterBackend : public api::Backend {
+    public:
+        std::vector<std::vector<api::StreamEvent>> scripts;
+        std::vector<api::Request> captured_requests;
+        api::anthropic::AnthropicBackend wire_helper{
+            "http://127.0.0.1:8080", "tok", 1000, 30, false,
+            nlohmann::json{{"output_config", {{"effort", "medium"}}},
+                           {"thinking", {{"type", "adaptive"}}}}};
+
+        std::string SerializeForDiagnostics(const api::Request& request) const override {
+            return wire_helper.SerializeForDiagnostics(request);
+        }
+        api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+            return wire_helper.PrepareWireRequest(request);
+        }
+        api::Backend::EffectiveOutputLimit GetEffectiveOutputLimit(
+            const api::Request& request) const override {
+            return wire_helper.GetEffectiveOutputLimit(request);
+        }
+        void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+            wire_helper.ForceMaxOutputTokensOverride(request, tokens);
+        }
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request,
+            const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            captured_requests.push_back(request);
+            const std::size_t idx = captured_requests.size() - 1;
+            if (idx >= scripts.size()) {
+                return std::unexpected(api::Error{api::ErrorKind::Api, "script exhausted", 0});
+            }
+            for (const auto& ev : scripts[idx]) {
+                on_event(ev);
+            }
+            return {};
+        }
+    };
+
+    AnthropicAdapterBackend backend;
+    // 复刻 msg-000080:16,584 字节 thinking.signature + tool_use -> 741 字节 tool_result。
+    const std::string long_sig(16584, 'S');
+    backend.scripts = {
+        {api::MessageStart{"m1", "claude-sonnet-5.5"},
+         api::ThinkingDelta{"长思考段", long_sig},
+         api::ContentBlockDone{0},
+         api::ToolUseStart{1, "toolu_27", "run_cmd"},
+         api::ToolUseInputDelta{1, "{}"},
+         api::ContentBlockDone{1},
+         api::MessageDone{"tool_use", UsageWithInput(65925)}},
+        TextWithUsage("工具结果正常消费完毕", 66500),
+    };
+
+    tools::ToolRegistry registry;
+    registry.Register(std::make_unique<FixedResultTool>("run_cmd", std::string(741, 'r')));
+
+    agent::AgentProfile profile;
+    profile.provider = "kiro";
+    profile.prompt_sections.wire = "anthropic-messages";
+    profile.request.model = "claude-sonnet-5.5";
+    profile.request.reasoning_effort = "medium";
+    profile.system_prompt = std::string(200 * 1024, 'p');  // ~50k+ tokens 输入(~20%+ 窗口)
+    profile.runtime.context_window_tokens = 256000;
+    profile.runtime.max_output_tokens = 128000;
+    profile.runtime.max_output_tokens_source = agent::OutputBudgetSource::ModelCatalog;
+
+    bool saw_projected_overflow = false;
+    agent::AgentWiring agent_wiring;
+    agent_wiring.on_context_pressure = [&](const agent::ContextPressure& pressure) {
+        if (pressure.phase == agent::ContextPressure::Phase::PreRequest &&
+            pressure.projected_overflow) {
+            saw_projected_overflow = true;
+        }
+    };
+    agent::Agent loop(backend, registry, profile);
+    loop.SetWiring(std::move(agent_wiring));
+    agent::TurnWiring wiring;
+    PreviewCommitHook hook;
+    wiring.rewrite_tool_results_for_history = [&hook](api::Message& batch) { return hook(batch); };
+
+    const auto outcome = loop.Run(std::string(40 * 1024, 'u'), wiring);
+    REQUIRE_MESSAGE(outcome.has_value(), outcome.error());
+    CHECK_FALSE(saw_projected_overflow);  // ~25% 水位不再被 128k 目录上限虚抬触发 pre_send_overflow
+    REQUIRE(loop.has_request_budget());
+    CHECK(loop.last_request_budget().context_window_tokens == 256000);
+    CHECK(loop.last_request_budget().declared_max_output_tokens == 128000);
+    CHECK(loop.last_request_budget().policy_reserve_tokens == 32000);
+    CHECK(loop.last_request_budget().final_reserve_tokens == 32000);
+    REQUIRE(backend.captured_requests.size() == 2);
+    // 历史消息及 16,584 字节 signature 原样保留,未因滑动裁剪破坏前缀缓存。
+    CHECK(OldMessagesStable(backend.captured_requests[0], backend.captured_requests[1]));
 }

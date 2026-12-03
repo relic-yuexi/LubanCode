@@ -550,11 +550,12 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
         // 窗口预算认压缩路由的声明,没有再查目录;都查不到留空(压缩明说
         // "窗口未知,未校验"),与交互 BuildCompactOptions 同一口径。
         const auto compact_route = oneshot_router.RouteInfo(lubancode::agent::TaskKind::Compact);
-        if (compact_route.context_window.has_value()) {
-            options.budget.window_tokens = compact_route.context_window;
-        } else if (const auto* entry = once_catalog.FindBySlug(compact_route.model); entry != nullptr) {
-            options.budget.window_tokens = entry->context_window_tokens;
-        }
+        const bool session_window_explicit =
+            !bound_provider.empty() ||
+            config.context_window_tokens != lubancode::config::kDefaultContextWindowTokens;
+        options.budget.window_tokens = lubancode::app::ResolveCompactWindowTokens(
+            compact_route, config, bound_provider, config.model,
+            context_tracker.window_tokens(), session_window_explicit, &once_catalog);
         lubancode::agent::ContextBudgetInputs budget_inputs;
         budget_inputs.window_tokens = options.budget.window_tokens;
         budget_inputs.requested_output_reserve_tokens = options.budget.output_reserve_tokens;

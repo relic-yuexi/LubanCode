@@ -301,14 +301,16 @@ json BuildRequestJson(const Request& request, bool native_web_search, const json
         body["system"] = std::move(system_text);
     }
 
-    if (const auto thinking = BuildThinkingJson(request); thinking.has_value()) {
-        body["thinking"] = *thinking;
-    }
-    if (!request.reasoning_effort.empty() && UsesAdaptiveEffort(request) &&
-        !ReasoningEffortIsOff(request.reasoning_effort, request.reasoning)) {
-        std::string effort = LowerReasoningEffort(request.reasoning_effort);
-        if (effort == "extra") effort = "xhigh";
-        body["output_config"] = json{{"effort", effort}};
+    if (!request.disable_thinking) {
+        if (const auto thinking = BuildThinkingJson(request); thinking.has_value()) {
+            body["thinking"] = *thinking;
+        }
+        if (!request.reasoning_effort.empty() && UsesAdaptiveEffort(request) &&
+            !ReasoningEffortIsOff(request.reasoning_effort, request.reasoning)) {
+            std::string effort = LowerReasoningEffort(request.reasoning_effort);
+            if (effort == "extra") effort = "xhigh";
+            body["output_config"] = json{{"effort", effort}};
+        }
     }
 
     json messages = json::array();
@@ -420,6 +422,15 @@ json BuildRequestJson(const Request& request, bool native_web_search, const json
     //(api::MergeExtraBody,批六共用件)。
     MergeExtraBody(body, extra_body);
     MergeExtraBody(body, request.extra_body);
+    if (request.disable_thinking) {
+        body.erase("thinking");
+        if (body.contains("output_config") && body["output_config"].is_object()) {
+            body["output_config"].erase("effort");
+            if (body["output_config"].empty()) {
+                body.erase("output_config");
+            }
+        }
+    }
     // FD-02:extra_body 覆盖了消息容器(messages)= 拍平对照不可得:出门
     // 的数组已换,映射不能还指替换前那套下标,也不能对着用户数组补造
     // 映射。置空 container 作不可得标记(Backend::PrepareWireRequest 侧

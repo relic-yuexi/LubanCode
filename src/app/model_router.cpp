@@ -243,4 +243,37 @@ std::vector<std::string> FormatModelRolesTable(const lubancode::agent::ModelRout
     return lines;
 }
 
+std::optional<std::size_t> ResolveCompactWindowTokens(
+    const lubancode::agent::ModelRoute& compact_route,
+    const lubancode::config::Config& config,
+    const std::string& active_provider,
+    const std::string& session_model,
+    std::size_t session_window_tokens,
+    bool session_window_explicit,
+    const lubancode::config::ModelCatalog* catalog) {
+    if (compact_route.context_window.has_value()) {
+        return compact_route.context_window;
+    }
+    const bool same_as_session =
+        (compact_route.provider.empty() || compact_route.provider == active_provider) &&
+        !session_model.empty() && compact_route.model == session_model;
+    if (same_as_session && session_window_explicit && session_window_tokens > 0) {
+        return session_window_tokens;
+    }
+    if (!compact_route.provider.empty()) {
+        if (const auto* provider_entry =
+                lubancode::config::FindProvider(config.providers, compact_route.provider);
+            provider_entry != nullptr && provider_entry->model == compact_route.model &&
+            provider_entry->context_window_tokens > 0) {
+            return provider_entry->context_window_tokens;
+        }
+    }
+    if (catalog != nullptr) {
+        if (const auto* entry = catalog->FindBySlug(compact_route.model); entry != nullptr) {
+            return entry->context_window_tokens;
+        }
+    }
+    return std::nullopt;
+}
+
 }  // namespace lubancode::app

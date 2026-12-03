@@ -51,6 +51,7 @@ struct SampleRequest {
     std::vector<api::Message> messages;
     std::optional<int> max_tokens;
     std::string reasoning_effort;  // 空 = 请求不带(cheap 路由的 effort 档)
+    bool disable_thinking = false; // true = 显式剥离内置与 extra_body 的思考参数(compact 摘要等)
     // 可选 output_schema:设了以后采样成功时本地复检正文——解析成 JSON 再
     // 过一遍 schema(与工具入参同一只校验器)。注意这不上 wire:api 层的
     // 中立 Request 没有 output_schema 字段(四家协议各异,批六 API 合流再
