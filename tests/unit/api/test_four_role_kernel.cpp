@@ -1316,3 +1316,75 @@ TEST_CASE("Thinking replay: default preserves exact text on four wires and expli
     CHECK(bodies() == initial);
     CHECK(std::get<api::ThinkingBlock>(request.messages[0].content[0]).text == original);
 }
+
+TEST_CASE("disable_thinking: strips built-in and extra_body thinking controls on all four wires") {
+    api::Request request;
+    request.model = "claude-sonnet-5.5";
+    request.system = "compact-system";
+    request.max_tokens = 4096;
+    request.reasoning_effort = "medium";
+    request.reasoning.supports_effort = true;
+    request.reasoning.supports_toggle = true;
+    request.reasoning.dialect.effort_path = "output_config.effort";
+    request.disable_thinking = true;
+
+    api::Message user;
+    user.role = api::Role::User;
+    user.content.push_back(api::TextBlock{"material"});
+    request.messages.push_back(user);
+
+    const nlohmann::json anthropic_extra{
+        {"output_config", {{"effort", "medium"}}},
+        {"thinking", {{"type", "adaptive"}}},
+        {"custom_flag", true}};
+    const auto anthropic_body =
+        api::anthropic::BuildRequestJson(request, /*native_web_search=*/false, anthropic_extra);
+    CHECK_FALSE(anthropic_body.contains("thinking"));
+    CHECK_FALSE(anthropic_body.contains("output_config"));
+    CHECK(anthropic_body.value("custom_flag", false));
+
+    const nlohmann::json anthropic_extra_with_format{
+        {"output_config", {{"effort", "medium"}, {"format", "json"}}},
+        {"thinking", {{"type", "adaptive"}}}};
+    const auto anthropic_body_format = api::anthropic::BuildRequestJson(
+        request, /*native_web_search=*/false, anthropic_extra_with_format);
+    CHECK_FALSE(anthropic_body_format.contains("thinking"));
+    REQUIRE(anthropic_body_format.contains("output_config"));
+    CHECK_FALSE(anthropic_body_format["output_config"].contains("effort"));
+    CHECK(anthropic_body_format["output_config"].value("format", std::string()) == "json");
+
+    const nlohmann::json chat_extra{
+        {"thinking", {{"type", "enabled"}}},
+        {"reasoning_effort", "high"},
+        {"enable_thinking", true},
+        {"thinking_budget", 8192},
+        {"chat_template_kwargs", {{"enable_thinking", true}}},
+        {"keep_key", 42}};
+    const auto chat_body = api::chat::BuildRequestJson(request, chat_extra);
+    CHECK_FALSE(chat_body.contains("thinking"));
+    CHECK_FALSE(chat_body.contains("reasoning_effort"));
+    CHECK_FALSE(chat_body.contains("enable_thinking"));
+    CHECK_FALSE(chat_body.contains("thinking_budget"));
+    CHECK_FALSE(chat_body.contains("chat_template_kwargs"));
+    CHECK(chat_body.value("keep_key", 0) == 42);
+
+    const nlohmann::json responses_extra{
+        {"reasoning", {{"effort", "medium"}}},
+        {"thinking", {{"type", "enabled"}}},
+        {"include", nlohmann::json::array({"reasoning.encrypted_content"})},
+        {"keep_key", 7}};
+    const auto responses_body =
+        api::responses::BuildRequestJson(request, /*native_web_search=*/false, responses_extra);
+    CHECK_FALSE(responses_body.contains("reasoning"));
+    CHECK_FALSE(responses_body.contains("thinking"));
+    CHECK_FALSE(responses_body.contains("include"));
+    CHECK(responses_body.value("keep_key", 0) == 7);
+
+    const nlohmann::json gemini_extra{
+        {"generationConfig", {{"thinkingConfig", {{"includeThoughts", true}}}, {"temperature", 0.2}}}};
+    const auto gemini_body = api::gemini::BuildRequestJson(request, gemini_extra);
+    CHECK_FALSE(gemini_body.contains("thinkingConfig"));
+    REQUIRE(gemini_body.contains("generationConfig"));
+    CHECK_FALSE(gemini_body["generationConfig"].contains("thinkingConfig"));
+    CHECK(gemini_body["generationConfig"].at("maxOutputTokens") == 4096);
+}

@@ -225,7 +225,7 @@ nlohmann::json BuildRequestJson(const Request& request, const nlohmann::json& ex
         body["stream_options"] = json{{"include_usage", true}};
     }
 
-    if (!request.reasoning_effort.empty()) {
+    if (!request.disable_thinking && !request.reasoning_effort.empty()) {
         const bool off = ReasoningEffortIsOff(request.reasoning_effort, request.reasoning);
         const auto& dialect = request.reasoning.dialect;
         const bool dialect_toggle = dialect.toggle == "enable_thinking_bool" ||
@@ -282,7 +282,7 @@ nlohmann::json BuildRequestJson(const Request& request, const nlohmann::json& ex
     }
 
     // K2.6 默认同发 keep 与 type;用户关闭后不再发送 keep。
-    if (WantsKeepAll(request)) {
+    if (!request.disable_thinking && WantsKeepAll(request)) {
         const auto& dialect = request.reasoning.dialect;
         if (!body.contains("thinking")) {
             body["thinking"] = json::object();
@@ -312,6 +312,22 @@ nlohmann::json BuildRequestJson(const Request& request, const nlohmann::json& ex
     // variant)后,同名顶层键后者压前者(共用件 api::MergeExtraBody)。
     MergeExtraBody(body, extra_body);
     MergeExtraBody(body, request.extra_body);
+    if (request.disable_thinking) {
+        body.erase("thinking");
+        body.erase("reasoning_effort");
+        body.erase("reasoning");
+        body.erase("enable_thinking");
+        body.erase("thinking_budget");
+        if (!options.reasoning_param.empty()) {
+            body.erase(options.reasoning_param);
+        }
+        if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object()) {
+            body["chat_template_kwargs"].erase("enable_thinking");
+            if (body["chat_template_kwargs"].empty()) {
+                body.erase("chat_template_kwargs");
+            }
+        }
+    }
     // FD-02:extra_body 覆盖了消息容器(messages)= 拍平对照不可得:出门
     // 的数组已换,映射不能还指替换前那套下标,也不能对着用户数组补造
     // 映射。置空 container 作不可得标记(Backend::PrepareWireRequest 侧

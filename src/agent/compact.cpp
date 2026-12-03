@@ -151,7 +151,8 @@ std::expected<std::string, api::Error> RequestSummaryText(api::Backend& backend,
     sample.model = model;
     sample.system = system;
     sample.messages = messages;
-    sample.reasoning_effort = reasoning_effort;
+    (void)reasoning_effort;
+    sample.disable_thinking = true;
     // 老坑同前:末条 assistant 会被当 prefill continuation,补一条 user 收尾。
     if (!sample.messages.empty() && sample.messages.back().role == api::Role::Assistant) {
         api::Message trailer;
@@ -869,7 +870,8 @@ std::expected<CompactSummary, api::Error> Compact(api::Backend& backend, const s
     sample.model = model;
     sample.system = instruction;
     sample.messages = history;
-    sample.reasoning_effort = reasoning_effort;
+    (void)reasoning_effort;
+    sample.disable_thinking = true;
 
     // 踩过的坑:history 最后一条常常是 assistant 消息,原样发出去会被
     // Anthropic/Responses 两边当成"续写最后这条 assistant 消息"(prefill

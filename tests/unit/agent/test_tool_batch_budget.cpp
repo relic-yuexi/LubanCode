@@ -142,6 +142,20 @@ TEST_CASE("signature metadata is measurable and no longer trips the unestimated 
 }
 
 TEST_CASE("oversized or malformed signature fields stay refused") {
+    // 16,584-byte signature (real-world Claude/Kiro extended thinking) stays accepted and measured.
+    const std::string realistic_large_sig(16584, 's');
+    const nlohmann::json realistic_snapshot = nlohmann::json{
+        {"messages", nlohmann::json::array({nlohmann::json{
+                         {"role", "assistant"},
+                         {"content", nlohmann::json::array({nlohmann::json{
+                                         {"type", "thinking"},
+                                         {"thinking", "deep reasoning"},
+                                         {"signature", realistic_large_sig}}})}}})}};
+    const auto realistic_diag = api::DiagnoseUnestimatedInput(realistic_snapshot);
+    CHECK_FALSE(realistic_diag.refused());
+    CHECK(realistic_diag.signature_metadata_fields == 1);
+    CHECK(realistic_diag.signature_metadata_bytes == realistic_large_sig.size());
+
     const std::string oversized(api::kSignatureMetadataBudgetBytes + 1, 's');
     CHECK(api::HasUnestimatedInput(
         nlohmann::json{{"type", "thinking"}, {"thinking", "t"}, {"signature", oversized}}));

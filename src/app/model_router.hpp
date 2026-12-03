@@ -32,6 +32,7 @@
 #include "agent/sample_model.hpp"
 #include "api/backend.hpp"
 #include "config/config.hpp"
+#include "config/model_catalog.hpp"
 
 namespace lubancode::app {
 
@@ -148,5 +149,20 @@ std::optional<lubancode::config::Config> DeriveProviderRuntimeConfig(lubancode::
 // (会话模型都还没有)来源列明说"未定"。列宽按内容自适应(至少与表头
 // 同宽),空格对齐,返回的行不带换行符。
 std::vector<std::string> FormatModelRolesTable(const lubancode::agent::ModelRouteTable& table);
+
+// 解析 compact 路由的上下文窗口预算:
+//   1. model_roles 显式声明 context_window 优先;
+//   2. 路由与主会话同端同模型且会话窗口由配置/provider/用户显式指定时,
+//      沿用会话有效窗口(避免 provider 配 256k 而目录写 1M 造成双账不一致);
+//   3. 跨端路由命中目标 provider 默认模型时认该 provider 的 context_window;
+//   4. 否则回退模型目录条目;全缺席给 nullopt("窗口未知,未校验")。
+std::optional<std::size_t> ResolveCompactWindowTokens(
+    const lubancode::agent::ModelRoute& compact_route,
+    const lubancode::config::Config& config,
+    const std::string& active_provider,
+    const std::string& session_model,
+    std::size_t session_window_tokens,
+    bool session_window_explicit,
+    const lubancode::config::ModelCatalog* catalog);
 
 }  // namespace lubancode::app

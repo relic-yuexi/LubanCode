@@ -295,6 +295,9 @@ struct Request {
     // 默认完整回传已有思考;Disabled 或关闭本轮思考时暂停回传。
     // thinking.keep 等服务端参数仍只在方言声明时发送。
     ReasoningHistoryMode reasoning_history = ReasoningHistoryMode::ProviderDefault;
+    // 旁路摘要/压缩等显式禁用思考的内部请求:跳过内置推理参数,并在
+    // extra_body 合并后剥离 thinking / output_config.effort 等思考配置。
+    bool disable_thinking = false;
     // 调用方显式给出的请求级私有参数。推理档位不走这里；provider 级
     // extra_body 先合并，这里后合并，同名顶层键由请求覆盖。
     nlohmann::json extra_body = nlohmann::json::object();
@@ -770,7 +773,8 @@ std::optional<int> IntLimitFromBody(const nlohmann::json& body, const char* key)
 
 // 四条 wire 共用:关闭思考或显式关闭历史回传时停止发送,本地历史不删。
 inline bool ShouldReplayThinking(const Request& request) {
-    return request.reasoning_history != ReasoningHistoryMode::Disabled &&
+    return !request.disable_thinking &&
+           request.reasoning_history != ReasoningHistoryMode::Disabled &&
            !ReasoningEffortIsOff(request.reasoning_effort, request.reasoning);
 }
 }  // namespace lubancode::api

@@ -53,9 +53,12 @@ inline std::expected<nlohmann::json, std::string> ModelInputSnapshotFromWire(con
 //      价。保留拒收。
 // ---------------------------------------------------------------------------
 
-// 签名元数据的界(anthropic signature 实测数百字节;给足余量到 16 KiB,
-// 超过它的"signature"不是协议元数据,不许混进豁免)。
-inline constexpr std::size_t kSignatureMetadataBudgetBytes = 16 * 1024;
+// 签名元数据的界:Anthropic / Kiro / Bedrock 等兼容端的 thinking.signature
+// 承载防重放加密状态,随思考长度增长可达数十 KiB(真机单轮实测 16.6 KiB+,
+// 深度思考更长);ComputeUtf8BytesDiv4Estimate 已将其全部字节计入输入估算,
+// 提高单字段上限至 256 KiB 避免合法长思考签名误触硬阻断,且无需裁剪历史
+// thinking 块破坏前缀缓存(append_only)。超 256 KiB 的异常载荷仍照旧拒收。
+inline constexpr std::size_t kSignatureMetadataBudgetBytes = 256 * 1024;
 
 // 一次拒收的安全诊断(不记字段值/原始 wire/正文,只记结构与计数)。
 struct UnestimatedFinding {

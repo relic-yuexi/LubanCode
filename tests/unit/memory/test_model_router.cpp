@@ -694,3 +694,55 @@ TEST_CASE("HC-01 缓存失效合同: 编辑/删除目标端就地弃缓存,指�
     auto detached = service.RouteDetached(TaskKind::SessionTitle);
     CHECK(detached.backend == nullptr);  // 独占路同样不再建
 }
+
+TEST_CASE("ResolveCompactWindowTokens: 同端同模型优先认会话/provider 显式窗口,未知默认窗口保持 nullopt") {
+    lubancode::config::Config config;
+    lubancode::config::ProviderConfig kiro;
+    kiro.name = "kiro";
+    kiro.model = "claude-sonnet-5.5";
+    kiro.context_window_tokens = 256000;
+    config.providers.push_back(kiro);
+
+    const lubancode::config::ModelCatalog catalog = lubancode::config::ParseModelCatalogJson(
+        R"({"models":[{"slug":"claude-sonnet-5-5","context_window":"1m","max_output_tokens":"128k"},
+                      {"slug":"claude-haiku-4-5","context_window":"200k"}]})",
+        "test");
+
+    // 1. cheap 回落 normal(kiro / claude-sonnet-5.5):provider 配了 256k,目录写 1M -> 认 256k。
+    lubancode::agent::ModelRoute fallback_route;
+    fallback_route.provider = "kiro";
+    fallback_route.model = "claude-sonnet-5.5";
+    fallback_route.fell_back_to_normal = true;
+    const auto resolved_same = lubancode::app::ResolveCompactWindowTokens(
+        fallback_route, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_same.has_value());
+    CHECK(*resolved_same == 256000);
+
+    // 2. model_roles.cheap 显式写了 context_window -> 显式值最优先。
+    lubancode::agent::ModelRoute explicit_route = fallback_route;
+    explicit_route.context_window = 128000;
+    const auto resolved_explicit = lubancode::app::ResolveCompactWindowTokens(
+        explicit_route, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_explicit.has_value());
+    CHECK(*resolved_explicit == 128000);
+
+    // 3. cheap 指向另一只目录内模型 -> 查目录窗口(200k)。
+    lubancode::agent::ModelRoute cheap_other;
+    cheap_other.provider = "kiro";
+    cheap_other.model = "claude-haiku-4-5";
+    const auto resolved_other = lubancode::app::ResolveCompactWindowTokens(
+        cheap_other, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_other.has_value());
+    CHECK(*resolved_other == 200000);
+
+    // 4. 未显式配窗口且模型不在目录 -> 保持 nullopt("窗口未知,未校验")。
+    lubancode::agent::ModelRoute unknown_route;
+    unknown_route.model = "custom-local-llm";
+    const auto resolved_unknown = lubancode::app::ResolveCompactWindowTokens(
+        unknown_route, config, "", "custom-local-llm", 256000,
+        /*session_window_explicit=*/false, &catalog);
+    CHECK_FALSE(resolved_unknown.has_value());
+}

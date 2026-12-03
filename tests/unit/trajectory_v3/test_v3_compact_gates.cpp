@@ -23,7 +23,9 @@
 #include <nlohmann/json.hpp>
 
 #include "agent/agent.hpp"
+#include "agent/compact.hpp"
 #include "agent/tool_trace.hpp"
+#include "api/anthropic/client.hpp"
 #include "api/types.hpp"
 #include "app/commands/session_commands.hpp"
 #include "cli/theme.hpp"
@@ -438,4 +440,173 @@ TEST_CASE("T12-E 最低档失败门槛:装不下必要来源明报,不硬塞") {
     const auto preview = trajectory::v3::BuildToolPreview(request);
     CHECK(preview.preview_unrepresentable);
     CHECK(preview.text.size() <= 50);
+}
+
+TEST_CASE("OCA4MM 回归:v3 compact 单条纯文本出网、剥离 extra_body thinking,失败触发滞回防死循环") {
+    EnvGuard guard("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
+    const auto root = FreshRoot("oca4mm-compact");
+    auto ledger = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(ledger.has_value());
+
+    // 复刻带签名思考 + 工具调用/结果的历史轮,保证压缩有净收益。
+    {
+        auto bridge = ledger->NewTurnBridge({"kiro", "anthropic-messages", "terminal"});
+        REQUIRE(bridge != nullptr);
+        bridge->BeginTurn("turn-1", "external_user");
+        const std::string big_question(4000, 'q');
+        bridge->RecordInput(UserMessage(big_question));
+        const std::string req1 = bridge->OnRequestPrepared(
+            MakeRequest("SYSTEM", {UserMessage(big_question)}), PreparedContext());
+        REQUIRE_FALSE(req1.empty());
+        bridge->OnRequestSent(req1);
+        bridge->OnUsageRecorded(req1, SampleUsage(), true, "resp-1", 0, true, false);
+
+        api::Message assistant_call;
+        assistant_call.role = api::Role::Assistant;
+        assistant_call.content.push_back(
+            api::ThinkingBlock{"深度推理内容", std::string(16584, 's'), nlohmann::json()});
+        assistant_call.content.push_back(api::TextBlock{"我先查日志"});
+        assistant_call.content.push_back(
+            api::ToolUseBlock{"toolu_oca4mm", "run_command", nlohmann::json{{"command", "ls"}}});
+        REQUIRE(bridge->OnOutputCompleted(req1, assistant_call, "tool_calls", "resp-1"));
+
+        bridge->OnToolTrace(TraceEvent(agent::ToolTraceEventKind::Scheduled, "toolu_oca4mm"));
+        auto started = TraceEvent(agent::ToolTraceEventKind::ExecutionStarted, "toolu_oca4mm");
+        started.outcome = agent::ToolOutcome::Succeeded;
+        bridge->OnToolTrace(started);
+        auto finished = TraceEvent(agent::ToolTraceEventKind::ExecutionFinished, "toolu_oca4mm");
+        finished.outcome = agent::ToolOutcome::Succeeded;
+        bridge->OnToolTrace(finished);
+
+        api::Message results;
+        results.role = api::Role::User;
+        api::ToolResultBlock result;
+        result.tool_use_id = "toolu_oca4mm";
+        result.content = std::string(6000, 'o');
+        results.content.push_back(result);
+        REQUIRE(bridge->RewriteToolResultsForHistory(results).status ==
+                lubancode::runtime::ToolResultsCommitReceipt::Status::Committed);
+        bridge->OnToolResultsCommitted("batch-oca4mm", results);
+
+        const std::string req2 = bridge->OnRequestPrepared(
+            MakeRequest("SYSTEM", {UserMessage(big_question), assistant_call, results}),
+            PreparedContext());
+        REQUIRE_FALSE(req2.empty());
+        bridge->OnRequestSent(req2);
+        bridge->OnUsageRecorded(req2, SampleUsage(), true, "resp-2", 0, true, false);
+        api::Message final_msg;
+        final_msg.role = api::Role::Assistant;
+        final_msg.content.push_back(api::TextBlock{std::string(2000, 'a')});
+        REQUIRE(bridge->OnOutputCompleted(req2, final_msg, "end_turn", "resp-2"));
+        bridge->EndTurn(/*ok=*/true, /*cancelled=*/false, "");
+    }
+
+    class CapturingAnthropicCompactBackend : public api::Backend {
+    public:
+        bool fail_empty = false;
+        int calls = 0;
+        std::vector<nlohmann::json> wire_bodies;
+        nlohmann::json provider_extra_body{
+            {"output_config", {{"effort", "medium"}}},
+            {"thinking", {{"type", "adaptive"}}},
+            {"provider_tag", "kiro"}};
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request,
+            const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            ++calls;
+            wire_bodies.push_back(api::anthropic::BuildRequestJson(
+                request, /*native_web_search=*/false, provider_extra_body));
+            if (fail_empty) {
+                return std::unexpected(api::Error{
+                    api::ErrorKind::Api, "Upstream returned an empty response. Please retry.", 502});
+            }
+            const std::string summary =
+                "# 交接摘要\n- 已完成日志检查并定位压缩请求协议差异。\n```json\n"
+                "{\"goal\":\"修复自动压缩\",\"constraints\":[],\"open_items\":[],"
+                "\"next_action\":\"提交补丁\"}\n```\n";
+            on_event(api::MessageStart{"msg-compact", request.model});
+            on_event(api::TextDelta{summary});
+            on_event(api::ContentBlockDone{0});
+            api::Usage usage;
+            usage.input_tokens = 320;
+            usage.output_tokens = 48;
+            on_event(api::MessageDone{"end_turn", usage});
+            return {};
+        }
+    };
+
+    CapturingAnthropicCompactBackend compact_backend;
+    tools::ToolRegistry registry;
+    agent::AgentProfile agent_profile;
+    agent_profile.provider = "kiro";
+    agent_profile.request.model = "claude-sonnet-5.5";
+    agent_profile.system_prompt = "sys";
+    agent_profile.runtime.context_window_tokens = 256000;
+    agent_profile.runtime.max_output_tokens = 128000;
+    agent_profile.runtime.max_output_tokens_source = agent::OutputBudgetSource::ModelCatalog;
+    agent::Agent loop(compact_backend, registry, agent_profile);
+    auto initial_history = ledger->ProjectV3ContextHistory();
+    REQUIRE(initial_history.has_value());
+    loop.ReplaceHistory(std::move(*initial_history));
+
+    cli::Theme theme;
+    lubancode::app::CompactHysteresis hysteresis;
+    int compact_epoch = 0;
+    std::string last_compact_line;
+    lubancode::app::CompactSessionInputs in = MakePressureInputs(theme, *ledger, loop);
+    in.hysteresis = &hysteresis;
+    in.session_compact_epoch = &compact_epoch;
+    in.last_compact_line = &last_compact_line;
+    in.trajectory_wire = "anthropic-messages";
+    in.normal_backend = &compact_backend;
+    const std::string current_model = "claude-sonnet-5.5";
+    in.current_model = &current_model;
+    in.build_compact_options = []() {
+        agent::CompactOptions opts;
+        opts.budget.window_tokens = 256000;
+        opts.budget.output_reserve_tokens = 4096;
+        opts.budget.protocol_headroom_tokens = 2048;
+        return opts;
+    };
+    in.route_compact = [&compact_backend]() {
+        lubancode::app::ModelRouterService::Routed routed;
+        routed.backend = &compact_backend;
+        routed.route.provider = "kiro";
+        routed.route.model = "claude-sonnet-5.5";
+        routed.route.effort = "medium";
+        return routed;
+    };
+    in.record_usage = [](agent::ModelRole, const agent::ModelRoute&,
+                         const agent::BackgroundCallAccounting&) {};
+
+    // 1. 模拟上游失败一次:滞回账置位,紧跟的同轮第二次 pre_send_overflow 不再重复发压缩请求。
+    compact_backend.fail_empty = true;
+    CHECK_FALSE(lubancode::app::TryRunCompact(/*midturn=*/true, in));
+    CHECK(compact_backend.calls == 1);
+    CHECK(hysteresis.armed);
+    CHECK_FALSE(lubancode::app::TryRunCompact(/*midturn=*/true, in));
+    CHECK(compact_backend.calls == 1);
+
+    // 2. 解除滞回后重试成功:出网 wire 仅含单条 user 纯文本消息,无 tool_use/tool_result,
+    //    且 extra_body 的 thinking / output_config.effort 已被剥离。
+    hysteresis = lubancode::app::CompactHysteresis{};
+    compact_backend.fail_empty = false;
+    REQUIRE(lubancode::app::TryRunCompact(/*midturn=*/true, in));
+    REQUIRE(compact_backend.wire_bodies.size() == 2);
+    const nlohmann::json& sent_body = compact_backend.wire_bodies.back();
+    CHECK_FALSE(sent_body.contains("tools"));
+    CHECK_FALSE(sent_body.contains("thinking"));
+    CHECK_FALSE(sent_body.contains("output_config"));
+    CHECK(sent_body.value("provider_tag", std::string()) == "kiro");
+    REQUIRE(sent_body.contains("messages"));
+    REQUIRE(sent_body["messages"].is_array());
+    REQUIRE(sent_body["messages"].size() == 1);
+    CHECK(sent_body["messages"][0].at("role") == "user");
+    const std::string body_dump = sent_body["messages"].dump();
+    CHECK(body_dump.find("\"tool_use\"") == std::string::npos);
+    CHECK(body_dump.find("\"tool_result\"") == std::string::npos);
+    CHECK(body_dump.find("toolu_oca4mm") != std::string::npos);
+    CHECK(ledger->CloseSession("exit").error_code.empty());
 }
