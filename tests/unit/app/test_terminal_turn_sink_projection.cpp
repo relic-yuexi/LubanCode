@@ -1359,3 +1359,69 @@ TEST_CASE("Esc 打断立即送回归: 忙碌排队多条后按 Esc 不清空队�
     CHECK(cli::SessionSteeringQueue().MarkCommittedOne(pumped_second->id));
     CHECK(cli::SessionSteeringQueue().empty());
 }
+
+TEST_CASE("思考块回归: 顶部滚出可视区后不再重复 PaintNew 叠出第二段思考中,瞬时探屏失败仍能收折清尾") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    std::vector<cli::TranscriptItem> transcript;
+    cli::ToolDisplay display(transcript, theme, /*console=*/true, /*todo=*/nullptr, /*cancel=*/nullptr);
+
+    // 场景 1: 思考块画完后顶部被滚出可视区(OnScreenScrolledLocked),后续 delta 与 OnThinkingDone
+    // 不得重新 PaintNew 叠出第二段思考中块。
+    display.OnThinkingDelta("first line of thought\nsecond line\n*174 tokens*");
+    REQUIRE(display.painter.HasAnchor(1));
+    REQUIRE(display.painter.WasPainted(1));
+    {
+        std::lock_guard<std::mutex> lock(cli::StdoutWriteMutex());
+        display.painter.OnScreenScrolledLocked(100);
+    }
+    CHECK_FALSE(display.painter.HasAnchor(1));
+    CHECK(display.painter.WasPainted(1));
+    const std::string before_extra = screen.VisibleText();
+    display.OnThinkingDelta("\nmore thought after scroll");
+    display.OnThinkingDone();
+    CHECK(screen.VisibleText() == before_extra);
+
+    // 场景 2: 思考块收尾 OnThinkingDone 期间 GetScreenInfo 瞬时失败(如 macOS DSR 竞争/超时),
+    // 仍须按账面锚点原地收折并擦净露尾预览行,不得残留 "思考中" 或未渲染预览文本。
+    screen.Reset();
+    display.OnThinkingDelta("preview line alpha\npreview line beta\n*174 tokens*");
+    REQUIRE(screen.VisibleText().find("*174 tokens*") != std::string::npos);
+    screen.fail_screen_info.store(true, std::memory_order_release);
+    display.OnThinkingDone();
+    screen.fail_screen_info.store(false, std::memory_order_release);
+    const std::string after_done = screen.VisibleText();
+    CHECK(after_done.find("*174 tokens*") == std::string::npos);
+    CHECK(after_done.find("preview line beta") == std::string::npos);
+}
+
+TEST_CASE("底栏回归: 流式正文带工具分隔空行时 PrepareStreamBodyWriteLocked 清净脚注行,不留旧活动行残影") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("UniqueActivityMarker", 0);
+
+    // 模拟工具/思考块收尾后紧接正文(separate_next_body_ = true):
+    // 正文单行不带 \n 时也要把分隔空行计入清行预算,不得覆盖进未清的底栏活动行。
+    tracker.OnToolBlockDone();
+    tracker.OnDelta("CleanBodyStart");
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    const std::string visible = screen.VisibleText();
+    CHECK(visible.find("CleanBodyStart") != std::string::npos);
+    CHECK(visible.find("UniqueActivityMarker") == std::string::npos);
+}

@@ -624,8 +624,26 @@ void ShiftStreamFooterFrameOriginLocked(int rows) {
     if (rows <= 0 || f.row < 0) {
         return;
     }
-    f.row = (std::max)(-1, f.row - rows);
-    f.last_frame_origin = (std::max)(-1, f.last_frame_origin - rows);
+    if (f.row >= rows) {
+        f.row -= rows;
+        if (f.last_frame_origin >= rows) {
+            f.last_frame_origin -= rows;
+        } else {
+            f.last_frame.reset();
+            f.last_frame_origin = -1;
+        }
+    } else {
+        // 旧帧顶部已滚出屏幕,但下方仍有残行留在可视区顶部:缩减行数账并
+        // 作废行级 diff 缓存,确保下一帧会清掉留在屏幕顶部的旧底栏残行。
+        const int scrolled_off = rows - f.row;
+        f.rows = (std::max)(0, f.rows - scrolled_off);
+        f.row = f.rows > 0 ? 0 : -1;
+        f.last_frame.reset();
+        f.last_frame_origin = -1;
+    }
+    if (f.body_y >= 0) {
+        f.body_y = (std::max)(0, f.body_y - rows);
+    }
     f.input_row = f.input_row >= 0 ? (std::max)(0, f.input_row - rows) : -1;
 }
 

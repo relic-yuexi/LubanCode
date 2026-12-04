@@ -108,7 +108,13 @@ public:
         lubancode::platform::SetCursorPos(0, start_row);
         TermOut() << text;
         TermOut().flush();
-        anchors_.push_back(Anchor{item.id, start_row, rows, BuildFrame(text, info->width)});
+        const bool scrolled_off = info->height > 0 && rows >= info->height;
+        Anchor next_anchor{item.id, start_row, rows, BuildFrame(text, info->width), scrolled_off};
+        if (Anchor* existing = Find(item.id); existing != nullptr) {
+            *existing = std::move(next_anchor);
+        } else {
+            anchors_.push_back(std::move(next_anchor));
+        }
     }
 
     // 原地改写一个已登记的条目(执行中 -> 待确认 -> 终态)。锚点没登记成
@@ -134,28 +140,37 @@ public:
             TermOut().flush();
             return;
         }
-        const std::optional<lubancode::platform::ScreenInfo> info = lubancode::platform::GetScreenInfo();
-        if (!info.has_value()) {
+        if (anchor->scrolled_off) {
+            // 顶部已滚出可视区进入滚动历史:原锚点已不可原地改写,也绝不追加重打第二份。
             return;
         }
-        const int buffer_width = info->width;
-        const int saved_cursor_x = info->cursor_x;
-        const int saved_cursor_y = info->cursor_y;
+        const std::optional<lubancode::platform::ScreenInfo> info = lubancode::platform::GetScreenInfo();
+        const int buffer_width =
+            info.has_value()
+                ? info->width
+                : (!anchor->frame.rows.empty() && anchor->frame.rows.front().clear_width > 0
+                       ? anchor->frame.rows.front().clear_width
+                       : lubancode::cli::DetectConsoleWidth().value_or(80));
+        const int saved_cursor_x = info.has_value() ? info->cursor_x : 0;
+        const int saved_cursor_y = info.has_value() ? info->cursor_y : (anchor->start_row + anchor->rows);
         std::string text = Render(item);
         int new_rows = lubancode::cli::CountLines(text);
 
         // 条目是不是屏幕上最后的内容(光标正停在条目下一行行首)。不是的话
         // 不能长高——往下多画会盖住垫在下面的输出,只能砍到原有行数。
-        const bool at_tail = saved_cursor_x == 0 && saved_cursor_y == anchor->start_row + anchor->rows;
+        // 瞬时拿不到 ScreenInfo(如 macOS DSR 竞争/超时)时按账面锚点原地收尾,
+        // 避免思考块停在"● 思考中… 0.0s"与露尾残影上。
+        const bool at_tail = !info.has_value() ||
+                             (saved_cursor_x == 0 && saved_cursor_y == anchor->start_row + anchor->rows);
         if (!at_tail && new_rows > anchor->rows) {
             text = FirstNLines(text, anchor->rows);
             new_rows = anchor->rows;
         }
 
         const int rows_to_clear = (std::max)(anchor->rows, new_rows);
-        int viewport_x = info->viewport_x;
-        int viewport_y = info->viewport_y;
-        if (at_tail) {
+        int viewport_x = info.has_value() ? info->viewport_x : 0;
+        int viewport_y = info.has_value() ? info->viewport_y : 0;
+        if (at_tail && info.has_value()) {
             int start_row = anchor->start_row;
             const int before_start_row = start_row;
             EnsureRoom(start_row, rows_to_clear + 1);  // Render 末尾带换行，须多留一行
@@ -166,6 +181,9 @@ public:
                     viewport_y = after_scroll->viewport_y;
                 }
             }
+        }
+        if (anchor->scrolled_off) {
+            return;
         }
         lubancode::cli::InlineFrame next_frame = BuildFrame(text, buffer_width);
         if (SupportsVtBatch()) {
@@ -200,6 +218,17 @@ public:
             return false;
         }
         std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+        const Anchor* anchor = Find(item_id);
+        return anchor != nullptr && !anchor->scrolled_off;
+    }
+
+    // 该条目是否已上过屏(含顶部已滚出可视区的锚点):思考块顶部滚出后不再
+    // 重新 PaintNew,防止在原思考正文下方再叠出第二段"● 思考中…"残影。
+    bool WasPainted(int item_id) {
+        if (!enabled_ || !screen_) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
         return Find(item_id) != nullptr;
     }
 
@@ -220,7 +249,7 @@ public:
             return;  // 原地改写不开的平台上,确认块留在滚动历史里,不擦
         }
         Anchor* anchor = Find(item_id);
-        if (anchor == nullptr) {
+        if (anchor == nullptr || anchor->scrolled_off) {
             return;
         }
         const std::optional<lubancode::platform::ScreenInfo> info = lubancode::platform::GetScreenInfo();
@@ -274,7 +303,7 @@ public:
                 break;
             }
         }
-        if (!found) {
+        if (!found || stored.scrolled_off) {
             return;
         }
         const std::optional<lubancode::platform::ScreenInfo> info = lubancode::platform::GetScreenInfo();
@@ -334,14 +363,16 @@ public:
         if (!enabled_ || rows <= 0) {
             return;
         }
-        anchors_.erase(std::remove_if(anchors_.begin(), anchors_.end(), [rows](Anchor& anchor) {
-                           if (anchor.start_row < rows) {
-                               return true;  // 整块已经滚出缓冲区，锚点作废
-                           }
-                           anchor.start_row -= rows;
-                           return false;
-                       }),
-                       anchors_.end());
+        for (auto& anchor : anchors_) {
+            if (anchor.scrolled_off) {
+                continue;
+            }
+            if (anchor.start_row < rows) {
+                anchor.scrolled_off = true;  // 顶部已滚出可视区,标记作废但保留已画记录
+            } else {
+                anchor.start_row -= rows;
+            }
+        }
     }
 
 private:
@@ -350,6 +381,7 @@ private:
         int start_row = 0;
         int rows = 0;
         lubancode::cli::InlineFrame frame;
+        bool scrolled_off = false;
     };
 
     static lubancode::cli::InlineFrame BuildFrame(const std::string& text, int width) {
@@ -359,7 +391,7 @@ private:
             const std::size_t newline = text.find('\n', pos);
             const std::size_t end = newline == std::string::npos ? text.size() : newline;
             frame.rows.push_back(lubancode::cli::InlineFrameRow{
-                0, width, false, text.substr(pos, end - pos)});
+                0, width, true, text.substr(pos, end - pos)});
             if (newline == std::string::npos) {
                 break;
             }
@@ -418,7 +450,14 @@ private:
             return;  // 平移视口(0):锚点不动;拿不到屏幕信息同样一笔不滚
         }
         for (auto& anchor : anchors_) {
-            anchor.start_row = (std::max)(0, anchor.start_row - overflow);
+            if (anchor.scrolled_off) {
+                continue;
+            }
+            if (anchor.start_row < overflow) {
+                anchor.scrolled_off = true;
+            } else {
+                anchor.start_row -= overflow;
+            }
         }
         start_row = (std::max)(0, start_row - overflow);
     }
@@ -554,7 +593,38 @@ inline int CountInlineMarkPairs(const std::string& text) {
         ++bold_marks;
     }
     const std::size_t backticks = static_cast<std::size_t>(std::count(text.begin(), text.end(), '`'));
-    return static_cast<int>(bold_marks / 2 + backticks / 2);
+    std::size_t italic_pairs = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            i += 2;
+            continue;
+        }
+        if (text[i] == '*') {
+            if (i + 1 < text.size() && text[i + 1] == '*') {
+                i += 2;
+                continue;
+            }
+            std::size_t close = std::string::npos;
+            for (std::size_t j = i + 1; j < text.size() && text[j] != '\n'; ++j) {
+                if (text[j] == '\\' && j + 1 < text.size()) {
+                    ++j;
+                    continue;
+                }
+                if (text[j] == '*') {
+                    close = j;
+                    break;
+                }
+            }
+            if (close != std::string::npos && close > i + 1 &&
+                text[i + 1] != ' ' && text[close - 1] != ' ') {
+                ++italic_pairs;
+                i = close + 1;
+                continue;
+            }
+        }
+        ++i;
+    }
+    return static_cast<int>(bold_marks / 2 + backticks / 2 + italic_pairs);
 }
 
 inline std::vector<BodyDeltaStep> ScanBodyDelta(BodyScanState& state, const std::string& text,
@@ -754,7 +824,7 @@ public:
         // 压到哪行才清哪行、只标脏那些行;正文写在自家行上、脚注没动的
         // 那一拍,收尾的 diff 一个字节都不写。改宽照旧走整框追账。
         if (enabled_) {
-            int newlines = 0;
+            int newlines = separate_next_body_ ? 1 : 0;
             for (const char c : text) {
                 newlines += c == '\n' ? 1 : 0;
             }

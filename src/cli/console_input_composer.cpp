@@ -252,17 +252,35 @@ void RedrawEditArea(int& start_row, int& ceiling_row, const BottomChromeModel& m
 
     // 锚点(提示符行)之下、帧顶之上还有队列行与横线留白;body_rows 记
     // "帧顶之下共几行"(整帧账,retire/collapse 按它擦旧帧)。
+    // 只需要为新帧(total_rows)腾位;旧帧已在缓冲内,拿 prev_body_row_count 垫高
+    // 只会在帧缩小时触发多余滚屏。
     const int body_rows = std::max(0, static_cast<int>(next.rows.size()) - 1);
-    const int rows_to_touch = std::max(body_rows, prev_body_row_count);
     const int total_rows = std::max(1, static_cast<int>(next.rows.size()));
     int frame_origin = frame_top;
-    EnsureRoomForRows(frame_origin, buffer_height, std::max(total_rows, 1 + rows_to_touch));
+    EnsureRoomForRows(frame_origin, buffer_height, total_rows);
     if (frame_origin != frame_top) {
-        // 探底滚屏:帧顶、输入行锚点与上界一起上移,账目对平。
+        // 探底滚屏:帧顶、输入行锚点、上界与上一帧原点一起上移,账目对平。
+        // 不平移 prev_frame_origin 会让旧帧坐标滞留在滚屏前,轻则漏擦滚上去的
+        // 顶行、重则与新 frame_top 巧合相等骗过 diff 留下重复状态行/整块残影。
         const int delta = frame_origin - frame_top;
         start_row = (std::max)(0, start_row + delta);
         if (ceiling_row >= 0) {
             ceiling_row = (std::max)(0, ceiling_row + delta);
+        }
+        if (prev_frame_origin >= 0) {
+            if (prev_frame_origin + delta >= 0) {
+                prev_frame_origin += delta;
+            } else {
+                const int scrolled_off = -(prev_frame_origin + delta);
+                previous_frame.reset();
+                prev_body_row_count -= scrolled_off;
+                if (prev_body_row_count >= 0) {
+                    prev_frame_origin = 0;
+                } else {
+                    prev_frame_origin = -1;
+                    prev_body_row_count = 0;
+                }
+            }
         }
         frame_top = frame_origin;
     }
@@ -930,9 +948,6 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                 return;
             }
             const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
-            if (!info.has_value()) {
-                return;  // 拿不到屏幕信息就不硬擦,退回旧行为(换行让位)
-            }
             int top = prev_frame_origin;
             if (top < 0) {
                 top = start_row > kInitialBoxRowsAboveInput
@@ -943,15 +958,25 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                 top = ceiling_row;
             }
             int bottom = top + prev_body_row_count;
-            if (bottom >= info->height) {
-                bottom = info->height - 1;
+            int clear_width = 0;
+            if (info.has_value()) {
+                if (bottom >= info->height) {
+                    bottom = info->height - 1;
+                }
+                clear_width = info->width;
+            } else {
+                // 兜底:瞬时探不到 ScreenInfo(如 macOS DSR 竞争/超时)时,仍按已记账
+                // 的帧顶与行数硬擦旧底栏并归零帧账,绝不能把整套旧底栏留在屏上。
+                clear_width = platform::ConsoleWidth().value_or(80);
             }
-            for (int r = top; r <= bottom; ++r) {
-                if (r >= 0) {
-                    platform::ClearRowHardFrom(0, r, info->width);
+            if (clear_width > 0 && bottom >= top) {
+                for (int r = top; r <= bottom; ++r) {
+                    if (r >= 0) {
+                        platform::ClearRowHardFrom(0, r, clear_width);
+                    }
                 }
             }
-            platform::SetCursorPos(0, top);
+            platform::SetCursorPos(0, (std::max)(0, top));
             previous_frame.reset();
             prev_frame_origin = -1;
             prev_body_row_count = 0;
@@ -1383,9 +1408,18 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         // 宽度变了:conhost 会重排旧行,必须整屏重建
                         rebuild_screen();
                     } else if (height_changed) {
-                        // 只是高度变了:重画当前输入框与底栏,不清历史滚动记录
+                        // 只是高度变了:先擦净上一帧残行再重画当前输入框与底栏,
+                        // 避免直接丢账后在新锚点画出第二套底栏。
+                        if (prev_frame_origin >= 0) {
+                            const int old_bottom = (std::min)(prev_frame_origin + prev_body_row_count,
+                                                              size_info->height - 1);
+                            for (int y = (std::max)(0, prev_frame_origin); y <= old_bottom; ++y) {
+                                platform::ClearRowHardFrom(0, y, size_info->width);
+                            }
+                        }
                         previous_frame.reset();
                         prev_frame_origin = -1;
+                        prev_body_row_count = 0;
                         redraw_with_panel(editor.CurrentRenderState(), panel_entries());
                     } else if (prev_frame_origin >= 0) {
                         // 帧整体漂出可视区(改宽连动滚屏/窗口被外部强拉,宽高
