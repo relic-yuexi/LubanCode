@@ -1,10 +1,10 @@
 ## description
 
-在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。shell 参数可选 powershell(默认)或 cmd,分别按对应语法写命令。执行前要经用户确认。超时会被强制杀掉。构建/configure/测试类命令默认 900000 毫秒(15 分钟),其余默认 120000 毫秒(2 分钟);预计更久的长命令请显式传 timeout_ms,或传 run_in_background=true 后台运行并用 background_output 轮询。起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)查状态/读输出,stop_background 工具收尾。
+在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。shell 参数可选 powershell(默认)或 cmd,分别按对应语法写命令。执行前要经用户确认。超时会被强制杀掉。构建/configure/测试类命令默认 900000 毫秒(15 分钟),其余默认 120000 毫秒(2 分钟);预计更久的长命令请显式传 timeout_ms,或传 run_in_background=true 后台运行并用 background_output 轮询。起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)查状态/读输出,stop_background 工具收尾。搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),不要在 run_command 里直接跑 grep、rg、find 或 Select-String;仅管道过滤命令输出和 git grep 例外。
 
 ## description (POSIX)
 
-在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。默认用 bash(/bin/bash -c,不读 rc 文件),本机没有 bash 才回落 /bin/sh;shell=sh 可强制走 POSIX sh。命令在非交互环境里跑:stdin 接 /dev/null,已设 DEBIAN_FRONTEND=noninteractive、PIP_NO_INPUT=1、GIT_TERMINAL_PROMPT=0、PAGER=cat 等,要交互输入的命令请改用 -y 之类的非交互参数。执行前要经用户确认。超时会被强制杀掉。构建/configure/装依赖/测试类命令默认 900000 毫秒(15 分钟),其余默认 120000 毫秒(2 分钟);预计更久的长命令请显式传 timeout_ms,或传 run_in_background=true 后台运行并用 background_output 轮询。输出超过 2MB 时只保留前 1MB 与后 1MB,中间注明省略字节数,命令照常跑完。起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)查状态/读输出,stop_background 工具收尾。
+在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。默认用 bash(/bin/bash -c,不读 rc 文件),本机没有 bash 才回落 /bin/sh;shell=sh 可强制走 POSIX sh。命令在非交互环境里跑:stdin 接 /dev/null,已设 DEBIAN_FRONTEND=noninteractive、PIP_NO_INPUT=1、GIT_TERMINAL_PROMPT=0、PAGER=cat 等,要交互输入的命令请改用 -y 之类的非交互参数。执行前要经用户确认。超时会被强制杀掉。构建/configure/装依赖/测试类命令默认 900000 毫秒(15 分钟),其余默认 120000 毫秒(2 分钟);预计更久的长命令请显式传 timeout_ms,或传 run_in_background=true 后台运行并用 background_output 轮询。输出超过 2MB 时只保留前 1MB 与后 1MB,中间注明省略字节数,命令照常跑完。起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)查状态/读输出,stop_background 工具收尾。搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),不要在 run_command 里直接跑 grep、rg 或 find;仅管道过滤命令输出和 git grep 例外。
 
 ## param.command
 

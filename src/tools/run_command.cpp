@@ -406,7 +406,9 @@ std::string RunCommandTool::description() const {
                     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
                     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
                     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-                    "查状态/读输出,stop_background 工具收尾。");
+                    "查状态/读输出,stop_background 工具收尾。"
+                    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+                    "不要在 run_command 里直接跑 grep、rg、find 或 Select-String;仅管道过滤命令输出和 git grep 例外。");
 #else
     return ToolText("run_command", "description (POSIX)",
                     "在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。"
@@ -421,7 +423,9 @@ std::string RunCommandTool::description() const {
                     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
                     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
                     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-                    "查状态/读输出,stop_background 工具收尾。");
+                    "查状态/读输出,stop_background 工具收尾。"
+                    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+                    "不要在 run_command 里直接跑 grep、rg 或 find;仅管道过滤命令输出和 git grep 例外。");
 #endif
 }
 

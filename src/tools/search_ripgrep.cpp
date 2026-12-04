@@ -418,6 +418,15 @@ RipgrepInvocation BuildGrepArgv(const SearchRequest& request, const SearchPolicy
     if (request.fixed_strings) {
         out.args.push_back("--fixed-strings");
     }
+    if (request.ignore_case) {
+        out.args.push_back("--ignore-case");
+    }
+    if (request.output_mode == SearchOutputMode::FilesWithMatches) {
+        // 只列命中文件:每文件命中首行即停,复用同一条 --json 流式路
+        out.args.push_back("--max-count=1");
+    } else if (request.output_mode == SearchOutputMode::Content && request.context_lines > 0) {
+        out.args.push_back("--context=" + std::to_string(request.context_lines));
+    }
     if (!request.glob.empty()) {
         // 用户正向 glob:首字符 '!' 转义成 [!],按字面匹配,不许偷变排除
         out.args.push_back("-g");
