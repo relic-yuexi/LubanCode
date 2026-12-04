@@ -1439,19 +1439,27 @@ TEST_CASE("思考块显式收口回归: ItemCompleted(Thinking) 后紧接 TextDe
     std::vector<cli::TranscriptItem> transcript;
     cli::ToolDisplay display(transcript, theme, /*console=*/true, /*todo=*/nullptr, /*cancel=*/nullptr);
     cli::StreamBodyTracker body_tracker(theme, /*enabled=*/true, /*silent=*/false);
+    runtime::IdAuthority ids;
+    runtime::TurnCollector collector(ids, "turn-think-sep");
+    app::AgentViewRegistry registry;
     app::TerminalTurnSink::Ingredients ing;
     ing.display = &display;
     ing.body_tracker = &body_tracker;
+    ing.view_collector = &collector;
+    ing.view_registry = &registry;
     app::TerminalTurnSink sink(ing);
+    registry.BeginMainTurn(&collector, &sink.CommitMutex());
+    registry.SyncViewed(0);
 
-    runtime::IdAuthority ids;
     runtime::TurnEventAdapter adapter("thread-think-sep", ids);
     adapter.Attach([&](const runtime::ServerEvent& ev) { sink.Emit(ev); });
     adapter.Start();
     adapter.OnThinkingDelta("reasoning line one\n...actually know.\n\n*69 tokens*");
-    // TurnEventAdapter::OnTextDelta 会先发 ItemCompleted(Thinking) 再发 ItemDelta(Text)
+    // TurnEventAdapter::OnTextDelta 会先发 ItemCompleted(Thinking) 再发 ItemDelta(Text);
+    // 挂着真实 AgentViewRegistry 时,ItemCompleted(Thinking) 不得因 revision=0 被误闸而跳过收折重画。
     adapter.OnTextDelta("FirstAnswerLine");
     sink.StopUiPump();
+    registry.DetachMainTurn();
 
     int thinking_row = -1;
     int answer_row = -1;
@@ -1461,6 +1469,8 @@ TEST_CASE("思考块显式收口回归: ItemCompleted(Thinking) 后紧接 TextDe
             continue;
         }
         CHECK(row->find("*69 tokens*") == std::string::npos);
+        CHECK(row->find("思考中") == std::string::npos);
+        CHECK(row->find("Thinking") == std::string::npos);
         if (row->find("Ctrl+O") != std::string::npos || row->find("ctrl+o") != std::string::npos) {
             thinking_row = r;
         }
