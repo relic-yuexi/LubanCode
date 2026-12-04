@@ -4,7 +4,7 @@
 # ubuntu-latest, and inside quay.io/pypa/manylinux_2_28 containers.
 #
 # Usage:
-#   bash scripts/setup_sccache.sh --platform <windows-x64|macos-arm64|linux-x64> \
+#   bash scripts/setup_sccache.sh --platform <windows-x64|macos-arm64|macos-x64|linux-x64> \
 #     [--bin-dir DIR] [--cache-dir DIR] [--max-size SIZE]
 #
 # Prints the CMake-ready path to sccache[.exe] on stdout (forward slashes on
@@ -26,7 +26,7 @@ while [ $# -gt 0 ]; do
     --bin-dir)   BIN_DIR="$2"; shift 2 ;;
     --cache-dir) CACHE_DIR="$2"; shift 2 ;;
     --max-size)  MAX_SIZE="$2"; shift 2 ;;
-    *) echo "usage: $0 --platform <windows-x64|macos-arm64|linux-x64> [--bin-dir DIR] [--cache-dir DIR] [--max-size SIZE]" >&2; exit 2 ;;
+    *) echo "usage: $0 --platform <windows-x64|macos-arm64|macos-x64|linux-x64> [--bin-dir DIR] [--cache-dir DIR] [--max-size SIZE]" >&2; exit 2 ;;
   esac
 done
 
@@ -39,6 +39,11 @@ case "$PLATFORM" in
   macos-arm64)
     TRIPLE="aarch64-apple-darwin"
     SHA256="5aba39252e2efa26bd76144f87ac59787d60fe567ab785e27e2a8c8190892eac"
+    EXE_NAME="sccache"
+    ;;
+  macos-x64)
+    TRIPLE="x86_64-apple-darwin"
+    SHA256="6d4a77802ec83607478df7b6338be28171e65e58a38a49497ebec1fbb300fce4"
     EXE_NAME="sccache"
     ;;
   linux-x64)

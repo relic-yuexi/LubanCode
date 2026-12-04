@@ -338,7 +338,7 @@ resolve_target_platform() {
         Linux)
             case "$_arch" in
                 x86_64|amd64) printf '%s\n' "linux-x64"; return 0 ;;
-                *) err "暂未提供 Linux ${_arch} 的预编译发行包(当前支持 linux-x64 与 macos-arm64)。" ;;
+                *) err "暂未提供 Linux ${_arch} 的预编译发行包(当前支持 linux-x64、macos-arm64 与 macos-x64)。" ;;
             esac
             ;;
         Darwin)
@@ -350,13 +350,14 @@ resolve_target_platform() {
                         printf '%s\n' "macos-arm64"
                         return 0
                     fi
-                    err "暂未提供 Intel Mac(macos-x64)的预编译发行包(当前 macOS 仅提供 Apple Silicon 的 macos-arm64)。"
+                    printf '%s\n' "macos-x64"
+                    return 0
                     ;;
-                *) err "暂未提供 macOS ${_arch} 的预编译发行包(当前支持 macos-arm64)。" ;;
+                *) err "暂未提供 macOS ${_arch} 的预编译发行包(当前支持 macos-arm64 与 macos-x64)。" ;;
             esac
             ;;
         *)
-            err "当前系统(${_os}/${_arch})不支持用 install.sh 在线下载预编译包(支持 Linux x64 与 macOS arm64;Windows 请用 install.ps1)。"
+            err "当前系统(${_os}/${_arch})不支持用 install.sh 在线下载预编译包(支持 Linux x64 与 macOS arm64/x64;Windows 请用 install.ps1)。"
             ;;
     esac
 }

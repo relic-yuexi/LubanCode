@@ -28,7 +28,7 @@ manifest_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\
 grep -Fq '"license": "Apache-2.0"' "$VCPKG_MANIFEST" || \
     fail "vcpkg.json 须声明 Apache-2.0"
 
-# 随包 ripgrep 的供应链钉子(ripgrep 迁移单 P0-6):manifest 三平台哈希
+# 随包 ripgrep 的供应链钉子(ripgrep 迁移单 P0-6):manifest 四平台哈希
 # 全为真值、MIT license 原文在、第三方声明在且点到 ripgrep。Release 打包
 # 前由 release.yml 调 fetch_ripgrep.sh 再对一遍哈希;这里先把"仓库自己"
 # 该有的件查齐——缺了就红,不发半套。
@@ -41,11 +41,11 @@ NOTICES="$REPO_ROOT/THIRD_PARTY_NOTICES.md"
 [ -f "$NOTICES" ] || fail "缺 $NOTICES(第三方声明,Release 包必带)"
 
 rg_sha_count=$(grep -c '"sha256"' "$RG_MANIFEST")
-[ "$rg_sha_count" -ge 3 ] || fail "manifest.json 里三平台 sha256 不齐(实得 $rg_sha_count 条)"
+[ "$rg_sha_count" -ge 4 ] || fail "manifest.json 里四平台 sha256 不齐(实得 $rg_sha_count 条)"
 grep -q 'IMPLEMENTATION_GATE_FILL_FROM_UPSTREAM' "$RG_MANIFEST" && \
     fail "manifest.json 里还有占位哈希,不许这样发布"
 
-for platform in windows-x64 macos-arm64 linux-x64; do
+for platform in windows-x64 macos-arm64 macos-x64 linux-x64; do
     grep -q "\"$platform\"" "$RG_MANIFEST" || fail "manifest.json 缺 $platform 资产"
 done
 grep -q 'ripgrep' "$NOTICES" || fail "THIRD_PARTY_NOTICES.md 里没点到 ripgrep"
@@ -74,4 +74,4 @@ if [ -n "$tag" ] && [ "$tag" != "v$version" ]; then
     esac
 fi
 
-echo "release check passed: v$version${tag:+, tag=$tag}(随包 ripgrep $rg_version 三平台哈希钉住)"
+echo "release check passed: v$version${tag:+, tag=$tag}(随包 ripgrep $rg_version 四平台哈希钉住)"

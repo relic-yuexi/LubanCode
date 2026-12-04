@@ -184,7 +184,7 @@ def main():
     ap = argparse.ArgumentParser(description="lubancode 发行包官方清单生成器")
     ap.add_argument("--root", required=True, help="包根目录(含 lubancode 可执行文件)")
     ap.add_argument("--version", required=True, help="版本号(不带 v 前缀)")
-    ap.add_argument("--platform", required=True, help="windows-x64 / linux-x64 / macos-arm64")
+    ap.add_argument("--platform", required=True, help="windows-x64 / linux-x64 / macos-arm64 / macos-x64")
     ap.add_argument("--channel", default="stable", help="stable / prerelease")
     ap.add_argument("--out", help="输出路径(默认 <root>/manifest.json)")
     ap.add_argument("--check", action="store_true",

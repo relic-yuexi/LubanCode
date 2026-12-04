@@ -15,7 +15,7 @@
 #
 # Usage:
 #   scripts/fetch_ripgrep.sh --platform KEY [--target DIR] [--cache DIR]
-#   platforms: windows-x64 | macos-arm64 | linux-x64
+#   platforms: windows-x64 | macos-arm64 | macos-x64 | linux-x64
 #   --target 缺省时按 RuntimePaths 同一套语义自动认数据根(应用Worker接入
 #   单 P1 遗留销账,冻结合同 docs/reference/capability-contract.md §13.1):
 #     LUBANCODE_DATA_HOME(应用根在)
@@ -128,7 +128,7 @@ URL_TEMPLATE="$(field download_url_template)"
 LICENSE_FILE="$(field license_file)"
 # Asset block for the platform: take the substring after "assets.<platform>",
 # then read fields inside it up to the next asset key.
-ASSET_BLOCK="$(sed -nE "/\"$PLATFORM\"[[:space:]]*:/,/\"(windows-x64|macos-arm64|linux-x64)\"[[:space:]]*:/p" "$MANIFEST")"
+ASSET_BLOCK="$(sed -nE "/\"$PLATFORM\"[[:space:]]*:/,/\"(windows-x64|macos-arm64|macos-x64|linux-x64)\"[[:space:]]*:/p" "$MANIFEST")"
 asset_field() {
   printf '%s\n' "$ASSET_BLOCK" | grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed -E 's/.*"([^"]*)"$/\1/'
 }

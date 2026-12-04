@@ -66,7 +66,7 @@ std::expected<ReleaseInfo, std::string> FetchLatestRelease(int connect_timeout_m
 std::expected<ReleaseInfo, std::string> FetchNewestPrerelease(int connect_timeout_ms,
                                                               int request_timeout_secs);
 
-// 在 Release 里按平台精确挑资产(windows-x64 / linux-x64 / macos-arm64)。
+// 在 Release 里按平台精确挑资产(windows-x64 / linux-x64 / macos-arm64 / macos-x64)。
 // 名字对不上明确报错,不猜。
 std::expected<ReleaseAssetInfo, std::string> PickAssetForPlatform(const ReleaseInfo& release,
                                                                   const std::string& platform);
