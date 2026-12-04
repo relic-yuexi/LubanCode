@@ -101,15 +101,35 @@ public:
         }
         int start_row = info->cursor_y;
         const int rows = lubancode::cli::CountLines(text);
+        const int before_start_row = start_row;
+        const int vp_height = info->viewport_height > 0 ? info->viewport_height : info->height;
+        const bool may_reveal = info->height > 0 && start_row + rows + 1 > info->viewport_y + vp_height;
         // Render 末尾带换行；除内容行外还得给换行后的光标留一格。少这
         // 一格，条目贴底时会暗滚一行，锚点便比真标题低一行，终态重画
         // 只能在旧黄行下面另起绿行。
         EnsureRoom(start_row, rows + 1);
-        lubancode::platform::SetCursorPos(0, start_row);
-        TermOut() << text;
-        TermOut().flush();
         const bool scrolled_off = info->height > 0 && rows >= info->height;
-        Anchor next_anchor{item.id, start_row, rows, BuildFrame(text, info->width), scrolled_off};
+        lubancode::cli::InlineFrame frame = BuildFrame(text, info->width);
+        if (SupportsVtBatch() && !scrolled_off) {
+            int viewport_x = info->viewport_x;
+            int viewport_y = info->viewport_y;
+            if (start_row != before_start_row || may_reveal) {
+                if (const auto after_scroll = lubancode::platform::GetScreenInfo();
+                    after_scroll.has_value()) {
+                    viewport_x = after_scroll->viewport_x;
+                    viewport_y = after_scroll->viewport_y;
+                }
+            }
+            lubancode::platform::TerminalBatch batch(viewport_x, viewport_y,
+                                                     lubancode::platform::ProbeSyncOutputSupport());
+            lubancode::cli::QueueInlineFrameDiff(batch, nullptr, frame, start_row);
+            batch.Flush();
+        } else {
+            lubancode::platform::SetCursorPos(0, start_row);
+            TermOut() << text;
+            TermOut().flush();
+        }
+        Anchor next_anchor{item.id, start_row, rows, std::move(frame), scrolled_off};
         if (Anchor* existing = Find(item.id); existing != nullptr) {
             *existing = std::move(next_anchor);
         } else {
@@ -198,7 +218,7 @@ public:
             batch.Flush();
         } else {
             for (int r = 0; r < rows_to_clear; ++r) {
-                lubancode::platform::ClearRowFrom(0, anchor->start_row + r, buffer_width);
+                lubancode::platform::ClearRowHardFrom(0, anchor->start_row + r, buffer_width);
             }
             lubancode::platform::SetCursorPos(0, anchor->start_row);
             TermOut() << text;

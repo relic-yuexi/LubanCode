@@ -57,6 +57,7 @@
 #include "platform/console.hpp"
 #include "runtime/id_authority.hpp"
 #include "runtime/turn_collector.hpp"
+#include "runtime/turn_event_adapter.hpp"
 #include "runtime/turn_runtime.hpp"
 #include "runtime/turn_view.hpp"
 #include "tools/tool.hpp"
@@ -1424,4 +1425,51 @@ TEST_CASE("底栏回归: 流式正文带工具分隔空行时 PrepareStreamBodyW
     const std::string visible = screen.VisibleText();
     CHECK(visible.find("CleanBodyStart") != std::string::npos);
     CHECK(visible.find("UniqueActivityMarker") == std::string::npos);
+}
+
+TEST_CASE("思考块显式收口回归: ItemCompleted(Thinking) 后紧接 TextDelta 必留空行且无露尾残影") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    std::vector<cli::TranscriptItem> transcript;
+    cli::ToolDisplay display(transcript, theme, /*console=*/true, /*todo=*/nullptr, /*cancel=*/nullptr);
+    cli::StreamBodyTracker body_tracker(theme, /*enabled=*/true, /*silent=*/false);
+    app::TerminalTurnSink::Ingredients ing;
+    ing.display = &display;
+    ing.body_tracker = &body_tracker;
+    app::TerminalTurnSink sink(ing);
+
+    runtime::IdAuthority ids;
+    runtime::TurnEventAdapter adapter("thread-think-sep", ids);
+    adapter.Attach([&](const runtime::ServerEvent& ev) { sink.Emit(ev); });
+    adapter.Start();
+    adapter.OnThinkingDelta("reasoning line one\n...actually know.\n\n*69 tokens*");
+    // TurnEventAdapter::OnTextDelta 会先发 ItemCompleted(Thinking) 再发 ItemDelta(Text)
+    adapter.OnTextDelta("FirstAnswerLine");
+    sink.StopUiPump();
+
+    int thinking_row = -1;
+    int answer_row = -1;
+    for (int r = 0; r < static_cast<int>(screen.rows.size()); ++r) {
+        const auto row = screen.RowText(r);
+        if (!row.has_value()) {
+            continue;
+        }
+        CHECK(row->find("*69 tokens*") == std::string::npos);
+        if (row->find("Ctrl+O") != std::string::npos || row->find("ctrl+o") != std::string::npos) {
+            thinking_row = r;
+        }
+        if (row->find("FirstAnswerLine") != std::string::npos) {
+            answer_row = r;
+        }
+    }
+    REQUIRE(thinking_row >= 0);
+    REQUIRE(answer_row >= 0);
+    // 思考折叠行与正文首行之间必须隔着至少一行空行,不得粘连。
+    CHECK(answer_row >= thinking_row + 2);
 }
