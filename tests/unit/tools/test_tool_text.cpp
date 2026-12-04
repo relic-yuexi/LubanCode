@@ -208,7 +208,9 @@ const char* kRunCommandDescBefore =
     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-    "查状态/读输出,stop_background 工具收尾。";
+    "查状态/读输出,stop_background 工具收尾。"
+    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+    "不要在 run_command 里直接跑 grep、rg、find 或 Select-String;仅管道过滤命令输出和 git grep 例外。";
 #else
 // Terminal-Bench 加固单:POSIX 默认 shell 改 bash、非交互环境、超量留首尾,文案随改。
 const char* kRunCommandDescBefore =
@@ -224,7 +226,9 @@ const char* kRunCommandDescBefore =
     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-    "查状态/读输出,stop_background 工具收尾。";
+    "查状态/读输出,stop_background 工具收尾。"
+    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+    "不要在 run_command 里直接跑 grep、rg 或 find;仅管道过滤命令输出和 git grep 例外。";
 #endif
 
 const char* kBackgroundOutputDescBefore =
@@ -275,13 +279,22 @@ TEST_CASE("文件工具批余量: edit_file/search 缺省与改前一字不差")
           "仅 mode=grep 有效:按文件名或路径过滤要搜索的文件,不填就搜所有非二进制文件。"
           "语义跟 pattern 的 glob 写法一样:*.cpp 这种不带 '/' 的按文件名递归匹配任意目录下的文件;"
           "src/**/*.hpp 这种带 '/' 的按相对路径匹配。");
-    // P0-5 新增的两枚批准字段。
+    // P0-5 新增的两枚批准字段 + ignore_case/context_lines/output_mode。
     CHECK(ss["properties"]["fixed_strings"]["description"] ==
           "仅 mode=grep 有效:true 时 pattern 按字面量逐字匹配,不解析正则元字符;"
           "默认 false,按 Rust regex 语法解析");
+    CHECK(ss["properties"]["ignore_case"]["description"] ==
+          "仅 mode=grep 有效:true 时忽略大小写匹配(同 grep -i / rg -i);默认 false");
+    CHECK(ss["properties"]["context_lines"]["description"] ==
+          "仅 mode=grep 且 output_mode=content 有效:每条命中前后各附带多少行上下文(0 到 10,同 grep -C);"
+          "上下文行按 文件-行号-行内容 输出,默认 0");
+    CHECK(ss["properties"]["output_mode"]["description"] ==
+          "仅 mode=grep 有效:控制输出形式。\"content\"(默认)按 文件:行号:行内容 输出命中行;"
+          "\"files_with_matches\"(同 grep -l)只输出命中文件路径列表;"
+          "\"count\"(同 grep -c)按 文件:命中行数 输出每文件命中数");
     CHECK(ss["properties"]["max_results"]["description"] ==
           "事前声明这次要多少条结果(软请求,只能调低不能调高):到数即停并注明已截断,"
-          "缺省 100 条封顶。grep 按命中行计,glob 按文件计");
+          "缺省 100 条封顶。grep content 按命中行计,files_with_matches/count 与 glob 按文件计");
     CHECK(ss["required"] == nlohmann::json::array({"mode", "pattern"}));
 }
 
@@ -302,6 +315,12 @@ TEST_CASE("文件工具批余量: en 下 edit_file/search 出英文") {
               "With mode=grep this is a Rust regex regular expression") == 0);
     CHECK(ss["properties"]["fixed_strings"]["description"].get<std::string>().find(
               "matched literally") != std::string::npos);
+    CHECK(ss["properties"]["ignore_case"]["description"].get<std::string>().find(
+              "case-insensitive") != std::string::npos);
+    CHECK(ss["properties"]["context_lines"]["description"].get<std::string>().find(
+              "context lines") != std::string::npos);
+    CHECK(ss["properties"]["output_mode"]["description"].get<std::string>().find(
+              "files_with_matches") != std::string::npos);
 }
 
 TEST_CASE("命令族批: run_command/background_output/stop_background 缺省与改前一字不差") {
@@ -366,6 +385,7 @@ TEST_CASE("命令族批: en 下 run_command/background_output/stop_background �
     lubancode::cli::SetLanguage("en");
     RunCommandTool run;
     CHECK(run.description().find("Run one command in a shell") == 0);
+    CHECK(run.description().find("NEVER invoke grep, rg") != std::string::npos);
     const nlohmann::json rs = run.input_schema();
 #ifdef _WIN32
     CHECK(rs["properties"]["shell"]["description"].get<std::string>().find(

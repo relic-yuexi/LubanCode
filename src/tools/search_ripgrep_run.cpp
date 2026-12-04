@@ -21,6 +21,7 @@
 #include <chrono>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,8 +47,9 @@ enum class StopReason { None, LimitReached, Cancelled, Timeout, ProtocolError };
 //           两边写后都立刻停,不会互相踩内容);
 //   主线程读其余成员:只在 Shutdown(join 读线程)之后。
 struct StreamSession {
-    StreamSession(SearchMode mode_in, const RipgrepStreamLimits& lim)
+    StreamSession(SearchMode mode_in, SearchOutputMode output_mode_in, const RipgrepStreamLimits& lim)
         : mode(mode_in),
+          output_mode(output_mode_in),
           framer(mode_in == SearchMode::Grep ? '\n' : '\0', lim.max_frame_bytes),
           limits(lim) {}
 
@@ -98,10 +100,13 @@ struct StreamSession {
     }
 
     SearchMode mode;
+    SearchOutputMode output_mode;
     RipgrepStreamFramer framer;
     RipgrepStreamLimits limits;
 
-    std::vector<SearchHit> hits;      // stdout 线程写;满 100 条(或 max_results)即停
+    std::vector<SearchHit> hits;      // stdout 线程写;满上限即停
+    std::size_t matched_hits = 0;     // content 模式下只计命中行(不把 context 行算进 max_hits)
+    std::unordered_map<std::string, std::size_t> count_index;  // count 模式下按文件聚合命中数
     std::size_t total_result_bytes = 0;  // 第二道墙的账:path + 行正文合计
     std::optional<RipgrepStats> stats;   // summary 事件的诊断字段
     std::string protocol_note;           // 协议错的短诊断(坏 JSON 的前几十字节)
@@ -134,16 +139,57 @@ private:
             return false;
         }
         if (event.kind == ParsedGrepEvent::Kind::Match) {
+            if (output_mode == SearchOutputMode::FilesWithMatches) {
+                if (!hits.empty() && hits.back().path == event.hit.path) {
+                    return true;
+                }
+                SearchHit hit;
+                hit.path = std::move(event.hit.path);
+                total_result_bytes += hit.path.size();
+                hits.push_back(std::move(hit));
+                if (hits.size() >= limits.max_hits) {
+                    stop_reason.store(StopReason::LimitReached, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            }
+            if (output_mode == SearchOutputMode::Count) {
+                const auto it = count_index.find(event.hit.path);
+                if (it != count_index.end()) {
+                    hits[it->second].match_count += 1;
+                    return true;
+                }
+                if (hits.size() >= limits.max_hits) {
+                    stop_reason.store(StopReason::LimitReached, std::memory_order_release);
+                    return false;
+                }
+                SearchHit hit;
+                hit.path = std::move(event.hit.path);
+                hit.match_count = 1;
+                count_index.emplace(hit.path, hits.size());
+                total_result_bytes += hit.path.size() + 16;
+                hits.push_back(std::move(hit));
+                return true;
+            }
             SearchHit hit = std::move(event.hit);
             // 第三道墙:单条命中行截断(截,不是错)。
             hit.text = TruncateUtf8Boundary(hit.text, limits.max_hit_line_bytes);
             total_result_bytes += hit.path.size() + hit.text.size();
             hits.push_back(std::move(hit));
+            matched_hits += 1;
             // 第一道墙:命中行数满额即停——不看 rg 的退出码,主动收树。
-            if (hits.size() >= limits.max_hits) {
+            if (matched_hits >= limits.max_hits) {
                 stop_reason.store(StopReason::LimitReached, std::memory_order_release);
                 return false;
             }
+        } else if (event.kind == ParsedGrepEvent::Kind::Context) {
+            if (output_mode != SearchOutputMode::Content) {
+                return true;
+            }
+            SearchHit hit = std::move(event.hit);
+            hit.text = TruncateUtf8Boundary(hit.text, limits.max_hit_line_bytes);
+            total_result_bytes += hit.path.size() + hit.text.size();
+            hits.push_back(std::move(hit));
         } else if (event.kind == ParsedGrepEvent::Kind::Summary) {
             stats = event.stats;  // 诊断字段,不改命中正文
         }
@@ -349,7 +395,7 @@ ParsedGrepEvent ParseGrepEventLine(std::string_view line) {
         return out;
     }
     const std::string kind = type->get<std::string>();
-    if (kind == "match") {
+    if (kind == "match" || kind == "context") {
         const auto data = event.find("data");
         if (data == event.end() || !data->is_object()) {
             out.kind = ParsedGrepEvent::Kind::Invalid;
@@ -368,7 +414,8 @@ ParsedGrepEvent ParseGrepEventLine(std::string_view line) {
             out.kind = ParsedGrepEvent::Kind::Invalid;
             return out;
         }
-        out.kind = ParsedGrepEvent::Kind::Match;
+        out.kind = kind == "match" ? ParsedGrepEvent::Kind::Match : ParsedGrepEvent::Kind::Context;
+        out.hit.is_context = (kind == "context");
         out.hit.path = NormalizeRipgrepPath(*path_text);
         out.hit.text = *line_text;
         // rg 的 lines.text 带尾换行(CRLF 文件带 "\r\n"):按行合同剥掉。
@@ -519,7 +566,7 @@ BundledRipgrepRunner::Run(const SearchRequest& request, const SearchPolicy& poli
         request.mode == SearchMode::Grep ? BuildGrepArgv(request, policy, rg_exe)
                                          : BuildGlobArgv(request, policy, rg_exe);
 
-    StreamSession session(request.mode, limits);
+    StreamSession session(request.mode, request.output_mode, limits);
     platform::ChildProcess process;
 
     const platform::SpawnResult spawn = process.Start(

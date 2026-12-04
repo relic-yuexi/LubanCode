@@ -22,6 +22,18 @@ mode=grep 时是 Rust regex 正则表达式(ripgrep 同款:不支持 lookahead �
 
 仅 mode=grep 有效:true 时 pattern 按字面量逐字匹配,不解析正则元字符;默认 false,按 Rust regex 语法解析
 
+## param.ignore_case
+
+仅 mode=grep 有效:true 时忽略大小写匹配(同 grep -i / rg -i);默认 false
+
+## param.context_lines
+
+仅 mode=grep 且 output_mode=content 有效:每条命中前后各附带多少行上下文(0 到 10,同 grep -C);上下文行按 文件-行号-行内容 输出,默认 0
+
+## param.output_mode
+
+仅 mode=grep 有效:控制输出形式。"content"(默认)按 文件:行号:行内容 输出命中行;"files_with_matches"(同 grep -l)只输出命中文件路径列表;"count"(同 grep -c)按 文件:命中行数 输出每文件命中数
+
 ## param.max_results
 
-事前声明这次要多少条结果(软请求,只能调低不能调高):到数即停并注明已截断,缺省 100 条封顶。grep 按命中行计,glob 按文件计
+事前声明这次要多少条结果(软请求,只能调低不能调高):到数即停并注明已截断,缺省 100 条封顶。grep content 按命中行计,files_with_matches/count 与 glob 按文件计

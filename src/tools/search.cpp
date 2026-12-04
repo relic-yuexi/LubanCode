@@ -153,6 +153,42 @@ std::optional<ParsedSearchInput> ParseSearchRequest(const nlohmann::json& input,
             }
             request.fixed_strings = it->get<bool>();
         }
+        if (auto it = input.find("ignore_case"); it != input.end() && !it->is_null()) {
+            if (!it->is_boolean()) {
+                *error = "ignore_case 只认布尔 true/false";
+                return std::nullopt;
+            }
+            request.ignore_case = it->get<bool>();
+        }
+        if (auto it = input.find("context_lines"); it != input.end() && !it->is_null()) {
+            if (!it->is_number_integer()) {
+                *error = "context_lines 只认 0 到 10 的整数";
+                return std::nullopt;
+            }
+            const long long ctx = it->get<long long>();
+            if (ctx < 0 || ctx > 10) {
+                *error = "context_lines 只认 0 到 10 的整数";
+                return std::nullopt;
+            }
+            request.context_lines = static_cast<std::size_t>(ctx);
+        }
+        if (auto it = input.find("output_mode"); it != input.end() && !it->is_null()) {
+            if (!it->is_string()) {
+                *error = "output_mode 只认 \"content\"、\"files_with_matches\" 或 \"count\"";
+                return std::nullopt;
+            }
+            const std::string om = it->get<std::string>();
+            if (om == "content") {
+                request.output_mode = SearchOutputMode::Content;
+            } else if (om == "files_with_matches") {
+                request.output_mode = SearchOutputMode::FilesWithMatches;
+            } else if (om == "count") {
+                request.output_mode = SearchOutputMode::Count;
+            } else {
+                *error = "output_mode 只认 \"content\"、\"files_with_matches\" 或 \"count\",你写的是: " + om;
+                return std::nullopt;
+            }
+        }
     }
     if (auto it = input.find("max_results"); it != input.end() && !it->is_null()) {
         if (!it->is_number_integer() || it->get<long long>() <= 0) {
@@ -201,14 +237,35 @@ Tool::Result FormatSearchOutput(const SearchRequest& request, const RipgrepRunRe
     }
 
     std::string out = notice;
+    std::size_t truncated_count = run.hits.size();
     if (request.mode == SearchMode::Grep) {
-        for (const SearchHit& hit : run.hits) {
-            out += hit.path;
-            out += ':';
-            out += std::to_string(hit.line_number);
-            out += ':';
-            out += hit.text;
-            out += '\n';
+        if (request.output_mode == SearchOutputMode::FilesWithMatches) {
+            for (const SearchHit& hit : run.hits) {
+                out += hit.path;
+                out += '\n';
+            }
+        } else if (request.output_mode == SearchOutputMode::Count) {
+            for (const SearchHit& hit : run.hits) {
+                out += hit.path;
+                out += ':';
+                out += std::to_string(hit.match_count);
+                out += '\n';
+            }
+        } else {
+            std::size_t matched_count = 0;
+            for (const SearchHit& hit : run.hits) {
+                const char sep = hit.is_context ? '-' : ':';
+                if (!hit.is_context) {
+                    matched_count += 1;
+                }
+                out += hit.path;
+                out += sep;
+                out += std::to_string(hit.line_number);
+                out += sep;
+                out += hit.text;
+                out += '\n';
+            }
+            truncated_count = matched_count;
         }
     } else {
         for (const SearchHit& hit : run.hits) {
@@ -217,7 +274,7 @@ Tool::Result FormatSearchOutput(const SearchRequest& request, const RipgrepRunRe
         }
     }
     if (run.truncated) {
-        out += "……(结果超过 " + std::to_string(run.hits.size()) +
+        out += "……(结果超过 " + std::to_string(truncated_count) +
                " 条,已截断,建议缩小 pattern 或 path 范围)\n";
     }
     return {out, false};
@@ -302,6 +359,33 @@ nlohmann::json SearchTool::input_schema() const {
                  "默认 false,按 Rust regex 语法解析");
     properties["fixed_strings"] = fixed_prop;
 
+    nlohmann::json ignore_case_prop = nlohmann::json::object();
+    ignore_case_prop["type"] = "boolean";
+    ignore_case_prop["description"] =
+        ToolText("search", "param.ignore_case",
+                 "仅 mode=grep 有效:true 时忽略大小写匹配(同 grep -i / rg -i);默认 false");
+    properties["ignore_case"] = ignore_case_prop;
+
+    nlohmann::json context_prop = nlohmann::json::object();
+    context_prop["type"] = "integer";
+    context_prop["minimum"] = 0;
+    context_prop["maximum"] = 10;
+    context_prop["description"] =
+        ToolText("search", "param.context_lines",
+                 "仅 mode=grep 且 output_mode=content 有效:每条命中前后各附带多少行上下文(0 到 10,同 grep -C);"
+                 "上下文行按 文件-行号-行内容 输出,默认 0");
+    properties["context_lines"] = context_prop;
+
+    nlohmann::json output_mode_prop = nlohmann::json::object();
+    output_mode_prop["type"] = "string";
+    output_mode_prop["enum"] = nlohmann::json::array({"content", "files_with_matches", "count"});
+    output_mode_prop["description"] =
+        ToolText("search", "param.output_mode",
+                 "仅 mode=grep 有效:控制输出形式。\"content\"(默认)按 文件:行号:行内容 输出命中行;"
+                 "\"files_with_matches\"(同 grep -l)只输出命中文件路径列表;"
+                 "\"count\"(同 grep -c)按 文件:命中行数 输出每文件命中数");
+    properties["output_mode"] = output_mode_prop;
+
     nlohmann::json max_results_prop = nlohmann::json::object();
     max_results_prop["type"] = "integer";
     max_results_prop["minimum"] = 1;
@@ -309,7 +393,7 @@ nlohmann::json SearchTool::input_schema() const {
     max_results_prop["description"] =
         ToolText("search", "param.max_results",
                  "事前声明这次要多少条结果(软请求,只能调低不能调高):到数即停并注明已截断,"
-                 "缺省 100 条封顶。grep 按命中行计,glob 按文件计");
+                 "缺省 100 条封顶。grep content 按命中行计,files_with_matches/count 与 glob 按文件计");
     properties["max_results"] = max_results_prop;
 
     schema["properties"] = properties;
