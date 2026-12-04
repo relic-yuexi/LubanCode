@@ -478,12 +478,12 @@ TEST_CASE("FormatTranscriptItem expanded: 完整参数 JSON + full_output 全文
     // 紧凑部分原样在前(状态灯 + 标题 + 摘要)。
     CHECK(out.find("[OK] run_command(git log --oneline -3)") == 0);
     CHECK(out.find("Done · 退出码 0 · 1.2s") != std::string::npos);
-    // 展开部分:参数一行 + 输出标题行 + 正文逐行(两空格缩进)。
-    CHECK(out.find("\n  参数: {\"command\":\"git status\"}\n") != std::string::npos);
+    // 展开部分:左侧 │ 引导线 + 参数一行 + 输出标题行 + 正文逐行。
+    CHECK(out.find("\n  \xE2\x94\x82 参数: {\"command\":\"git status\"}\n") != std::string::npos);
     CHECK(out.find("完整输出(4 行)") != std::string::npos);
-    CHECK(out.find("\n  [退出码 0]\n") != std::string::npos);
-    CHECK(out.find("\n  line1\n") != std::string::npos);
-    CHECK(out.find("\n  line3\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 [退出码 0]\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 line1\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 line3\n") != std::string::npos);
     // 紧凑版(expanded=false)一个展开痕迹都不该有。
     const std::string compact = FormatTranscriptItem(item, theme, 120);
     CHECK(compact.find("参数:") == std::string::npos);
@@ -515,25 +515,53 @@ TEST_CASE("FormatTranscriptItem expanded: diff 全文跟在工具结果后一起
     CHECK(out.find("成功替换 1 处") != std::string::npos);
 }
 
-TEST_CASE("FormatTranscriptItem expanded: width>0 时展开行按显示宽截断,width<=0 不截") {
+TEST_CASE("FormatTranscriptItem expanded: width>0 时展开行按显示宽软折行不截断,width<=0 不折") {
     const auto theme = BuiltinTheme("plain");
     TranscriptItem item = MakeItem(TranscriptStatus::Ok);
     item.full_output = std::string(200, 'z');
     const int width = 40;
-    const std::string truncated = FormatTranscriptItem(item, theme, width, /*expanded=*/true);
-    // 每一行都不超过终端宽(物理折行会毁掉原地改写的行数记账)。
+    const std::string wrapped = FormatTranscriptItem(item, theme, width, /*expanded=*/true);
+    // 每一行显示宽度都不超过终端宽(物理折行会毁掉原地改写的行数记账),
+    // 且展开正文不加 "..." 截断、200 个 z 全部保留。
+    std::size_t z_count = 0;
     std::size_t pos = 0;
-    while (pos < truncated.size()) {
-        std::size_t nl = truncated.find('\n', pos);
+    while (pos < wrapped.size()) {
+        std::size_t nl = wrapped.find('\n', pos);
         if (nl == std::string::npos) {
-            nl = truncated.size();
+            nl = wrapped.size();
         }
-        CHECK(nl - pos <= static_cast<std::size_t>(width));
+        const std::string row = wrapped.substr(pos, nl - pos);
+        CHECK(lubancode::cli::DisplayWidthUtf8(row) <= static_cast<std::size_t>(width));
+        if (row.find("z") != std::string::npos) {
+            CHECK(row.find("...") == std::string::npos);
+            for (const char c : row) {
+                if (c == 'z') {
+                    ++z_count;
+                }
+            }
+        }
         pos = nl + 1;
     }
-    // width=0(Ctrl+E 聚焦查看):全文如实,不截。
+    CHECK(z_count == 200);
+    // width=0(Ctrl+E 聚焦查看):全文单行如实,不折。
     const std::string full = FormatTranscriptItem(item, theme, 0, /*expanded=*/true);
     CHECK(full.find(std::string(200, 'z')) != std::string::npos);
+}
+
+TEST_CASE("FormatTranscriptItem expanded: 多行 JSON 参数结构化展开,不吐转义 \\n 汤") {
+    const auto theme = BuiltinTheme("plain");
+    TranscriptItem item = MakeItem(TranscriptStatus::Ok);
+    item.tool_name = "run_command";
+    item.input_json = R"({"command":"echo first\necho second","timeout":30})";
+    item.full_output = "first\nsecond";
+    const std::string out = FormatTranscriptItem(item, theme, 80, /*expanded=*/true);
+    CHECK(out.find("\\n") == std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 参数:\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82   command:\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82     echo first\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82     echo second\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82   timeout: 30\n") != std::string::npos);
+    CHECK(out.find("完整输出(2 行)") != std::string::npos);
 }
 
 TEST_CASE("FormatTranscriptItem focused: 首行加 ► 前缀,plain/彩色都认") {
@@ -560,8 +588,8 @@ TEST_CASE("FormatTranscriptItem focused+expanded: 子代理条目缩进不乱") 
     item.full_output = "内容";
     const std::string out = FormatTranscriptItem(item, theme, 120, /*expanded=*/true, /*focused=*/true);
     CHECK(out.rfind("\xE2\x96\xBA     [OK] ", 0) == 0);  // ► + 子代理四空格缩进
-    CHECK(out.find("\n      参数: ") != std::string::npos);  // 4 + 2 缩进
-    CHECK(out.find("\n      内容\n") != std::string::npos);
+    CHECK(out.find("\n      \xE2\x94\x82 参数: ") != std::string::npos);  // 4 + 2 + │ 缩进
+    CHECK(out.find("\n      \xE2\x94\x82 内容\n") != std::string::npos);
 }
 
 TEST_CASE("FormatTranscriptItems: Ctrl+O 详细档铺子工具全文,紧凑档收掉子工具") {
@@ -627,10 +655,35 @@ TEST_CASE("FormatTranscriptItem 思考条目展开(收定):标题带收起提示
     CHECK(out.find("(Ctrl+O 收起)") != std::string::npos);  // 展开档提示收起(截图单:不再写"展开")
     CHECK(out.find("Ctrl+O 展开") == std::string::npos);
     CHECK(out.find("· 11 字") != std::string::npos);  // 换行也算一个码点
-    CHECK(out.find("完整输出(2 行)") != std::string::npos);
-    CHECK(out.find("\n  line1\n") != std::string::npos);
-    CHECK(out.find("\n  line2\n") != std::string::npos);
+    CHECK(out.find("完整输出") == std::string::npos);  // 思考卡不套用工具的 "── 完整输出 ──" 分隔线
+    CHECK(out.find("\n  \xE2\x94\x82 line1\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 line2\n") != std::string::npos);
     CHECK(out.find("看全文") == std::string::npos);  // 收定后不截断,无需收口行
+}
+
+TEST_CASE("FormatTranscriptItem 思考条目展开:渲染 Markdown(去反引号与星号)且长行软折不截断") {
+    const auto plain = BuiltinTheme("plain");
+    TranscriptItem item = MakeItem(TranscriptStatus::Ok, TranscriptKind::Thinking);
+    item.tool_name = "thinking";
+    item.title = "思考 0.3s";
+    item.summary_lines.clear();
+    item.full_output =
+        "Inspect `t_main_agent_log` and verify the responses format using an \"input\" field with role=developer "
+        "across all endpoints without losing the trailing token.\n\n*\xF0\x9F\x92\xAD 287 tokens*";
+    const std::string out = FormatTranscriptItem(item, plain, 60, /*expanded=*/true);
+    CHECK(out.find("完整输出") == std::string::npos);
+    CHECK(out.find("`t_main_agent_log`") == std::string::npos);
+    CHECK(out.find("t_main_agent_log") != std::string::npos);
+    CHECK(out.find("*\xF0\x9F\x92\xAD 287 tokens*") == std::string::npos);
+    CHECK(out.find("\xF0\x9F\x92\xAD 287 tokens") != std::string::npos);
+    CHECK(out.find("trailing token.") != std::string::npos);
+    CHECK(out.find("...") == std::string::npos);
+
+    const auto dark = BuiltinTheme("dark");
+    const std::string colored = FormatTranscriptItem(item, dark, 60, /*expanded=*/true);
+    CHECK(colored.find("完整输出") == std::string::npos);
+    CHECK(colored.find("\x1b[7mt_main_agent_log\x1b[27m") != std::string::npos);
+    CHECK(colored.find("\x1b[3m\xF0\x9F\x92\xAD 287 tokens\x1b[23m") != std::string::npos);
 }
 
 TEST_CASE("FormatTranscriptItem 思考条目:用户显式展开过的收定条目,全局紧凑下也保持展开") {
@@ -658,7 +711,7 @@ TEST_CASE("FormatTranscriptItem 思考条目展开(进行中,短):已到正文�
     CHECK(out.find("思考中…") != std::string::npos);
     CHECK(out.find("(Ctrl+O 收起)") != std::string::npos);  // 有正文的运行中条目同样按档提示
     CHECK(out.find("· 3 字") != std::string::npos);
-    CHECK(out.find("\n  abc\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 abc\n") != std::string::npos);
     CHECK(out.find("看全文") == std::string::npos);
 }
 
@@ -687,17 +740,17 @@ TEST_CASE("FormatTranscriptItem 思考条目展开(进行中,超长):全文随�
     }
     item.full_output = body;
     const std::string out = FormatTranscriptItem(item, theme, 120, /*expanded=*/false);
-    CHECK(out.find("完整输出(40 行)") != std::string::npos);
-    CHECK(out.find("\n  L01\n") != std::string::npos);
-    CHECK(out.find("\n  L31\n") != std::string::npos);  // 用户展开:不设帽,全文随流续画
-    CHECK(out.find("\n  L40\n") != std::string::npos);
+    CHECK(out.find("完整输出") == std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 L01\n") != std::string::npos);
+    CHECK(out.find("\n  \xE2\x94\x82 L31\n") != std::string::npos);  // 用户展开:不设帽,全文随流续画
+    CHECK(out.find("\n  \xE2\x94\x82 L40\n") != std::string::npos);
     CHECK(out.find("看全文") == std::string::npos);  // 快门收口行随行帽一并退役
     // 同一条目收定后展开:照旧全文。
     item.status = TranscriptStatus::Ok;
     item.title = "思考 9.9s";
     const std::string done = FormatTranscriptItem(item, theme, 120, /*expanded=*/true);
-    CHECK(done.find("\n  L31\n") != std::string::npos);
-    CHECK(done.find("\n  L40\n") != std::string::npos);
+    CHECK(done.find("\n  \xE2\x94\x82 L31\n") != std::string::npos);
+    CHECK(done.find("\n  \xE2\x94\x82 L40\n") != std::string::npos);
     CHECK(done.find("看全文") == std::string::npos);
 }
 

@@ -16,6 +16,7 @@ namespace {
 
 constexpr const char* kElbow = "\xE2\x8E\xBF";  // ⎿ U+23BF
 constexpr const char* kDot = "\xE2\x97\x8F";    // ● U+25CF
+constexpr const char* kGuide = "\xE2\x94\x82";  // │ U+2502
 
 // 状态灯颜色:只染灯,不染正文。排版批 6 起全从 Theme 语义档取——
 // Running/Pending 黄(tool_line,活动档),成功绿(table_pass),失败红
@@ -129,26 +130,221 @@ inline std::u32string SanitizePreviewLine(const std::u32string& line) {
     return out;
 }
 
+inline bool IsAsciiWordChar(char32_t cp) {
+    return (cp >= U'a' && cp <= U'z') || (cp >= U'A' && cp <= U'Z') ||
+           (cp >= U'0' && cp <= U'9') || cp == U'_';
+}
+
+// 按显示宽度软折行(不截断不加 "..."):
+//   1. 优先在空格处断行(不把 responses 劈成 respon + ses),吃掉分隔空格;
+//   2. 无空格时在后半段优先沿 '/' '\' '=' ';' ',' 之后断;
+//   3. 仍无断点(CJK/emoji/无分隔长串)按字素簇边界断,绝不劈半个宽字或组合簇。
+std::vector<std::u32string> WrapLineWordAware(const std::u32string& line, int max_width) {
+    if (max_width <= 0 || line.empty()) {
+        return {line};
+    }
+    const std::vector<GraphemeCluster> clusters = SplitGraphemes(line);
+    if (clusters.empty()) {
+        return {std::u32string()};
+    }
+
+    std::vector<std::u32string> rows;
+    std::size_t idx = 0;
+    while (idx < clusters.size()) {
+        const std::size_t seg_start = idx;
+        int width = 0;
+        std::size_t end_idx = idx;
+        while (end_idx < clusters.size()) {
+            const GraphemeCluster& c = clusters[end_idx];
+            if (end_idx > seg_start && width + c.width > max_width) {
+                break;
+            }
+            width += c.width;
+            ++end_idx;
+            if (width >= max_width) {
+                while (end_idx < clusters.size() && clusters[end_idx].width == 0) {
+                    ++end_idx;
+                }
+                break;
+            }
+        }
+
+        if (end_idx >= clusters.size()) {
+            rows.push_back(line.substr(clusters[seg_start].begin));
+            break;
+        }
+
+        // 溢出点恰好是空格:前段已是完整词边界,吃掉分隔空格。
+        if (clusters[end_idx].end - clusters[end_idx].begin == 1 &&
+            line[clusters[end_idx].begin] == U' ') {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[end_idx].begin;
+            rows.push_back(line.substr(begin_cp, end_cp - begin_cp));
+            idx = end_idx + 1;
+            continue;
+        }
+
+        // 优先级 1:本段内最后一个空格(前面至少有一个非空簇)。
+        std::size_t space_break = clusters.size();
+        bool has_non_space = false;
+        for (std::size_t k = seg_start; k < end_idx; ++k) {
+            const bool is_space =
+                clusters[k].end - clusters[k].begin == 1 && line[clusters[k].begin] == U' ';
+            if (!is_space) {
+                has_non_space = true;
+            } else if (has_non_space) {
+                space_break = k;
+            }
+        }
+        if (space_break < end_idx) {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[space_break].begin;
+            rows.push_back(line.substr(begin_cp, end_cp - begin_cp));
+            idx = space_break + 1;
+            continue;
+        }
+
+        // 优先级 2:无空格长路径/JSON 串在后半段沿常见分隔符后断。
+        const std::size_t half = seg_start + (end_idx - seg_start) / 2;
+        std::size_t punct_break = clusters.size();
+        for (std::size_t k = end_idx; k > half; --k) {
+            const std::size_t cidx = k - 1;
+            if (clusters[cidx].end - clusters[cidx].begin == 1) {
+                const char32_t cp = line[clusters[cidx].begin];
+                if (cp == U'/' || cp == U'\\' || cp == U'=' || cp == U';' || cp == U',') {
+                    punct_break = cidx + 1;
+                    break;
+                }
+            }
+        }
+        if (punct_break < end_idx && punct_break > seg_start) {
+            const std::size_t begin_cp = clusters[seg_start].begin;
+            const std::size_t end_cp = clusters[punct_break].begin;
+            rows.push_back(line.substr(begin_cp, end_cp - begin_cp));
+            idx = punct_break;
+            continue;
+        }
+
+        // 优先级 3:字素簇边界硬折。
+        const std::size_t begin_cp = clusters[seg_start].begin;
+        const std::size_t end_cp = clusters[end_idx].begin;
+        rows.push_back(line.substr(begin_cp, end_cp - begin_cp));
+        idx = end_idx;
+    }
+    return rows;
+}
+
+// 展开正文的一条逻辑行(不含 ANSI)按显示宽折成多行 UTF-8,去 \r、TAB 折两空格。
+std::vector<std::string> WrapExpandedLine(const std::string& utf8_line, int max_width) {
+    std::string cleaned;
+    cleaned.reserve(utf8_line.size());
+    for (const char c : utf8_line) {
+        if (c == '\r') {
+            continue;
+        }
+        if (c == '\t') {
+            cleaned += "  ";
+        } else {
+            cleaned.push_back(c);
+        }
+    }
+    if (max_width <= 0 || cleaned.empty()) {
+        return {cleaned};
+    }
+    const std::vector<std::u32string> wrapped = WrapLineWordAware(Utf8ToUtf32(cleaned), max_width);
+    std::vector<std::string> out;
+    out.reserve(wrapped.size());
+    for (const std::u32string& row : wrapped) {
+        out.push_back(Utf32ToUtf8(row));
+    }
+    return out;
+}
+
+// 工具展开态的参数格式化:
+//   - 若 JSON 对象包含多行字符串值(如多行 run_command 脚本 / edit_file 内容),
+//     按 key: value 结构化铺开并还原真实换行,避免把带 \n 转义的单行 JSON 挤成一片;
+//   - 简单单行 JSON 保留 "参数: {...}" 紧凑写法,超宽时按显示宽正常折行不截断。
+std::vector<std::string> FormatExpandedParams(const std::string& input_json, int content_width) {
+    std::vector<std::string> out;
+    if (input_json.empty()) {
+        return out;
+    }
+    const auto parsed = nlohmann::json::parse(input_json, nullptr, /*allow_exceptions=*/false);
+    bool has_multiline_value = false;
+    if (!parsed.is_discarded() && parsed.is_object()) {
+        for (const auto& [k, v] : parsed.items()) {
+            (void)k;
+            if (v.is_string() && v.get_ref<const std::string&>().find('\n') != std::string::npos) {
+                has_multiline_value = true;
+                break;
+            }
+        }
+    }
+    if (has_multiline_value) {
+        std::string header = tr("transcript.params_prefix");
+        while (!header.empty() && header.back() == ' ') {
+            header.pop_back();
+        }
+        out.push_back(header);
+        for (const auto& [k, v] : parsed.items()) {
+            if (v.is_string() && v.get_ref<const std::string&>().find('\n') != std::string::npos) {
+                out.push_back("  " + k + ":");
+                const int val_width = content_width > 4 ? content_width - 4 : content_width;
+                for (const std::string& raw_line : SplitLines(v.get_ref<const std::string&>())) {
+                    for (const std::string& w : WrapExpandedLine(raw_line, val_width)) {
+                        out.push_back("    " + w);
+                    }
+                }
+            } else {
+                const std::string val_str = v.is_string() ? v.get<std::string>() : v.dump();
+                const std::string kv = "  " + k + ": " + val_str;
+                const int cont_width = content_width > 4 ? content_width - 4 : content_width;
+                const std::vector<std::string> wrapped = WrapExpandedLine(kv, cont_width);
+                for (std::size_t i = 0; i < wrapped.size(); ++i) {
+                    out.push_back(i == 0 ? wrapped[i] : "    " + wrapped[i]);
+                }
+            }
+        }
+        return out;
+    }
+    const std::string param_line = tr("transcript.params_prefix") + input_json;
+    return WrapExpandedLine(param_line, content_width);
+}
+
 // 一条(已清洗的)逻辑行折成视觉行;巨长行先掐头(露尾只要末几行,头
 // 部折了也是白折):显示宽超过 reserve_cols 就从头上削到剩余约
 // reserve_cols 列。削在字素簇边界(Unicode emoji 治理单 P1:不从
-// ZWJ 序列/组合序列中间起头,否则预览开头就是半个 emoji),O(行长) 一次。
+// ZWJ 序列/组合序列中间起头,否则预览开头就是半个 emoji),并尽量避开
+// ASCII 单词中间腰斩(如 responses -> ses),O(行长) 一次。
 inline std::vector<std::u32string> WrapPreviewLine(const std::u32string& line, int wrap_width, int reserve_cols) {
     if (static_cast<int>(DisplayWidth(line)) <= reserve_cols) {
-        return WrapToDisplayWidth(line, wrap_width);
+        return WrapLineWordAware(line, wrap_width);
     }
     const std::size_t total = DisplayWidth(line);
     const std::size_t keep = static_cast<std::size_t>(reserve_cols);
     std::size_t seen = 0;
     std::size_t cut = 0;
-    for (const GraphemeCluster& cluster : SplitGraphemes(line)) {
+    const std::vector<GraphemeCluster> clusters = SplitGraphemes(line);
+    std::size_t cut_cluster = 0;
+    for (std::size_t i = 0; i < clusters.size(); ++i) {
         if (seen + keep >= total) {
             break;
         }
-        seen += static_cast<std::size_t>(cluster.width);
-        cut = cluster.end;
+        seen += static_cast<std::size_t>(clusters[i].width);
+        cut = clusters[i].end;
+        cut_cluster = i + 1;
     }
-    return WrapToDisplayWidth(line.substr(cut), wrap_width);
+    if (cut > 0 && cut < line.size() && IsAsciiWordChar(line[cut - 1]) && IsAsciiWordChar(line[cut])) {
+        int scanned_cols = 0;
+        for (std::size_t i = cut_cluster; i < clusters.size() && scanned_cols <= wrap_width; ++i) {
+            if (clusters[i].end - clusters[i].begin == 1 && line[clusters[i].begin] == U' ') {
+                cut = clusters[i].end;
+                break;
+            }
+            scanned_cols += clusters[i].width;
+        }
+    }
+    return WrapLineWordAware(line.substr(cut), wrap_width);
 }
 
 }  // namespace
@@ -325,50 +521,78 @@ std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme,
     }
 
     // 思考自动预览(逐帧露尾):默认档运行中,标题底下露正文末尾最多
-    // kThinkingPreviewMaxRows 条视觉行,弱色、不抢正文层级、不跑
-    // Markdown。正文没有可见内容(空/纯空白/全控制字符)时一行也不铺,
-    // 不露空框。宽度/清洗都在 ThinkingPreviewRows 里办好,这里只加缩进
-    // 与弱色。
+    // kThinkingPreviewMaxRows 条视觉行,弱色 + 左侧 │ 引导线,不抢正文层级、
+    // 不跑 Markdown。正文没有可见内容(空/纯空白/全控制字符)时一行也不铺,
+    // 不露空框。宽度让出 "│ " 两列,防物理折行。
     if (item.kind == TranscriptKind::Thinking && item.thinking_phase == ThinkingPhase::AutoPreviewRunning &&
         !effective_expanded && item.status == TranscriptStatus::Running &&
         ThinkingHasVisibleText(item.full_output)) {
-        const std::vector<std::string> rows = ThinkingPreviewRows(item.full_output, width, kThinkingPreviewMaxRows);
+        const int preview_width = width > 0 ? (std::max)(10, width - 2) : width;
+        const std::vector<std::string> rows =
+            ThinkingPreviewRows(item.full_output, preview_width, kThinkingPreviewMaxRows);
         for (const std::string& row : rows) {
-            out += indent + "  " + theme.row_muted + row + theme.reset + "\n";
+            out += indent + "  " + theme.row_muted + kGuide + " " + theme.reset + theme.row_muted + row +
+                   theme.reset + "\n";
         }
     }
 
-    // UI-D 展开版:完整入参 JSON 一行 + full_output 全文(标题行 + 每行缩进)。
-    // 截断规则跟摘要行一致:width > 0 且不夹 ANSI 才截——展开版可能被
-    // TranscriptPainter 原地重画,物理折行同样会毁掉行数记账。
+    // UI-D 展开版:统一加左侧 "│ " 引导线,长行按显示宽软折行(不再硬截断 "..."),
+    // 每行仍严格不超过 width-1,保持 TranscriptPainter 原地改写的行数记账成立。
+    // Thinking 卡与 Tool 卡分轨渲染:
+    //   - Thinking:不挂 "── 完整输出 ──" 工具分隔线,正文走 RenderMarkdown 渲染
+    //     行内码/斜体/列表等,使思考内容清晰可读;
+    //   - Tool/SubTool:参数区用弱色 + 多行 JSON 结构化还原真实换行,随后是弱色
+    //     "── 完整输出(N 行)──" 标题与正常折行的输出正文。
     if (effective_expanded) {
-        const std::string body_indent = indent + "  ";
-        const int body_cols = indent_cols + 2;
-        if (!item.input_json.empty()) {
-            std::string param_line = tr("transcript.params_prefix") + item.input_json;
-            if (width > 0) {
-                param_line = TruncateWithEllipsis(param_line, width - body_cols - 1);
-            }
-            out += body_indent + param_line + "\n";
-        }
-        // 思考条目正文一个字没到(空 thinking/仅 signature/redacted):连
-        // 占位行都不铺,不露空框——运行中如此,收定后展开档也如此。正文
-        // 到了就全文随流续画(用户展开不设行帽,完毕也不自动收折);收定
-        // 的思考同工具规矩全文铺。
+        const std::string guide = indent + "  " + theme.row_muted + kGuide + theme.reset + " ";
+        const std::string guide_bare = indent + "  " + theme.row_muted + kGuide + theme.reset;
+        const int guide_cols = indent_cols + 4;  // "  " + "│" + " "
+        const int content_width = width > 0 ? (std::max)(8, width - guide_cols - 1) : 0;
         const bool thinking_item = item.kind == TranscriptKind::Thinking;
-        if (thinking_item && !ThinkingHasVisibleText(item.full_output)) {
-            // 什么都不铺:标题行("思考 Xs(未提供摘要)")就是这块的全部。
-        } else if (item.full_output.empty()) {
-            out += body_indent + tr("transcript.no_full_output") + "\n";
-        } else {
-            const std::vector<std::string> lines = SplitLines(item.full_output);
-            out += body_indent + trf("transcript.full_output_header", CountLines(item.full_output)) + "\n";
-            for (std::size_t i = 0; i < lines.size(); ++i) {
-                std::string line = lines[i];
-                if (width > 0 && line.find('\x1b') == std::string::npos) {
-                    line = TruncateWithEllipsis(line, width - body_cols - 1);
+
+        if (thinking_item) {
+            if (ThinkingHasVisibleText(item.full_output)) {
+                const int md_width = content_width > 0 ? content_width + 1 : 0;
+                const std::vector<std::string> md_lines = RenderMarkdown(item.full_output, theme, md_width);
+                if (!md_lines.empty()) {
+                    for (const std::string& md_line : md_lines) {
+                        if (md_line.empty()) {
+                            out += guide_bare + "\n";
+                        } else {
+                            out += guide + md_line + "\n";
+                        }
+                    }
+                } else {
+                    for (const std::string& raw_line : SplitLines(item.full_output)) {
+                        for (const std::string& w : WrapExpandedLine(raw_line, content_width)) {
+                            out += w.empty() ? (guide_bare + "\n") : (guide + w + "\n");
+                        }
+                    }
                 }
-                out += body_indent + line + "\n";
+            }
+        } else {
+            if (!item.input_json.empty()) {
+                for (const std::string& param_line : FormatExpandedParams(item.input_json, content_width)) {
+                    out += guide + theme.row_muted + param_line + theme.reset + "\n";
+                }
+            }
+            if (item.full_output.empty()) {
+                out += guide + theme.row_muted + tr("transcript.no_full_output") + theme.reset + "\n";
+            } else {
+                const std::vector<std::string> lines = SplitLines(item.full_output);
+                out += guide + theme.stats + trf("transcript.full_output_header", CountLines(item.full_output)) +
+                       theme.reset + "\n";
+                for (const std::string& raw_line : lines) {
+                    if (raw_line.empty()) {
+                        out += guide_bare + "\n";
+                    } else if (raw_line.find('\x1b') != std::string::npos || content_width <= 0) {
+                        out += guide + raw_line + "\n";
+                    } else {
+                        for (const std::string& w : WrapExpandedLine(raw_line, content_width)) {
+                            out += w.empty() ? (guide_bare + "\n") : (guide + w + "\n");
+                        }
+                    }
+                }
             }
         }
     }

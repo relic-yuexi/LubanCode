@@ -333,8 +333,8 @@ struct ToolDisplay {
     int agent_sub_tools = 0;
     // 思考折叠块("思考 Xs")。active_thinking 是 transcript 下标,
     // -1 = 没有正在展示的思考块。thinking_buffer 攒完整思考正文,结束时
-    // 灌进 full_output 供 Ctrl+O 展开。
-    int active_thinking = -1;
+    // 灌进 full_output 供 Ctrl+O 展开。atomic 保护跨线程读(Ctrl+O 监听线程)。
+    std::atomic<int> active_thinking{-1};
     std::string thinking_buffer;
     // 当前思考块的用户档(思考流中预览单):0=没伸过手(自动预览),
     // 1=用户收起,2=用户展开。Ctrl+O 的监听线程在
@@ -555,26 +555,30 @@ struct ToolDisplay {
     // 不逐帧铺、不发光标伪刷新)。body_tracker 的断开由 sink 在调本方法
     // 之前做。
     void OnThinkingDelta(const std::string& text) {
-        if (active_thinking < 0) {
+        int current_thinking = active_thinking.load(std::memory_order_acquire);
+        if (current_thinking < 0) {
             thinking_buffer.clear();
-            thinking_user_mode_.store(0, std::memory_order_release);
+            const bool already_expanded = expanded_ != nullptr && expanded_->load(std::memory_order_acquire);
+            thinking_user_mode_.store(already_expanded ? 2 : 0, std::memory_order_release);
             lubancode::cli::TranscriptItem item;
             item.id = static_cast<int>(transcript.size()) + 1;
             item.kind = lubancode::cli::TranscriptKind::Thinking;
             item.tool_name = "thinking";
             item.title = lubancode::cli::tr("transcript.thinking_running");
             item.status = lubancode::cli::TranscriptStatus::Running;
-            item.thinking_phase = lubancode::cli::ThinkingPhase::AutoPreviewRunning;
+            item.thinking_phase = already_expanded ? lubancode::cli::ThinkingPhase::ExplicitExpandedRunning
+                                                   : lubancode::cli::ThinkingPhase::AutoPreviewRunning;
             item.start_time = std::chrono::steady_clock::now();
             transcript.push_back(std::move(item));
-            active_thinking = static_cast<int>(transcript.size()) - 1;
+            current_thinking = static_cast<int>(transcript.size()) - 1;
+            active_thinking.store(current_thinking, std::memory_order_release);
         }
         thinking_buffer += text;
         // 截断保护:别让超长思考把内存吃穿。
         if (thinking_buffer.size() > lubancode::cli::kFullOutputCapBytes) {
             thinking_buffer = lubancode::cli::TruncateUtf8Bytes(thinking_buffer, lubancode::cli::kFullOutputCapBytes);
         }
-        auto& item = transcript[static_cast<std::size_t>(active_thinking)];
+        auto& item = transcript[static_cast<std::size_t>(current_thinking)];
         // 用户档(Ctrl+O 监听线程写):伸过手就按用户的选择走状态机,
         // 没伸过手保持自动预览。读的是 atomic,跨线程即刻可见。
         const int user_mode = thinking_user_mode_.load(std::memory_order_acquire);
@@ -590,7 +594,7 @@ struct ToolDisplay {
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - item.start_time).count();
         item.title = lubancode::cli::trf("transcript.thinking_running_timed", lubancode::cli::FormatSeconds(seconds));
-        UpdateSnapshotItem(active_thinking);
+        UpdateSnapshotItem(current_thinking);
         // 逐帧露尾只在能原地改写的终端开;pipe/重定向一个字节不铺;
         // 当前页不是 main(绘制闸关)同样不铺——账(thinking_buffer/
         // full_output)照记,切回重铺时全在。
@@ -614,11 +618,10 @@ struct ToolDisplay {
     // 摘要。管道模式只落这一行稳定文本。body_tracker 的分隔由 sink 在调
     // 本方法之后做。
     void OnThinkingDone() {
-        if (active_thinking < 0) {
+        const int idx = active_thinking.exchange(-1, std::memory_order_acq_rel);
+        if (idx < 0) {
             return;
         }
-        const int idx = active_thinking;
-        active_thinking = -1;
         auto& item = transcript[static_cast<std::size_t>(idx)];
         item.end_time = std::chrono::steady_clock::now();
         const double seconds = std::chrono::duration<double>(item.end_time - item.start_time).count();
@@ -660,7 +663,7 @@ struct ToolDisplay {
         }
     }
 
-    bool HasActiveThinking() const { return active_thinking >= 0; }
+    bool HasActiveThinking() const { return active_thinking.load(std::memory_order_acquire) >= 0; }
 
     void OnSubToolStart(const std::string& tool_use_id, const std::string& name, const nlohmann::json& input) {
         const lubancode::cli::StreamFooterPaintScope footer_paint(is_console);
@@ -892,7 +895,8 @@ public:
         // 翻档正落在流中的思考块上:记下用户的选择(展开=2/收起=1),下一
         // 帧 delta/done 按状态机走——用户展开过的思考,完毕不自动收折;
         // 收起过的不再回自动预览。监听线程写 atomic,泵线程读,帧内见效。
-        if (active_thinking >= 0) {
+        const int live_idx = active_thinking.load(std::memory_order_acquire);
+        if (live_idx >= 0) {
             thinking_user_mode_.store(expanded ? 2 : 1, std::memory_order_release);
         }
         painter.ForgetAnchorsLocked();
@@ -909,10 +913,10 @@ public:
         // 在这份重打里生效,不等多下一枚 delta(那最多差一帧,但重打是
         // 用户眼前这一帧)。只改副本,transcript 本尊仍由泵线程按同一映射
         // 走(见 OnThinkingDelta)。
-        if (active_thinking >= 0 && static_cast<std::size_t>(active_thinking) < snapshot.size() &&
-            snapshot[static_cast<std::size_t>(active_thinking)].kind ==
+        if (live_idx >= 0 && static_cast<std::size_t>(live_idx) < snapshot.size() &&
+            snapshot[static_cast<std::size_t>(live_idx)].kind ==
                 lubancode::cli::TranscriptKind::Thinking) {
-            auto& live = snapshot[static_cast<std::size_t>(active_thinking)];
+            auto& live = snapshot[static_cast<std::size_t>(live_idx)];
             live.thinking_phase = expanded ? lubancode::cli::ThinkingPhase::ExplicitExpandedRunning
                                            : lubancode::cli::ThinkingPhase::CollapsedRunning;
         }
