@@ -18,6 +18,86 @@ constexpr const char* kElbow = "\xE2\x8E\xBF";  // ⎿ U+23BF
 constexpr const char* kDot = "\xE2\x97\x8F";    // ● U+25CF
 constexpr const char* kGuide = "\xE2\x94\x82";  // │ U+2502
 
+bool SgrResetsThinkingStyle(std::string_view params) {
+    if (params.empty()) {
+        return true;  // \x1b[m 等价于 \x1b[0m
+    }
+    std::vector<int> codes;
+    std::size_t pos = 0;
+    while (pos <= params.size()) {
+        const std::size_t sep = params.find(';', pos);
+        const std::string_view token =
+            sep == std::string_view::npos ? params.substr(pos) : params.substr(pos, sep - pos);
+        int value = 0;
+        for (const char ch : token) {
+            if (ch >= '0' && ch <= '9') {
+                value = value * 10 + (ch - '0');
+            }
+        }
+        codes.push_back(value);
+        if (sep == std::string_view::npos) {
+            break;
+        }
+        pos = sep + 1;
+    }
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        const int c = codes[i];
+        if (c == 38 || c == 48) {
+            if (i + 1 < codes.size() && codes[i + 1] == 5) {
+                i += 2;
+            } else if (i + 1 < codes.size() && codes[i + 1] == 2) {
+                i += 4;
+            }
+            continue;
+        }
+        // 0=全复位, 22=清 bold/dim, 23=清 italic, 39=默认前景:都会把外层
+        // 暗灰斜体打断,后续正文必须补回 base_style。
+        if (c == 0 || c == 22 || c == 23 || c == 39) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 逐行包裹思考块外层样式(暗灰 + 斜体),并在行内 Markdown 产生的复位/清
+// 强度/清斜体序列(\x1b[0m / \x1b[22m / \x1b[23m / \x1b[39m)之后立即补回
+// 外层样式,避免局部片段 reset 把整行后续文本打回亮白正体。
+std::string WrapThinkingStyledLine(const std::string& line, const std::string& base_style,
+                                   const std::string& reset) {
+    if (base_style.empty() || line.empty()) {
+        return line;
+    }
+    std::string out;
+    out.reserve(line.size() + base_style.size() * 2 + reset.size());
+    out += base_style;
+    std::size_t i = 0;
+    while (i < line.size()) {
+        if (line[i] == '\x1b' && i + 1 < line.size() && line[i + 1] == '[') {
+            std::size_t j = i + 2;
+            while (j < line.size() && !(static_cast<unsigned char>(line[j]) >= 0x40 &&
+                                        static_cast<unsigned char>(line[j]) <= 0x7E)) {
+                ++j;
+            }
+            if (j < line.size()) {
+                const char final_byte = line[j];
+                const std::string_view seq(line.data() + i, j - i + 1);
+                out.append(seq.data(), seq.size());
+                const std::size_t next = j + 1;
+                if (final_byte == 'm' && next < line.size() &&
+                    SgrResetsThinkingStyle(std::string_view(line.data() + i + 2, j - (i + 2)))) {
+                    out += base_style;
+                }
+                i = next;
+                continue;
+            }
+        }
+        out += line[i];
+        ++i;
+    }
+    out += reset;
+    return out;
+}
+
 // 状态灯颜色:只染灯,不染正文。排版批 6 起全从 Theme 语义档取——
 // Running/Pending 黄(tool_line,活动档),成功绿(table_pass),失败红
 // (error),拒绝灰(table_skip),打断淡灰(row_muted;旧路是裸写
@@ -520,8 +600,12 @@ std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme,
         out += prefix + line + "\n";
     }
 
+    // 思考正文样式(暗灰 + 斜体):若调用方自建 Theme 未填 thinking_text,
+    // 退回 row_muted(plain 主题两档皆空,零转义字节)。
+    const std::string& thinking_style = theme.thinking_text.empty() ? theme.row_muted : theme.thinking_text;
+
     // 思考自动预览(逐帧露尾):默认档运行中,标题底下露正文末尾最多
-    // kThinkingPreviewMaxRows 条视觉行,弱色 + 左侧 │ 引导线,不抢正文层级、
+    // kThinkingPreviewMaxRows 条视觉行,暗灰斜体 + 左侧 │ 引导线,不抢正文层级、
     // 不跑 Markdown。正文没有可见内容(空/纯空白/全控制字符)时一行也不铺,
     // 不露空框。宽度让出 "│ " 两列,防物理折行。
     if (item.kind == TranscriptKind::Thinking && item.thinking_phase == ThinkingPhase::AutoPreviewRunning &&
@@ -531,7 +615,7 @@ std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme,
         const std::vector<std::string> rows =
             ThinkingPreviewRows(item.full_output, preview_width, kThinkingPreviewMaxRows);
         for (const std::string& row : rows) {
-            out += indent + "  " + theme.row_muted + kGuide + " " + theme.reset + theme.row_muted + row +
+            out += indent + "  " + theme.row_muted + kGuide + " " + theme.reset + thinking_style + row +
                    theme.reset + "\n";
         }
     }
@@ -540,7 +624,7 @@ std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme,
     // 每行仍严格不超过 width-1,保持 TranscriptPainter 原地改写的行数记账成立。
     // Thinking 卡与 Tool 卡分轨渲染:
     //   - Thinking:不挂 "── 完整输出 ──" 工具分隔线,正文走 RenderMarkdown 渲染
-    //     行内码/斜体/列表等,使思考内容清晰可读;
+    //     行内码/斜体/列表等,并逐行统一包裹暗灰斜体样式(内部 reset 后补回);
     //   - Tool/SubTool:参数区用弱色 + 多行 JSON 结构化还原真实换行,随后是弱色
     //     "── 完整输出(N 行)──" 标题与正常折行的输出正文。
     if (effective_expanded) {
@@ -559,13 +643,15 @@ std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme,
                         if (md_line.empty()) {
                             out += guide_bare + "\n";
                         } else {
-                            out += guide + md_line + "\n";
+                            out += guide + WrapThinkingStyledLine(md_line, thinking_style, theme.reset) + "\n";
                         }
                     }
                 } else {
                     for (const std::string& raw_line : SplitLines(item.full_output)) {
                         for (const std::string& w : WrapExpandedLine(raw_line, content_width)) {
-                            out += w.empty() ? (guide_bare + "\n") : (guide + w + "\n");
+                            out += w.empty()
+                                       ? (guide_bare + "\n")
+                                       : (guide + WrapThinkingStyledLine(w, thinking_style, theme.reset) + "\n");
                         }
                     }
                 }

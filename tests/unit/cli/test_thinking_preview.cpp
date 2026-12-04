@@ -383,8 +383,10 @@ TEST_CASE("思考条目渲染:自动预览档 = 标题 + 弱色三行,折叠档�
     CHECK(out.find("行一") == std::string::npos);
     CHECK(out.find("行四") != std::string::npos);
     CHECK(LineCountOf(out) == 4);  // 标题 + 三行预览
-    // 预览行挂弱色(dark.stats),不抢正文层级。
-    CHECK(out.find(dark.stats + "行四" + dark.reset) != std::string::npos);
+    // 预览行挂暗灰斜体(dark.thinking_text),每一行独立起止,不抢正文层级。
+    CHECK(out.find(dark.thinking_text + "行二" + dark.reset) != std::string::npos);
+    CHECK(out.find(dark.thinking_text + "行三" + dark.reset) != std::string::npos);
+    CHECK(out.find(dark.thinking_text + "行四" + dark.reset) != std::string::npos);
 
     // plain 主题:同款结构,零 ANSI,首行带 [RUNNING] 状态词。
     const auto plain = FormatTranscriptItem(item, BuiltinTheme("plain"), 120);

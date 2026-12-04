@@ -686,6 +686,36 @@ TEST_CASE("FormatTranscriptItem 思考条目展开:渲染 Markdown(去反引号�
     CHECK(colored.find("\x1b[3m\xF0\x9F\x92\xAD 287 tokens\x1b[23m") != std::string::npos);
 }
 
+TEST_CASE("FormatTranscriptItem 思考条目展开:逐行统一暗灰斜体,内部 Markdown reset 后立即补回外层样式") {
+    const auto dark = BuiltinTheme("dark");
+    TranscriptItem item = MakeItem(TranscriptStatus::Running, TranscriptKind::Thinking);
+    item.tool_name = "thinking";
+    item.title = "思考中… 1.2s";
+    item.thinking_phase = lubancode::cli::ThinkingPhase::ExplicitExpandedRunning;
+    item.summary_lines.clear();
+    item.full_output =
+        "*Yes, this* matches the template.\n"
+        "Check **bold** followed by plain tail.\n"
+        "> Quoted thinking line.";
+
+    const std::string colored = FormatTranscriptItem(item, dark, 100, /*expanded=*/false);
+    // 每行正文开头统一包裹 thinking_text(dim + italic)
+    CHECK(colored.find(dark.thinking_text + "\x1b[3mYes, this\x1b[23m" + dark.thinking_text +
+                       " matches the template." + dark.reset) != std::string::npos);
+    // 行内粗体结束的 \x1b[22m 会清掉 dim,后续正文必须立即补回 thinking_text
+    CHECK(colored.find(dark.thinking_text + "Check \x1b[1mbold\x1b[22m" + dark.thinking_text +
+                       " followed by plain tail." + dark.reset) != std::string::npos);
+    // 引用行竖线后的 \x1b[0m 会全复位,后续正文必须立即补回 thinking_text
+    CHECK(colored.find(dark.reset + dark.thinking_text + " Quoted thinking line." + dark.reset) !=
+          std::string::npos);
+
+    // plain 主题下零 ANSI 字节
+    const auto plain = BuiltinTheme("plain");
+    const std::string plain_out = FormatTranscriptItem(item, plain, 100, /*expanded=*/false);
+    CHECK(plain_out.find('\x1b') == std::string::npos);
+    CHECK(plain_out.find("Yes, this matches the template.") != std::string::npos);
+}
+
 TEST_CASE("FormatTranscriptItem 思考条目:用户显式展开过的收定条目,全局紧凑下也保持展开") {
     const auto theme = BuiltinTheme("plain");
     TranscriptItem item = MakeItem(TranscriptStatus::Ok, TranscriptKind::Thinking);
