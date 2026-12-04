@@ -229,8 +229,18 @@ void TerminalTurnSink::ApplyEvent(const runtime::ServerEvent& event, std::uint64
             break;
         }
         case runtime::ServerEventKind::ItemCompleted: {
+            if (event.item_kind == runtime::ItemKind::Thinking) {
+                // 思考收口虽不改 view_collector 账,但 DrawEvent 须在主屏原地收折
+                // 思考预览块(OnThinkingDone)。若不经 apply 推进 main_revision_,
+                // revision 保持 0 会被 MainShouldDraw(0 > printed_revision_) 误闸为
+                // false,导致 SetPageVisible(false) 后 OnThinkingDone 消耗掉
+                // active_thinking 却跳过 Repaint,屏幕上永久残留 "● 思考中… 0.0s"
+                // 与露尾预览行。
+                apply([&] {});
+                break;
+            }
             if (event.item_kind != runtime::ItemKind::Tool) {
-                break;  // 思考/正文收口无账可记(绘制半边管画面)
+                break;  // 正文收口无账可记也无需重绘
             }
             const auto it = open_tools_.find(event.item_id);
             if (it == open_tools_.end()) {
