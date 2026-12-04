@@ -449,7 +449,14 @@ void TerminalTurnSink::DrawEvent(const runtime::ServerEvent& event,
                 // wire 明确收口的思考块(content_block_stop 一类):立刻自
                 // 折叠成一行。首枚 TextDelta/ToolStart/UsageUpdated 里的
                 // OnThinkingDone 是幂等兜底,补没收到显式收口的那几家 wire。
+                // TurnEventAdapter::OnTextDelta 总是先发 ItemCompleted(Thinking)
+                // 再发 ItemDelta(Text),这里同步标记 OnToolBlockDone,保证下一段
+                // 正文首行前留一空行,不紧贴思考条目。
+                const bool had_active_thinking = ingredients_.display->HasActiveThinking();
                 ingredients_.display->OnThinkingDone();
+                if (had_active_thinking) {
+                    ingredients_.body_tracker->OnToolBlockDone();
+                }
             }
             // 正文条目的收尾(ItemCompleted Succeeded)不画:老路上没有
             // 这只回调,画面由下一枚 item 的开画或收口重画接管。
