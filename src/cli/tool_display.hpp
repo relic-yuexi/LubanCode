@@ -601,7 +601,7 @@ struct ToolDisplay {
             // 不这么办,Repaint 的兜底追加分支会每帧追加一份整条。
             if (painter.HasAnchor(item.id)) {
                 painter.Repaint(item);
-            } else {
+            } else if (!painter.WasPainted(item.id)) {
                 painter.PaintNew(item);
             }
         }
