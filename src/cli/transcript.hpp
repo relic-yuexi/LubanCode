@@ -105,19 +105,16 @@ struct TranscriptItem {
 // 的颜色序列,按显示宽截断会把 ANSI 剪碎)。
 //
 // UI-D(0.16.0)两个新开关:
-//   expanded —— 详细版:摘要之后追加完整入参 JSON 一行("参数: {...}"),
-//     再接 full_output 全文(含 UI-C 并进去的完整 diff),一行分隔标题
-//     "── 完整输出(N 行)──"、正文每行缩进;full_output 为空补一行
-//     "(无完整输出)"。width > 0 时这些行同样按显示宽截断(Ctrl+O 的整块
-//     重打走 TranscriptPainter 之外的裸打印也不许物理折行,免得铺屏乱套);
-//     width <= 0 不截(Ctrl+E 聚焦查看给 0,全文如实铺,终端自然折行/滚动)。
-//     夹 ANSI 的行照旧不截。
-//     思考条目(Thinking)的档位由 thinking_phase 与 expanded 合成:
-//     展开(expanded 或 ExplicitExpandedRunning)→ 标题追加 "· N 字",
-//     正文全文随流续画(用户既伸手打开,不再设行帽,完毕也不自动收折);
-//     AutoPreviewRunning → 标题下露尾最多 kThinkingPreviewMaxRows 条视觉行
-//     (弱色、不跑 Markdown);其余(Hidden/Collapsed*)→ 只留标题一行。
-//     正文一个字没到时不铺占位行,不露空框。
+//   expanded —— 详细版:统一加左侧 "│ " 引导线,长行按显示宽正常软折行(不再
+//     单行硬截断 "..."),每行仍严格不超过 width-1 以保 TranscriptPainter 原地
+//     改写的行数记账;width <= 0 不折行(Ctrl+E 聚焦查看)。夹 ANSI 的行照旧不折。
+//     Tool/SubTool:弱色参数(多行 JSON 值按 key: value 结构化还原真实换行,
+//       单行短 JSON 保持 "参数: {...}"),再接弱色 "── 完整输出(N 行)──" 与
+//       正常折行的 full_output 正文;full_output 为空补 "(无完整输出)"。
+//     Thinking:不显示 "── 完整输出 ──" 工具分隔线,正文走 RenderMarkdown 渲染
+//       行内码/斜体/列表等,标题追加 "· N 字";AutoPreviewRunning 标题下露尾
+//       最多 kThinkingPreviewMaxRows 条弱色 "│ " 视觉行(按词边界折行);其余
+//       (Hidden/Collapsed*)只留标题一行。正文空时不铺占位行。
 //   focused —— 焦点条目:首行行首加 "► " 醒目标记(占两列,宽度记账让位)。
 std::string FormatTranscriptItem(const TranscriptItem& item, const Theme& theme, int width,
                                   bool expanded = false, bool focused = false);

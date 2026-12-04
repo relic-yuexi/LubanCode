@@ -340,6 +340,24 @@ TEST_CASE("ThinkingPreviewRows:不跑 Markdown——星号反引点原样是文�
     }
 }
 
+TEST_CASE("ThinkingPreviewRows:英文长句按词边界折行,不把 responses 腰斩成 ses") {
+    const std::string prose =
+        "We need to inspect the adapter payload and confirm whether the upstream API expects the "
+        "responses format using an \"input\" field with role=developer and structured content blocks.";
+    const auto rows = ThinkingPreviewRows(prose, 60, kThinkingPreviewMaxRows);
+    REQUIRE(rows.size() == 3);
+    for (const std::string& row : rows) {
+        CHECK(VisibleWidth(row) <= 57);
+        CHECK(row.rfind("ses ", 0) != 0);
+    }
+    // 任一行都不应以半个英文单词起头("responses" 完整保留或整体落到下一行)。
+    std::string joined;
+    for (const std::string& row : rows) {
+        joined += row + " ";
+    }
+    CHECK(joined.find("responses format") != std::string::npos);
+}
+
 TEST_CASE("ThinkingPreviewRows:resize 换宽重算,三行预算与宽度上限不变") {
     const std::string text = "短句\n" + std::string(100, 'x') + "\n再一句";
     for (const int width : {40, 80, 120, 200}) {
