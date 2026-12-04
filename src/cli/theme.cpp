@@ -56,6 +56,7 @@ Theme DarkTheme() {
     // 选中行底色:深紫底,与 confirm(品红前景)同族,常驻选择面板(如
     // SessionPicker)光标行铺实底,比纯前景色更醒目、不与列表其余行混色。
     t.row_selected_bg = "\x1b[48;5;53m";
+    t.thinking_text = "\x1b[2;3;37m";  // 暗灰 + 斜体
     return t;
 }
 
@@ -103,6 +104,7 @@ Theme LightTheme() {
     t.key_hint = t.stats;
     // 选中行底色:浅紫底,深色前景(confirm)在其上仍够对比,与 dark 同尺。
     t.row_selected_bg = "\x1b[48;5;225m";
+    t.thinking_text = "\x1b[2;3;30m";  // 浅灰 + 斜体
     return t;
 }
 

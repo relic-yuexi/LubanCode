@@ -149,6 +149,8 @@ TEST_CASE("BuiltinTheme: dark 的 11 枚排版字段带缺省值") {
     CHECK_FALSE(t.list_bullet_user.empty());
     CHECK_FALSE(t.list_bullet_project.empty());
     CHECK_FALSE(t.key_hint.empty());
+    CHECK_FALSE(t.thinking_text.empty());
+    CHECK(t.thinking_text.find("2;3;") != std::string::npos);
     // row_value 故意留空:值列默认前景,与"模型正文保持原色"一脉——
     // plain 板同为空不构成区分需求,两板一致即合同。
     CHECK(t.row_value.empty());
@@ -164,6 +166,9 @@ TEST_CASE("BuiltinTheme: light 的排版字段与 dark 各配各的") {
     CHECK(light.frame_title != dark.frame_title);
     CHECK(light.frame_border != dark.frame_border);
     CHECK(light.row_label != dark.row_label);
+    CHECK_FALSE(light.thinking_text.empty());
+    CHECK(light.thinking_text.find("2;3;") != std::string::npos);
+    CHECK(light.thinking_text != dark.thinking_text);
 }
 
 TEST_CASE("BuiltinTheme: plain 的 11 枚排版字段全空串") {
@@ -179,6 +184,7 @@ TEST_CASE("BuiltinTheme: plain 的 11 枚排版字段全空串") {
     CHECK(t.list_bullet_user.empty());
     CHECK(t.list_bullet_project.empty());
     CHECK(t.key_hint.empty());
+    CHECK(t.thinking_text.empty());
 }
 
 TEST_CASE("ResolveTheme: enable_colors=false 时排版字段同样退化成空串") {
@@ -188,6 +194,7 @@ TEST_CASE("ResolveTheme: enable_colors=false 时排版字段同样退化成空�
     CHECK(t.table_pass.empty());
     CHECK(t.list_bullet_user.empty());
     CHECK(t.key_hint.empty());
+    CHECK(t.thinking_text.empty());
 }
 
 TEST_CASE("BuiltinTheme: 不认得的名字在新字段上也兜底成 dark") {

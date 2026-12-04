@@ -80,6 +80,10 @@ struct Theme {
     // 配对,补光标行的实心底,比单纯改前景更醒目。空 = 不铺底(plain 主题
     // 降级路径)。
     std::string row_selected_bg;
+
+    // 思考块正文语义色(暗灰 + 斜体):流式预览行与 Ctrl+O 展开正文统一
+    // 包裹,plain 主题为空串(零转义字节)。
+    std::string thinking_text;
 };
 
 // 按名字取内置主题;不认得的名字(不是 dark/light/plain)按 dark 处理,
