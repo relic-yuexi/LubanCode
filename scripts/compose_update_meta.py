@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """发布侧更新元数据生成器(GitHubRelease自动更新单 P1,§四/§八)。
 
-集中发布任务(publish)在三平台归档重核通过后跑它:对每个归档重算
+集中发布任务(publish)在四平台归档重核通过后跑它:对每个归档重算
 SHA-256 与大小,汇总成 update-meta.json 随 Release 挂出。客户端
 (lubancode update --check / 更新助手)拿它做资产摘要的可信来源——
 GitHub 资产未带 digest 时,以这里为准;两处都没有就不做自动安装(§四:
@@ -20,7 +20,12 @@ import json
 import os
 import sys
 
-PLATFORMS = (("windows-x64", "zip"), ("linux-x64", "tar.gz"), ("macos-arm64", "tar.gz"))
+PLATFORMS = (
+    ("windows-x64", "zip"),
+    ("linux-x64", "tar.gz"),
+    ("macos-arm64", "tar.gz"),
+    ("macos-x64", "tar.gz"),
+)
 
 
 def sha256_and_size(path):
@@ -38,7 +43,7 @@ def main():
     ap.add_argument("--dist", required=True, help="归档所在目录")
     ap.add_argument("--tag", required=True, help="Release tag(v 前缀)")
     ap.add_argument("--platform", action="append", metavar="PLATFORM:KIND",
-                    help="平台与归档种类;缺省三平台全收")
+                    help="平台与归档种类;缺省四平台全收")
     ap.add_argument("--out", help="输出路径(默认 <dist>/update-meta.json)")
     args = ap.parse_args()
 

@@ -1,10 +1,10 @@
-# 发布流水线:推 v* tag 时三平台各打一个包,先传 CI 中转工件(artifacts),
+# 发布流水线:推 v* tag 时四平台各打一个包,先传 CI 中转工件(artifacts),
 # 集中发布任务(publish)等全部必需平台归档到齐、逐包重核(manifest 对账、
 # updater 树在位)、汇总 update-meta.json 之后,再建 draft Release、挂资产、
 # 最后发布并标 Latest(GitHubRelease自动更新单 §八:先 draft 后 publish,
 # 不让用户查到"已发布但 Windows 包还没好"的半套版本)。
 #
-# 性能优化:三平台构建统一采用 Ninja + sccache + 静态 OpenSSL/FetchContent 缓存,
+# 性能优化:四平台构建统一采用 Ninja + sccache + 静态 OpenSSL/FetchContent 缓存,
 # 且缓存键前缀与 ci.yml 的 main 构建完全对齐——打 tag 发版时直接命中 main 已预热的
 # 编译产物与依赖缓存,正式版发版接近零重编,预发布版仅重编 lubancode_app 薄层。
 name: release
@@ -45,6 +45,13 @@ jobs:
             cache_leg: macos-clang
             exe: build/lubancode
             archive: lubancode-${{ github.ref_name }}-macos-arm64.tar.gz
+            container: null
+            notes: false
+          - name: macos-x64
+            os: macos-15-intel
+            cache_leg: macos-x64-clang
+            exe: build/lubancode
+            archive: lubancode-${{ github.ref_name }}-macos-x64.tar.gz
             container: null
             notes: false
 
@@ -369,6 +376,7 @@ jobs:
           test -f "dist/lubancode-${tag}-windows-x64.zip"  || { echo "缺 windows-x64 归档" >&2; exit 1; }
           test -f "dist/lubancode-${tag}-linux-x64.tar.gz" || { echo "缺 linux-x64 归档" >&2; exit 1; }
           test -f "dist/lubancode-${tag}-macos-arm64.tar.gz" || { echo "缺 macos-arm64 归档" >&2; exit 1; }
+          test -f "dist/lubancode-${tag}-macos-x64.tar.gz" || { echo "缺 macos-x64 归档" >&2; exit 1; }
 
       - name: Re-verify every archive (manifest + updater tree)
         shell: bash
@@ -380,7 +388,7 @@ jobs:
           ver="${tag#v}"
           channel=stable
           case "$ver" in *-*) channel=prerelease ;; esac
-          for entry in "windows-x64:zip" "linux-x64:tar.gz" "macos-arm64:tar.gz"; do
+          for entry in "windows-x64:zip" "linux-x64:tar.gz" "macos-arm64:tar.gz" "macos-x64:tar.gz"; do
             platform="${entry%%:*}"
             kind="${entry##*:}"
             archive="dist/lubancode-${tag}-${platform}.${kind}"

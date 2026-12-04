@@ -27,6 +27,13 @@
       "member": "ripgrep-15.2.0-aarch64-apple-darwin/rg",
       "output": "rg"
     },
+    "macos-x64": {
+      "archive": "ripgrep-15.2.0-x86_64-apple-darwin.tar.gz",
+      "archive_format": "tar.gz",
+      "sha256": "af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1",
+      "member": "ripgrep-15.2.0-x86_64-apple-darwin/rg",
+      "output": "rg"
+    },
     "linux-x64": {
       "archive": "ripgrep_15.2.0-1_amd64.deb",
       "archive_format": "deb",
