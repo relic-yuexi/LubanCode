@@ -214,7 +214,7 @@ struct KeyInput {
         Tab,
         ShiftTab,
         Enter,
-        NewLine,  // Alt+Enter / Shift+Enter(POSIX: ESC+CR;裸终端分不出 Shift+Enter,认 Alt+Enter)
+        NewLine,  // Alt+Enter / Shift+Enter / Ctrl+J(POSIX: ESC+CR、CSI 27;2/3;13~、CSI 13;2/3u、0x0a)
         // 0.28.x 排队消息"取回编辑":Shift+Left(VK_LEFT+SHIFT_PRESSED / CSI 1;2D)
         // 与备用的 Ctrl+Left(CSI 1;5D)。编辑器本身没有"按词选择"语义,别处
         // 收到这两个键一律当普通 Left 处理(console 层 MapKey 的缺省映射),

@@ -1025,6 +1025,9 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     } else if (ctrl && ke.wVirtualKeyCode == 'N') {
         reset_text_run();
         out.kind = KeyInput::Kind::CtrlN;  // 历史:下一条
+    } else if (ctrl && !alt && ke.wVirtualKeyCode == 'J') {
+        reset_text_run();
+        out.kind = KeyInput::Kind::NewLine;  // Ctrl+J 通用插换行(与 POSIX 侧对齐)
     } else if (ke.wVirtualKeyCode == VK_BACK) {
         reset_text_run();
         out.kind = KeyInput::Kind::Backspace;
