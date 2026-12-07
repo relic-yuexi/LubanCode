@@ -2,7 +2,8 @@
 //   探测:isatty;宽度/高度 ioctl TIOCGWINSZ;光标位 DSR("\x1b[6n" 问、
 //   "\x1b[<row>;<col>R" 答);光标定位 CUP;清行 ECH(擦 n 格);逐键读
 //   termios 原始模式 + ANSI 键序列解析(方向键 CSI A-D、Home/End、
-//   Shift+Tab=CSI Z、Alt+Enter=ESC+CR、退格 0x7f/0x08、Ctrl 键低位码)。
+//   Shift+Tab=CSI Z、Alt+Enter=ESC+CR、Shift/Alt+Enter 扩展 CSI(27;2;13~/
+//   13;2u)、Ctrl+J=0x0a 换行、退格 0x7f/0x08、Ctrl 键低位码)。
 //
 // 转义序列/DSR 应答都走 stdin,跟用户按键混在同一条流里:所有从 stdin 读
 // 字节的路径共用一个进程级的回压队列(PendingBytes)——DSR 等应答时读到
@@ -657,8 +658,15 @@ std::optional<KeyInput> KeyReader::ReadOne() {
         // 其余 Alt+<控制键> 组合暂不映射,整个吃掉。
         return KeyInput{};
     }
-    if (b0 == '\r' || b0 == '\n') {
+    if (b0 == '\r') {
         out.kind = KeyInput::Kind::Enter;
+        return out;
+    }
+    if (b0 == '\n') {
+        // 原始模式已关 ICRNL,普通回车发 \r,裸 \n(0x0a)即 Ctrl+J:翻成
+        // NewLine,让所有 POSIX/macOS 终端无需改 Option=Meta 或支持扩展
+        // CSI 也能稳定插换行。非 composer 读取里核心层会把 NewLine 当 Enter。
+        out.kind = KeyInput::Kind::NewLine;
         return out;
     }
     if (b0 == 0x7f || b0 == 0x08) {

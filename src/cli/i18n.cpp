@@ -81,8 +81,8 @@ const Entry kZhCN[] = {
      "交互模式里,输入以 / 开头的一行走命令,不发给模型:\n"},
     {"help.keys",
      "输入与按键:\n"
-     "  Shift+Enter     输入框里插一个换行,写多行消息(Alt+Enter 同义;注意 Windows Terminal\n"
-     "                  默认把 Alt+Enter 绑成全屏切换、会吞掉这个键,用 Shift+Enter 最稳);\n"
+     "  Shift+Enter     输入框里插一个换行,写多行消息(Alt/Option+Enter、Ctrl+J 同义;\n"
+     "                  macOS 裸终端或 Windows Terminal 吞 Alt+Enter 时可用 Shift+Enter 或 Ctrl+J);\n"
      "                  Enter 把整段(多行拼换行)一次发出,空白内容按 Enter 原地不动\n"
      "  粘贴内容        1000 字符内直接显示;超过后折成 [粘贴内容 N 字符],提交时展开\n"
      "  ESC             流式回复期间按下:打断当前这轮回答,已出的半截话保留、下一轮能接着聊;\n"
@@ -149,8 +149,8 @@ const Entry kZhCN[] = {
      "派工任务书六件套模板(单子路径/范围红线/环境实情/纪律/完工标准/回报格式)见 "
      "docs/reference/agents.md;agent 工具的 template 参数同款套壳。\n"},
     {"slash_help.keys",
-     "多行输入:Shift+Enter 插换行(Alt+Enter 同义,但 Windows Terminal 默认把它绑成全屏\n"
-     "切换、会吞掉,推荐 Shift+Enter);Enter 发送整段;多行时首行的 / 是正文,不当命令。\n"
+     "多行输入:Shift+Enter 插换行(Alt/Option+Enter、Ctrl+J 同义,macOS 终端通用兜底用 Ctrl+J);\n"
+     "Enter 发送整段;多行时首行的 / 是正文,不当命令。\n"
      "排队消息:流式期间打字回车不另开一轮,排进输入框上方的待发队列,当前工具收尾后\n"
      "送进同一轮(队列区标题写明时机);Esc 打断并立即送;Shift+← 取回编辑(Enter 原位\n"
      "替换、Esc 还原、Del 再按一次删除)。\n"
@@ -2283,8 +2283,8 @@ const Entry kEn[] = {
      "In interactive mode, a line starting with / runs a command instead of being sent to the model:\n"},
     {"help.keys",
      "Input and keys:\n"
-     "  Shift+Enter     insert a newline in the input box (Alt+Enter works too, but Windows Terminal\n"
-     "                  binds it to fullscreen by default; Shift+Enter is safest); Enter sends the\n"
+     "  Shift+Enter     insert a newline in the input box (Alt/Option+Enter and Ctrl+J work too;\n"
+     "                  Ctrl+J works reliably in every macOS/POSIX terminal); Enter sends the\n"
      "                  whole message; Enter on blank input does nothing\n"
      "  Paste content up to 1000 chars stays visible; larger pastes collapse and expand on submit\n"
      "  ESC             during streaming: interrupt this turn (partial output is kept); when idle:\n"
@@ -2358,8 +2358,8 @@ const Entry kEn[] = {
      "facts / discipline / done criteria / report format) see docs/reference/agents.md; the agent\n"
      "tool's template parameter wraps the same shell.\n"},
     {"slash_help.keys",
-     "Multi-line input: Shift+Enter inserts a newline (Alt+Enter too, but Windows Terminal may\n"
-     "swallow it; Shift+Enter is recommended); Enter sends the whole message; on multi-line input\n"
+     "Multi-line input: Shift+Enter inserts a newline (Alt/Option+Enter and Ctrl+J too; Ctrl+J\n"
+     "works in all macOS/POSIX terminals); Enter sends the whole message; on multi-line input\n"
      "a leading / is treated as text, not a command.\n"
      "Queued messages: typing+Enter during streaming queues the line above the input box and it\n"
      "is delivered into the same turn after the current tool call (the queue title states the\n"
