@@ -45,7 +45,8 @@ bool SessionTitleRefiner::Start(Inputs&& inputs) {
     // 闭包只持值与 shared 槽:不引用本对象,detach 晚归也不悬垂。
     worker_ = std::thread(
         [shared, backend = std::move(inputs.backend), model = std::move(inputs.model),
-         effort = std::move(inputs.effort), first_query = std::move(inputs.first_query),
+         effort = std::move(inputs.effort), reasoning = std::move(inputs.reasoning),
+         first_query = std::move(inputs.first_query),
          trajectory = inputs.trajectory, trajectory_wire = std::move(inputs.trajectory_wire),
          provider = std::move(inputs.provider), timeout_secs = inputs.timeout_secs]() mutable {
             Outcome outcome;
@@ -73,7 +74,7 @@ bool SessionTitleRefiner::Start(Inputs&& inputs) {
             lubancode::agent::BackgroundCallAccounting accounting;
             const auto title = RefineSessionTitle(*backend, model, effort, first_query,
                                                   timeout_secs, &shared->cancel, &accounting,
-                                                  bypass.get());
+                                                  bypass.get(), reasoning);
             // 失败半截也出账(旧口径:先记账再判错)。
             outcome.accounting = std::move(accounting);
             if (title.has_value() && !title->empty()) {

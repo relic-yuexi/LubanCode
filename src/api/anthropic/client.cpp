@@ -145,6 +145,15 @@ std::optional<json> BuildThinkingJson(const Request& request) {
     }
     const std::string lower = LowerReasoningEffort(request.reasoning_effort);
     if (ReasoningEffortIsOff(lower, request.reasoning)) {
+        // Claude 5.5 等强制 adaptive 模型不认 thinking.type="disabled"(服务端明文
+        // "requires adaptive thinking or thinking.type=between_tools; omit thinking
+        // or use one of those modes"):方言显式 toggle_off="omit",或调用方自建
+        // toggle_on="adaptive" 且未指定 disabled 时,关思考一律省略 thinking 键。
+        if (request.reasoning.dialect.toggle_off == "omit" ||
+            (request.reasoning.dialect.toggle_on == "adaptive" &&
+             request.reasoning.dialect.toggle_off != "disabled")) {
+            return std::nullopt;
+        }
         return json{{"type", "disabled"}};
     }
 

@@ -110,7 +110,7 @@ std::expected<lubancode::api::ReasoningWireDialect, std::string> ParseReasoningD
         } else {
             if (auto parsed = read_enum("toggle_on", &out.toggle_on, {"enabled", "adaptive"});
                 !parsed.has_value()) return std::unexpected(parsed.error());
-            if (auto parsed = read_enum("toggle_off", &out.toggle_off, {"disabled"}); !parsed.has_value())
+            if (auto parsed = read_enum("toggle_off", &out.toggle_off, {"disabled", "omit"}); !parsed.has_value())
                 return std::unexpected(parsed.error());
         }
     }

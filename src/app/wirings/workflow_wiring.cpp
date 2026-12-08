@@ -186,6 +186,7 @@ BuildWorkflowExecutors(const WorkflowCommandContext& wf_ctx, const WorkflowExecu
         llm_options.backend = exec_ctx.backend;
         llm_options.model = exec_ctx.model;
         llm_options.reasoning_effort = exec_ctx.effort;
+        llm_options.reasoning = custom_parent.request.reasoning;
         llm_options.resolve_binding = exec_ctx.resolve_llm_binding;
         llm_options.prompt_loader = workflow_prompt_loader;
         llm_options.event_sink = exec_ctx.event_sink;

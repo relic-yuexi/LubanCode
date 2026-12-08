@@ -220,6 +220,32 @@ TEST_CASE("Anthropic Messages: effort 方言写 adaptive thinking + output_confi
     CHECK(request.extra_body.empty());
 }
 
+TEST_CASE("Anthropic Messages: 强制 adaptive 方言在 none/未声明 minimal 档省略 thinking 与 output_config") {
+    Request request;
+    request.model = "claude-sonnet-5-5";
+    request.reasoning_effort = "none";
+    request.reasoning.supports_effort = true;
+    request.reasoning.supports_toggle = true;
+    request.reasoning.wire_dialect = "effort";
+    request.reasoning.dialect.toggle = "thinking_type";
+    request.reasoning.dialect.toggle_on = "adaptive";
+    request.reasoning.dialect.toggle_off = "omit";
+    request.reasoning.dialect.effort_path = "output_config.effort";
+    const auto body = BuildRequestJson(request);
+    CHECK_FALSE(body.contains("thinking"));
+    CHECK_FALSE(body.contains("output_config"));
+
+    // 自建 adaptive 档案未显式写 toggle_off=disabled 时,关闭档(none/未声明 minimal)同样省略 thinking。
+    Request implicit_omit;
+    implicit_omit.model = "claude-sonnet-5-5";
+    implicit_omit.reasoning_effort = "minimal";
+    implicit_omit.reasoning.dialect.toggle_on = "adaptive";
+    implicit_omit.reasoning.dialect.effort_path = "output_config.effort";
+    const auto implicit_body = BuildRequestJson(implicit_omit);
+    CHECK_FALSE(implicit_body.contains("thinking"));
+    CHECK_FALSE(implicit_body.contains("output_config"));
+}
+
 TEST_CASE("reasoning_effort 是映射表之外的字符串:不写 thinking 字段,LogSink 打警告") {
     // 显示系统剥离单第八步:anthropic 的档位诊断改投 platform::LogSink,
     // 不再裸写 stderr(engine 守门:engine 层零标准流)。这里挂一只录音

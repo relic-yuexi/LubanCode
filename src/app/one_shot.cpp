@@ -537,7 +537,7 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     oneshot_config_result.config = config;
     const auto oneshot_current_model = std::make_shared<std::string>(config.model);
     lubancode::app::ModelRouterService oneshot_router(oneshot_config_result, *backend, oneshot_current_model,
-                                                     bound_provider);
+                                                     bound_provider, &once_catalog);
     lubancode::app::CompactHysteresis oneshot_hysteresis;
     int oneshot_compact_epoch = 0;
     std::string oneshot_last_compact_line;

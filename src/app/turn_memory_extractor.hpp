@@ -50,6 +50,7 @@ public:
         std::unique_ptr<lubancode::api::Backend> backend;  // 独占裸 client,线程内独享
         std::string model;
         std::string effort;          // cheap 路由的档位;空 = 请求不带
+        lubancode::api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的推理档案
         std::string system_prompt;   // 前台拼好的抽取系统提示(冻结快照)
         std::string transcript;      // 前台拼好的本轮转写(冻结快照)
         std::string task_type;       // 前台分型结果(候选入队要挂)

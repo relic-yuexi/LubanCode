@@ -315,6 +315,7 @@ void TerminalSessionController::StartTitleRefinement(const std::string& first_qu
     inputs.backend = std::move(detached.backend);
     inputs.model = std::move(detached.route.model);
     inputs.effort = std::move(detached.route.effort);
+    inputs.reasoning = std::move(detached.reasoning);
     inputs.first_query = first_query;
     inputs.generation = titles_.generation();
     // Token 账本单 A1:精炼请求的旁路桥材料(purpose=title_refine)。

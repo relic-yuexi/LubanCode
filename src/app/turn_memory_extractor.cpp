@@ -46,7 +46,8 @@ bool TurnMemoryExtractor::Start(Inputs&& inputs) {
     // 闭包只持值与 shared 槽:不引用本对象,detach 晚归也不悬垂。
     worker_ = std::thread(
         [shared, backend = std::move(inputs.backend), model = std::move(inputs.model),
-         effort = std::move(inputs.effort), system_prompt = std::move(inputs.system_prompt),
+         effort = std::move(inputs.effort), reasoning = std::move(inputs.reasoning),
+         system_prompt = std::move(inputs.system_prompt),
          transcript = std::move(inputs.transcript), task_type = std::move(inputs.task_type),
          trajectory = inputs.trajectory, trajectory_wire = std::move(inputs.trajectory_wire),
          provider = std::move(inputs.provider)]() mutable {
@@ -75,7 +76,7 @@ bool TurnMemoryExtractor::Start(Inputs&& inputs) {
             const auto extraction =
                 RunMemoryExtraction(*backend, model, system_prompt, transcript,
                                     kMemoryExtractTimeoutSecs, effort, &outcome.accounting,
-                                    bypass.get(), &shared->cancel);
+                                    bypass.get(), &shared->cancel, reasoning);
             outcome.extract_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                           std::chrono::steady_clock::now() - extract_started)
                                           .count();

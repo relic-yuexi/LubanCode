@@ -530,6 +530,7 @@ std::expected<GoalEvaluationOutput, std::string> RunGoalEvaluation(
         agent::SampleRequest sample;
         sample.model = options.model;
         sample.reasoning_effort = options.reasoning_effort;
+        sample.reasoning = options.reasoning;
         sample.system = BuildGoalEvaluationPrompt(material);
         // 不带 tools:evaluator 无工具,不给 write/shell/MCP/Skill/agent/memory。
         api::Message message;

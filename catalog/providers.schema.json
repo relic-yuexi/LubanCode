@@ -109,7 +109,7 @@
       "properties": {
         "toggle": { "enum": ["none", "enable_thinking_bool", "thinking_type", "include_thoughts", "chat_template_kwargs_enable_thinking"] },
         "toggle_on": { "enum": ["true", "false", "enabled", "adaptive", "disabled"] },
-        "toggle_off": { "enum": ["true", "false", "enabled", "adaptive", "disabled"] },
+        "toggle_off": { "enum": ["true", "false", "enabled", "adaptive", "disabled", "omit"] },
         "effort_path": { "enum": ["none", "reasoning.effort", "reasoning_effort", "output_config.effort", "thinkingLevel"] },
         "effort_param": { "type": "string", "minLength": 1 },
         "budget_path": { "enum": ["none", "thinking_budget", "thinking.budget_tokens", "thinkingBudget"] },
