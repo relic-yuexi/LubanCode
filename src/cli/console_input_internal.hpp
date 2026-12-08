@@ -17,6 +17,7 @@
 // 的归属与理由见 console_input.cpp 的共享段注释。
 #pragma once
 
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "cli/bottom_chrome.hpp"
 #include "cli/console_input.hpp"
 #include "cli/line_editor.hpp"
+#include "cli/terminal_port.hpp"
 #include "cli/theme.hpp"
 #include "platform/console.hpp"
 
@@ -219,6 +221,38 @@ void ReportAndResetIdleFrameAudit();
 // Terminal/conhost 静默吞掉无副作用。
 inline constexpr const char* kSyncOutputBegin = "\x1b[?2026h";
 inline constexpr const char* kSyncOutputEnd = "\x1b[?2026l";
+
+// 终端 bracketed paste 模式(?2004)作用域守卫:composer 空闲读取与 turn
+// 监听线程共用,确保等待排队消息期间终端同样把粘贴包裹成 ESC[200~...ESC[201~,
+// 不让多行粘贴里的换行被拆成逐条 Enter 排队消息。
+class BracketedPasteScope {
+public:
+    explicit BracketedPasteScope(bool enabled) : enabled_(enabled) {
+        if (enabled_) {
+            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+            TermOut() << "\x1b[?2004h" << std::flush;
+        }
+    }
+    ~BracketedPasteScope() {
+        if (enabled_) {
+            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+            TermOut() << "\x1b[?2004l" << std::flush;
+        }
+    }
+
+    void Reassert() const {
+        if (enabled_) {
+            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+            TermOut() << "\x1b[?2004h" << std::flush;
+        }
+    }
+
+    BracketedPasteScope(const BracketedPasteScope&) = delete;
+    BracketedPasteScope& operator=(const BracketedPasteScope&) = delete;
+
+private:
+    bool enabled_;
+};
 
 // 待发队列区常态最多画几行、导航坞常态最多单列几只代理(空闲路与
 // footer 路同一本密度账)。

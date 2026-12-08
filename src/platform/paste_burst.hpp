@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -58,6 +59,44 @@ inline TextBurstDecision ClassifyTextBurst(std::wstring burst) {
     out.text = std::move(burst);
     out.is_paste = out.had_markers || out.text.size() >= kPasteBurstThreshold;
     return out;
+}
+
+struct ClipboardPrefixMatch {
+    std::size_t clipboard_prefix_len = 0;  // 匹配到剪贴板开头的 UTF-16 单元数
+    std::size_t typed_prefix_len = 0;      // prefix 头部属于粘贴前手打内容的 UTF-16 单元数
+};
+
+// 判断已收到的文本 prefix 是否对应多行剪贴板内容 normalized_clipboard 的开头。
+// 除了整段从头匹配外,也允许用户先快打几个字紧接着粘贴(此时 prefix 尾部
+// 须包含剪贴板第一行含换行在内的完整前缀,且第一行至少有 1 个非换行字符,
+// 避免裸 "\n" 误匹配)。
+inline std::optional<ClipboardPrefixMatch> MatchMultilineClipboardPrefix(
+    std::wstring_view normalized_clipboard, std::wstring_view prefix) {
+    if (prefix.empty()) {
+        return std::nullopt;
+    }
+    const std::size_t first_nl = normalized_clipboard.find(L'\n');
+    if (first_nl == std::wstring_view::npos) {
+        return std::nullopt;
+    }
+    if (prefix.size() <= normalized_clipboard.size() &&
+        normalized_clipboard.compare(0, prefix.size(), prefix) == 0) {
+        return ClipboardPrefixMatch{prefix.size(), 0};
+    }
+    const std::wstring_view first_line = normalized_clipboard.substr(0, first_nl + 1);
+    if (first_line.size() < 2 || prefix.size() <= first_line.size()) {
+        return std::nullopt;
+    }
+    const std::size_t pos = prefix.rfind(first_line);
+    if (pos == std::wstring_view::npos) {
+        return std::nullopt;
+    }
+    const std::wstring_view suffix = prefix.substr(pos);
+    if (suffix.size() <= normalized_clipboard.size() &&
+        normalized_clipboard.compare(0, suffix.size(), suffix) == 0) {
+        return ClipboardPrefixMatch{suffix.size(), pos};
+    }
+    return std::nullopt;
 }
 
 }  // namespace lubancode::platform

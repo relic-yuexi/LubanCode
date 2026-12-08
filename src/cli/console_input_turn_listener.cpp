@@ -122,6 +122,10 @@ void TurnInputListener::ThreadMain() {
     // ReadConsoleInputW，也得关 LINE/ECHO；否则字符仍躺到回车才放行，
     // conhost 还会把它画到 footer 的物理光标处。
     platform::KeyListenScope listen_scope;
+    // 流式期间同样启用 bracketed paste(?2004h):否则空闲 composer 退出时
+    // 发送的 ?2004l 会让终端在 turn 期间以裸 KEY_EVENT/换行投递粘贴内容,
+    // 多行粘贴的每一行都会被当作 Enter 逐条入队。
+    BracketedPasteScope paste_scope(!theme_.reset.empty());
     platform::KeyReader key_reader;  // 跨事件状态(代理对配对)整条线程存活
     // §9.3 停止可达:Stop() 置 stop_requested_ 后 join(),这枚旗让粘贴
     // 半包那类长等待(有界,总时限 2s/空闲 1s)在每个等待切片上提前弃
@@ -499,6 +503,7 @@ void TurnInputListener::ThreadMain() {
     // 打断、双击退出"的通用约定(经 web 检索核实,见交活报告),1200ms 内
     // 认作"这是刚才那下的续拍"。
     constexpr auto kCtrlCDoubleTapWindow = std::chrono::milliseconds(1200);
+    bool was_repaint_suspended = false;
 
     while (!stop_requested_.load()) {
         // 没按键也要查：正在看的 subagent 若完成退场，心跳会先把状态切回
@@ -527,7 +532,9 @@ void TurnInputListener::ThreadMain() {
                 std::fflush(stderr);
             }
             SessionApprovalChannel().Resolve(approval->id, allowed);
-            // 菜单收场擦过屏面,footer 需要一帧补画(挂起解除后首帧)。
+            // 菜单若调过 ReadLineKeyByKey,其 BracketedPasteScope 退出时会发 ?2004l;
+            // 这里恢复 ?2004h,并补画 footer。
+            paste_scope.Reassert();
             refresh_footer();
         }
         // 先等“有键可读”，再去抢输入权。旧代码把这 50ms 等待也攥在锁
@@ -560,9 +567,14 @@ void TurnInputListener::ThreadMain() {
         // 读权"的空窗期也不留给监听线程消费一枚键。菜单退出(计数归零)
         // 后流式排队输入、ESC 打断恢复原语义。
         if (RepaintSuspendActive()) {
+            was_repaint_suspended = true;
             read_lock.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
+        }
+        if (was_repaint_suspended) {
+            was_repaint_suspended = false;
+            paste_scope.Reassert();
         }
         if (stop_requested_.load()) {
             break;

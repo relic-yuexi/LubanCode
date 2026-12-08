@@ -457,22 +457,6 @@ void CollapseBoxOnSubmit(int submit_top, int prev_frame_origin, int prompt_width
 // 喂 SharedEditor(),按吐出来的 RenderState 重画。
 //
 // esc_rejects/composer:见 console_input.hpp 里 ReadLine() 的同名参数注释。
-class BracketedPasteScope {
-public:
-    explicit BracketedPasteScope(bool enabled) : enabled_(enabled) {
-        if (enabled_) {
-            TermOut() << "\x1b[?2004h" << std::flush;
-        }
-    }
-    ~BracketedPasteScope() {
-        if (enabled_) {
-            TermOut() << "\x1b[?2004l" << std::flush;
-        }
-    }
-
-private:
-    bool enabled_;
-};
 }  // namespace
 
 std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const Theme& theme, bool esc_rejects,
