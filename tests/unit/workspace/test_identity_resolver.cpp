@@ -11,6 +11,7 @@
 #include <string>
 
 #include "memory/project_memory.hpp"  // ResolveProjectIdentity:两把钥匙统一对账
+#include "platform/paths.hpp"
 #include "workspace/identity.hpp"
 #include "workspace/storage_contracts.hpp"
 
@@ -239,6 +240,40 @@ TEST_CASE("身份:key 形状与统一算法的稳定样例") {
     CHECK(workspace::ComputeWorkspaceKeyFromSeed("marker:team-42", "demo repo") != key);
     // 显示名空串兜 "project"。
     CHECK(workspace::ComputeWorkspaceKeyFromSeed("path:/a/b", "").substr(0, 8) == "project-");
+    // 中文等非 ASCII 显示名不进入 workspace_key(回退 "project"),避免触碰单段名
+    // ASCII 校验;不同中文路径仍由完整 UTF-8 seed 的 SHA-256 尾 16 位区分。
+    const std::string cjk_a = workspace::ComputeWorkspaceKeyFromSeed("path:/work/毕业/终期", "终期");
+    const std::string cjk_b = workspace::ComputeWorkspaceKeyFromSeed("path:/work/毕业/中期", "中期");
+    CHECK(cjk_a.substr(0, 8) == "project-");
+    CHECK(cjk_a.size() == 8 + 16);
+    CHECK(cjk_b.substr(0, 8) == "project-");
+    CHECK(cjk_a != cjk_b);
+    const std::string mixed = workspace::ComputeWorkspaceKeyFromSeed("path:/work/项目v2", "项目v2");
+    CHECK(mixed.substr(0, 3) == "v2-");
+    CHECK(mixed.size() == 3 + 16);
+}
+
+TEST_CASE("身份:中文目录保留 display_name,workspace_key 恒为 ASCII 单段名") {
+    const fs::path root = TempRoot("cjk-dir");
+    const fs::path final_dir = root / platform::Utf8ToPath("毕业") / platform::Utf8ToPath("终期");
+    const fs::path mid_dir = root / platform::Utf8ToPath("毕业") / platform::Utf8ToPath("中期");
+    fs::create_directories(final_dir);
+    fs::create_directories(mid_dir);
+
+    const auto final_id = workspace::ResolveWorkspaceIdentity(final_dir, root / "home");
+    const auto mid_id = workspace::ResolveWorkspaceIdentity(mid_dir, root / "home");
+    REQUIRE(final_id.has_value());
+    REQUIRE(mid_id.has_value());
+
+    CHECK(final_id->display_name == "终期");
+    CHECK(mid_id->display_name == "中期");
+    CHECK(final_id->workspace_key.substr(0, 8) == "project-");
+    CHECK(final_id->workspace_key != mid_id->workspace_key);
+    for (const unsigned char byte : final_id->workspace_key) {
+        const bool ok = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') ||
+                        (byte >= 'A' && byte <= 'Z') || byte == '_' || byte == '-';
+        CHECK(ok);
+    }
 }
 
 TEST_CASE("身份:两把旧钥匙已统一——memory 侧 ProjectIdentity 同 key 同根") {
