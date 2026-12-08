@@ -220,7 +220,7 @@ TEST_CASE("Anthropic Messages: effort 方言写 adaptive thinking + output_confi
     CHECK(request.extra_body.empty());
 }
 
-TEST_CASE("Anthropic Messages: 强制 adaptive 方言在 none/off 档省略 thinking 与 output_config") {
+TEST_CASE("Anthropic Messages: 强制 adaptive 方言在 none/未声明 minimal 档省略 thinking 与 output_config") {
     Request request;
     request.model = "claude-sonnet-5-5";
     request.reasoning_effort = "none";
@@ -235,10 +235,10 @@ TEST_CASE("Anthropic Messages: 强制 adaptive 方言在 none/off 档省略 thin
     CHECK_FALSE(body.contains("thinking"));
     CHECK_FALSE(body.contains("output_config"));
 
-    // 自建 adaptive 档案未显式写 toggle_off=disabled 时同样省略 thinking。
+    // 自建 adaptive 档案未显式写 toggle_off=disabled 时,关闭档(none/未声明 minimal)同样省略 thinking。
     Request implicit_omit;
     implicit_omit.model = "claude-sonnet-5-5";
-    implicit_omit.reasoning_effort = "off";
+    implicit_omit.reasoning_effort = "minimal";
     implicit_omit.reasoning.dialect.toggle_on = "adaptive";
     implicit_omit.reasoning.dialect.effort_path = "output_config.effort";
     const auto implicit_body = BuildRequestJson(implicit_omit);
