@@ -95,6 +95,17 @@ void HashMix(std::uint64_t& hash, const std::string& text) {
     }
 }
 
+void MixToolCaller(std::uint64_t& hash, const nlohmann::json& caller) {
+    if (!api::HasReplayableToolCaller(caller)) {
+        return;
+    }
+    if (caller.is_string()) {
+        HashMix(hash, caller.get_ref<const std::string&>());
+    } else {
+        HashMix(hash, caller.dump());
+    }
+}
+
 void HashMixBlock(std::uint64_t& hash, const api::ContentBlock& block) {
     std::visit(
         [&hash](const auto& b) {
@@ -115,13 +126,7 @@ void HashMixBlock(std::uint64_t& hash, const api::ContentBlock& block) {
                 HashMix(hash, b.id);
                 HashMix(hash, b.name);
                 HashMix(hash, b.input.dump());
-                if (api::HasReplayableToolCaller(b.caller)) {
-                    if (b.caller.is_string()) {
-                        HashMix(hash, b.caller.get_ref<const std::string&>());
-                    } else {
-                        HashMix(hash, b.caller.dump());
-                    }
-                }
+                MixToolCaller(hash, b.caller);
             } else if constexpr (std::is_same_v<T, api::ToolResultBlock>) {
                 HashMix(hash, "r:");
                 HashMix(hash, b.tool_use_id);
