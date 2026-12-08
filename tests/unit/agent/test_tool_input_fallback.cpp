@@ -334,7 +334,7 @@ TEST_CASE("edit_file 窄别名兼容:同一消息并行三次 new_str 归一化�
 
     agent::Agent loop(backend, registry,
                       agent::AgentProfile{.request{.model = "test-model"}, .system_prompt = "system prompt"});
-    const auto run = loop.Run("改三处");
+    const auto run = loop.Run("改三处", agent::TurnWiring{});
     REQUIRE(run.has_value());
 
     CHECK(edit_tool->call_count == 3);
