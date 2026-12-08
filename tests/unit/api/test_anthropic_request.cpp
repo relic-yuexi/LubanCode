@@ -652,6 +652,29 @@ TEST_CASE("P3 原生块回传: caller 缺省不造字段(旧档形状不变)") {
 
     const auto body = BuildRequestJson(request);
     CHECK_FALSE(body.at("messages").at(0).at("content").at(0).contains("caller"));
+
+    // 显式塞了缺省 {"type":"direct"} 时回放同样不带 caller,避免非 beta/兼容端 400;
+    // 结构化 PTC caller 对象则逐字段原样回传。
+    api::ToolUseBlock direct_call;
+    direct_call.id = "toolu_2";
+    direct_call.name = "read_file";
+    direct_call.input = nlohmann::json::object();
+    direct_call.caller = nlohmann::json{{"type", "direct"}};
+
+    api::ToolUseBlock ptc_call;
+    ptc_call.id = "toolu_3";
+    ptc_call.name = "read_file";
+    ptc_call.input = nlohmann::json{{"path", "a.md"}};
+    ptc_call.caller = nlohmann::json{{"type", "code_execution_20250825"}, {"tool_id", "srvtoolu_01"}};
+
+    Request mixed;
+    mixed.messages.push_back(api::Message{api::Role::Assistant, {direct_call, ptc_call}});
+    const auto mixed_body = BuildRequestJson(mixed);
+    const auto& mixed_content = mixed_body.at("messages").at(0).at("content");
+    REQUIRE(mixed_content.size() == 2);
+    CHECK_FALSE(mixed_content.at(0).contains("caller"));
+    CHECK(mixed_content.at(1).at("caller") ==
+          nlohmann::json{{"type", "code_execution_20250825"}, {"tool_id", "srvtoolu_01"}});
 }
 
 // ---------------------------------------------------------------------------

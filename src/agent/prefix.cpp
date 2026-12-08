@@ -7,6 +7,10 @@ namespace lubancode::agent {
 
 namespace {
 
+nlohmann::json NormalizedToolCaller(const nlohmann::json& caller) {
+    return api::HasReplayableToolCaller(caller) ? caller : nlohmann::json(nullptr);
+}
+
 // 两枚内容块逐字段深等。TextBlock/ImageBlock/ToolUseBlock/ToolResultBlock/
 // ThinkingBlock 全字段都算——缓存只认请求字节,一个字段都不能放过。
 bool SameBlock(const api::ContentBlock& left, const api::ContentBlock& right) {
@@ -23,7 +27,8 @@ bool SameBlock(const api::ContentBlock& left, const api::ContentBlock& right) {
                 return l.media_type == r.media_type && l.data == r.data && l.filename == r.filename &&
                        l.width == r.width && l.height == r.height;
             } else if constexpr (std::is_same_v<T, api::ToolUseBlock>) {
-                return l.id == r.id && l.name == r.name && l.input == r.input && l.caller == r.caller;
+                return l.id == r.id && l.name == r.name && l.input == r.input &&
+                       NormalizedToolCaller(l.caller) == NormalizedToolCaller(r.caller);
             } else if constexpr (std::is_same_v<T, api::ToolResultBlock>) {
                 // MCP 富结果单 P0.3:富块在身时块序与 structuredContent 都算
                 // ——图片引用的 MIME/sha/尺寸在块里逐字段比,structured 用
@@ -110,7 +115,13 @@ void HashMixBlock(std::uint64_t& hash, const api::ContentBlock& block) {
                 HashMix(hash, b.id);
                 HashMix(hash, b.name);
                 HashMix(hash, b.input.dump());
-                HashMix(hash, b.caller);
+                if (api::HasReplayableToolCaller(b.caller)) {
+                    if (b.caller.is_string()) {
+                        HashMix(hash, b.caller.get_ref<const std::string&>());
+                    } else {
+                        HashMix(hash, b.caller.dump());
+                    }
+                }
             } else if constexpr (std::is_same_v<T, api::ToolResultBlock>) {
                 HashMix(hash, "r:");
                 HashMix(hash, b.tool_use_id);

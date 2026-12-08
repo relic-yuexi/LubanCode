@@ -243,7 +243,7 @@ void SanitizeContentBlock(ContentBlock& block) {
             } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
                 b.id = platform::SanitizeExternalText(b.id);
                 b.name = platform::SanitizeExternalText(b.name);
-                b.caller = platform::SanitizeExternalText(b.caller);
+                SanitizeJsonTree(b.caller);
                 SanitizeJsonTree(b.input);
             } else if constexpr (std::is_same_v<T, ToolResultBlock>) {
                 b.tool_use_id = platform::SanitizeExternalText(b.tool_use_id);

@@ -83,7 +83,7 @@ private:
         std::string id;
         std::string name;
         std::string partial_json;
-        std::string caller;
+        nlohmann::json caller = nullptr;
         // provider 标的 async 位(异步工具单 §3;responses 才有)。
         bool async_call = false;
         // 服务端工具搜索的调用(动态工具 P3):入参照走 input_json_delta 累积,
