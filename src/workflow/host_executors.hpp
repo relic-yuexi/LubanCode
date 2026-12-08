@@ -190,6 +190,7 @@ public:
         std::shared_ptr<api::Backend> owned_backend;
         std::string model;
         std::string reasoning_effort;
+        api::ReasoningConfig reasoning;
     };
     using BindingResolver = std::function<std::optional<Binding>(const WorkflowNode& node)>;
 
@@ -197,6 +198,7 @@ public:
         api::Backend* backend = nullptr;
         std::string model;
         std::string reasoning_effort;
+        api::ReasoningConfig reasoning;
         BindingResolver resolve_binding;  // model_role 路由；空则用上面缺省档
         PromptLoader prompt_loader;  // 包内路径 -> 正文
         std::int64_t max_output_tokens = 4096;

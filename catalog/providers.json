@@ -2018,6 +2018,7 @@
             "dialect": {
               "toggle": "thinking_type",
               "toggle_on": "adaptive",
+              "toggle_off": "omit",
               "effort_path": "output_config.effort",
               "verified": false
             }
@@ -2060,6 +2061,7 @@
             "dialect": {
               "toggle": "thinking_type",
               "toggle_on": "adaptive",
+              "toggle_off": "omit",
               "effort_path": "output_config.effort",
               "budget_path": "none",
               "verified": false
@@ -2218,6 +2220,7 @@
             "dialect": {
               "toggle": "thinking_type",
               "toggle_on": "adaptive",
+              "toggle_off": "omit",
               "effort_path": "output_config.effort",
               "budget_path": "none",
               "verified": false
@@ -2737,6 +2740,7 @@
             "dialect": {
               "toggle": "thinking_type",
               "toggle_on": "adaptive",
+              "toggle_off": "omit",
               "effort_path": "output_config.effort",
               "budget_path": "none",
               "verified": false
@@ -3023,9 +3027,10 @@
             "dialect": {
               "toggle": "thinking_type",
               "toggle_on": "adaptive",
+              "toggle_off": "omit",
               "effort_path": "output_config.effort",
               "budget_path": "none",
-              "verified": false
+              "verified": true
             }
           }
         },

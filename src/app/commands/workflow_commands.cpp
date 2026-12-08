@@ -1845,6 +1845,7 @@ lubancode::app::WorkflowExecutorContext BuildWorkflowExecutorContext(const Workf
         lubancode::workflow::LlmExecutor::Binding binding;
         binding.model = routed.route.model;
         binding.reasoning_effort = routed.route.effort;
+        binding.reasoning = std::move(routed.reasoning);
         if (routed.backend) {
             binding.owned_backend = std::shared_ptr<lubancode::api::Backend>(std::move(routed.backend));
             binding.backend = binding.owned_backend.get();

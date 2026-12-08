@@ -42,7 +42,8 @@ struct ReasoningWireDialect {
     // 本机 vLLM 0.27.1 实测顶层 enable_thinking 被无视,唯一生效路)
     std::string toggle = "none";
     // 开/关的值:enable_thinking_bool 与 chat_template_kwargs_enable_thinking
-    // 用 "true"/"false";thinking_type 用 "enabled"/"adaptive"/"disabled"。
+    // 用 "true"/"false";thinking_type 用 "enabled"/"adaptive"/"disabled"
+    //(强制 adaptive 模型不收 disabled 时 toggle_off 写 "omit" 省略整键)。
     std::string toggle_on = "true";
     std::string toggle_off = "false";
     // 档位怎么写:空 = none | "reasoning.effort" | "reasoning_effort"

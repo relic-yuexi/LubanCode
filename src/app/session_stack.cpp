@@ -381,7 +381,8 @@ std::unique_ptr<SessionStack> BuildSessionStack(const InteractiveSessionOptions&
     // TaskKind 取路由,usage 分角色记账。配置有歧义(compact_model 与
     // cheap_model 同写之类)时把 MergeConfig 记的提示打出来——路由看得见。
     stack->model_router = std::make_unique<lubancode::app::ModelRouterService>(
-        stack->config_result, stack->real_backend, stack->current_model, stack->active_provider);
+        stack->config_result, stack->real_backend, stack->current_model, stack->active_provider,
+        &stack->model_catalog);
     for (const std::string& notice : stack->config_result.model_role_notices) {
         TermOut() << theme.stats << "[模型路由] " << notice << theme.reset << "\n";
     }

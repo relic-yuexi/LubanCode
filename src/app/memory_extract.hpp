@@ -141,7 +141,8 @@ std::expected<MemoryExtraction, ExtractionError> RunMemoryExtraction(api::Backen
                                                                  const std::string& reasoning_effort = std::string(),
                                                                  agent::BackgroundCallAccounting* accounting = nullptr,
                                                                  agent::LoopBoundaryRecorder* boundary_recorder = nullptr,
-                                                                 const std::atomic<bool>* cancel = nullptr);
+                                                                 const std::atomic<bool>* cancel = nullptr,
+                                                                 const api::ReasoningConfig& reasoning = {});
 
 // 采样结果的抽取侧收口:RunMemoryExtraction 与走 ModelRouterService::Sample
 // 一站的调用方共用——失败回 transport_failed、空文回 empty_output、已知

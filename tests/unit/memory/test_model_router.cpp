@@ -358,15 +358,27 @@ TEST_CASE("标题精炼:只喂首问,600 字节刀口不留下半个汉字") {
     // 助手回复或工具转写的尾巴。
     CHECK(sent == "本地主题线索: " + std::string(48, 'a') +
                       "\n原请求: " + std::string(599, 'a'));
-    // 单子预算:输出上限收紧到 24,reasoning 没配档位时压到最低档 low。
+    // 单子预算:输出上限收紧到 24;未显式配置档位时走 disable_thinking=true,
+    // 不让思考块吃掉 24 token 预算,也不在强制 adaptive 模型上误发旧版 budget_tokens。
     REQUIRE(backend.captured.max_tokens.has_value());
     CHECK(*backend.captured.max_tokens == lubancode::app::kTitleRefineMaxTokens);
     CHECK(backend.captured.max_tokens.value_or(0) <= 24);
-    CHECK(backend.captured.reasoning_effort == "low");
-    // 路由带档位就按配的来,不覆盖用户的显式配置。
+    CHECK(backend.captured.disable_thinking);
+    CHECK(backend.captured.reasoning_effort.empty());
+    // 路由显式带了档位就按配的来,并连同模型的 ReasoningConfig 档案一并透传。
     CaptureBackend backend2;
-    lubancode::app::RefineSessionTitle(backend2, "test-model", "minimal", text, /*timeout_secs=*/2);
-    CHECK(backend2.captured.reasoning_effort == "minimal");
+    lubancode::api::ReasoningConfig adaptive_reasoning;
+    adaptive_reasoning.wire_dialect = "effort";
+    adaptive_reasoning.dialect.toggle_on = "adaptive";
+    adaptive_reasoning.dialect.toggle_off = "omit";
+    adaptive_reasoning.dialect.effort_path = "output_config.effort";
+    lubancode::app::RefineSessionTitle(backend2, "claude-sonnet-5-5", "low", text, /*timeout_secs=*/2,
+                                       nullptr, nullptr, nullptr, adaptive_reasoning);
+    CHECK_FALSE(backend2.captured.disable_thinking);
+    CHECK(backend2.captured.reasoning_effort == "low");
+    CHECK(backend2.captured.reasoning.wire_dialect == "effort");
+    CHECK(backend2.captured.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(backend2.captured.reasoning.dialect.toggle_off == "omit");
 }
 
 TEST_CASE("本地临时标题:取首行、清空白、按码点限长") {
@@ -539,6 +551,74 @@ TEST_CASE("ModelRouterService::Sample: SampleCall 透传 output_schema 到本地
     CHECK_FALSE(checked.result.schema_ok);
     CHECK(checked.result.schema_error.find("合法 JSON") != std::string::npos);
     CHECK(backend.calls == 2);  // 两发都真到了 backend
+}
+
+TEST_CASE("ModelRouterService: Route/RouteDetached/Sample 按目标端 wire 透传模型推理档案") {
+    using lubancode::app::ModelRouterService;
+    struct InspectBackend final : public lubancode::api::Backend {
+        lubancode::api::Request last_request;
+        std::expected<void, lubancode::api::Error> send_stream(
+            const lubancode::api::Request& request,
+            const std::function<void(const lubancode::api::StreamEvent&)>& on_event,
+            const std::atomic<bool>*) override {
+            last_request = request;
+            on_event(lubancode::api::TextDelta{"ok"});
+            on_event(lubancode::api::ContentBlockDone{0});
+            on_event(lubancode::api::MessageDone{"end_turn", lubancode::api::Usage{}});
+            return {};
+        }
+    } backend;
+
+    lubancode::config::ModelCatalog builtin_catalog;
+    lubancode::config::ModelCatalogEntry sonnet55;
+    sonnet55.provider_id = "anthropic";
+    sonnet55.slug = "claude-sonnet-5-5";
+    sonnet55.reasoning.supports_effort = true;
+    sonnet55.reasoning.supports_toggle = true;
+    sonnet55.reasoning.wire_dialect = "effort";
+    sonnet55.reasoning.dialect.toggle = "thinking_type";
+    sonnet55.reasoning.dialect.toggle_on = "adaptive";
+    sonnet55.reasoning.dialect.toggle_off = "omit";
+    sonnet55.reasoning.dialect.effort_path = "output_config.effort";
+    builtin_catalog.models.push_back(std::move(sonnet55));
+    auto current_model = std::make_shared<std::string>("claude-sonnet-5-5");
+    std::string active_provider = "custom-claude";
+    const auto result = MergeFromJson(R"({
+        "providers": [
+            {"name": "custom-claude", "base_url": "http://localhost:1", "wire": "anthropic", "model": "claude-sonnet-5-5"},
+            {"name": "chat-relay", "base_url": "http://localhost:2", "wire": "chat", "model": "claude-sonnet-5.5"}
+        ],
+        "active_provider": "custom-claude",
+        "model_roles": {
+            "cheap": {"provider": "custom-claude", "model": "claude-sonnet-5-5", "effort": "low"},
+            "lao": {"provider": "chat-relay", "model": "claude-sonnet-5.5", "effort": "medium"}
+        }
+    })");
+    ModelRouterService service(result, backend, current_model, active_provider, &builtin_catalog);
+
+    const auto detached = service.RouteDetached(TaskKind::SessionTitle);
+    REQUIRE(detached.backend != nullptr);
+    CHECK(detached.reasoning.wire_dialect == "effort");
+    CHECK(detached.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(detached.reasoning.dialect.toggle_on == "adaptive");
+    CHECK(detached.reasoning.dialect.toggle_off == "omit");
+
+    ModelRouterService::SampleCall call;
+    call.system = "extract";
+    lubancode::api::Message msg;
+    msg.role = lubancode::api::Role::User;
+    msg.content.push_back(lubancode::api::TextBlock{"turn"});
+    call.messages.push_back(std::move(msg));
+    const auto sampled = service.Sample(TaskKind::MemoryExtract, call);
+    REQUIRE(sampled.result.ok);
+    CHECK(backend.last_request.reasoning_effort == "low");
+    CHECK(backend.last_request.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(backend.last_request.reasoning.dialect.toggle_on == "adaptive");
+
+    const auto cross_wire = service.Route(TaskKind::Plan);
+    REQUIRE(cross_wire.backend != nullptr);
+    CHECK(cross_wire.reasoning.dialect.empty());
+    CHECK(cross_wire.reasoning.supports_effort);
 }
 
 // ---------------------------------------------------------------------------

@@ -705,7 +705,8 @@ TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoning
     CHECK(sonnet55->reasoning.wire_dialect == "effort");
     CHECK(sonnet55->reasoning.dialect.effort_path == "output_config.effort");
     CHECK(sonnet55->reasoning.dialect.toggle_on == "adaptive");
-    CHECK_FALSE(sonnet55->reasoning.dialect.verified);
+    CHECK(sonnet55->reasoning.dialect.toggle_off == "omit");
+    CHECK(sonnet55->reasoning.dialect.verified);
     CHECK_FALSE(sonnet55->deferred_tools.declared);
 
     const auto* opus55 = anthropic->FindModel("claude-opus-5-5");
@@ -714,10 +715,11 @@ TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoning
     CHECK(opus55->reasoning.supported_efforts ==
           std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
     CHECK(opus55->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(opus55->reasoning.dialect.toggle_off == "omit");
     CHECK_FALSE(opus55->deferred_tools.declared);
 
     // Anthropic Messages(如本地自定义 anthropic-messages 端):medium 落 adaptive + output_config.effort,
-    // 不退回旧版 thinking.budget_tokens=4096。
+    // 不退回旧版 thinking.budget_tokens=4096;none 档省略 thinking 与 output_config,不发 disabled。
     api::Request anthropic_req;
     anthropic_req.model = "claude-sonnet-5.5";
     anthropic_req.reasoning_effort = "medium";
@@ -726,6 +728,11 @@ TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoning
     CHECK(anthropic_body["thinking"]["type"] == "adaptive");
     CHECK_FALSE(anthropic_body["thinking"].contains("budget_tokens"));
     CHECK(anthropic_body["output_config"]["effort"] == "medium");
+
+    anthropic_req.reasoning_effort = "none";
+    const auto anthropic_off_body = api::anthropic::BuildRequestJson(anthropic_req);
+    CHECK_FALSE(anthropic_off_body.contains("thinking"));
+    CHECK_FALSE(anthropic_off_body.contains("output_config"));
 
     // 跨协议借用:自定义 openai-chat-completions 端跑同名 Claude 时剥掉不兼容的
     // output_config.effort 方言,保留 supports_effort 让 chat 原生写顶层 reasoning_effort。

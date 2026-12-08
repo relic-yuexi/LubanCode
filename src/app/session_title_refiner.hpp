@@ -49,7 +49,8 @@ public:
     struct Inputs {
         std::unique_ptr<lubancode::api::Backend> backend;  // 独占裸 client,线程内独享
         std::string model;
-        std::string effort;         // 路由档位;空 = 精炼请求自带最低档
+        std::string effort;         // 路由档位;空 = 精炼请求禁用思考
+        lubancode::api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的推理档案
         std::string first_query;    // 首问原文(线程内截 600 字节)
         std::uint64_t generation = 0;  // 起飞时的标题代数,落地对代
         // Token 账本单 A1(旁路落账):flag 开的会话递账本,精炼请求在

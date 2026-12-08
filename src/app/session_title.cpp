@@ -155,7 +155,8 @@ std::expected<std::string, std::string> RefineSessionTitle(lubancode::api::Backe
                                                            const std::string& first_query,
                                                            int timeout_secs, const std::atomic<bool>* cancel,
                                                            lubancode::agent::BackgroundCallAccounting* accounting,
-                                                           lubancode::agent::LoopBoundaryRecorder* boundary_recorder) {
+                                                           lubancode::agent::LoopBoundaryRecorder* boundary_recorder,
+                                                           const lubancode::api::ReasoningConfig& reasoning) {
     // 只喂首问(实测问题 7):输入不随首轮工具数量增长,也不等首轮回复。
     // 刀口必须在原串上算(600 字节刀口不留下半个汉字的老规矩)。
     constexpr std::size_t kQueryMaxBytes = 600;
@@ -169,9 +170,17 @@ std::expected<std::string, std::string> RefineSessionTitle(lubancode::api::Backe
     // 一份,这里只剩提示拼装与标题清洗;错误只回 message(旧口径)。
     lubancode::agent::SampleRequest sample;
     sample.model = model;
-    // reasoning 关或最低(单子预算):路由带档位就按配的来,没带就压到 low,
-    // 不为十几个 token 烧思考。
-    sample.reasoning_effort = reasoning_effort.empty() ? std::string("low") : reasoning_effort;
+    // 标题只给 24 token 输出上限:路由未显式指定 effort 时直接走
+    // disable_thinking=true(剥离内置与 provider extra_body 的思考参数),
+    // 既避免思考块把 24 token 吃光吐空标题,也不会在 Claude 5.5 等强制
+    // adaptive 模型上误发 legacy budget_tokens;路由显式配了档位则连同模型
+    // reasoning 档案按目标 wire 方言原样发送。
+    if (reasoning_effort.empty()) {
+        sample.disable_thinking = true;
+    } else {
+        sample.reasoning_effort = reasoning_effort;
+        sample.reasoning = reasoning;
+    }
     sample.system = "给下面这条用户请求起一个会话标题。要求:中文不超过 16 个字(英文不超过 8 个词),"
                     "写任务的实际主题,不要写处置动作。若请求含文件路径,优先从文件名判断主题;"
                     "忽略提交、commit、继续、帮我处理、看看图片这类尾随指令。"

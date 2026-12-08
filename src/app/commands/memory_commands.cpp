@@ -929,6 +929,7 @@ TurnMemoryDispatch ExtractTurnMemory(const SessionTailContext& ctx, const std::s
     inputs.backend = std::move(detached.backend);
     inputs.model = std::move(detached.route.model);
     inputs.effort = std::move(detached.route.effort);
+    inputs.reasoning = std::move(detached.reasoning);
     inputs.system_prompt = system_prompt;   // 前台拼好的冻结快照
     inputs.transcript = turn_transcript;    // 同上:迟到不串新轮的材料边界
     inputs.task_type = task_type;

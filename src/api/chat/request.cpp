@@ -264,7 +264,10 @@ nlohmann::json BuildRequestJson(const Request& request, const nlohmann::json& ex
                 // 别的模板参数得整份写,同 stream_options 的待遇)。
                 body["chat_template_kwargs"] = json{{"enable_thinking", !off}};
             } else {
-                body["thinking"] = json{{"type", off ? dialect.toggle_off : dialect.toggle_on}};
+                const std::string& chosen = off ? dialect.toggle_off : dialect.toggle_on;
+                if (chosen != "omit") {
+                    body["thinking"] = json{{"type", chosen}};
+                }
             }
         } else if (dialect.empty() && request.reasoning.supports_toggle) {
             body["thinking"] = json{{"type", off ? "disabled" : "enabled"}};

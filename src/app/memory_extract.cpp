@@ -596,7 +596,8 @@ std::expected<MemoryExtraction, ExtractionError> RunMemoryExtraction(api::Backen
                                                                  const std::string& reasoning_effort,
                                                                  agent::BackgroundCallAccounting* accounting,
                                                                  agent::LoopBoundaryRecorder* boundary_recorder,
-                                                                 const std::atomic<bool>* cancel) {
+                                                                 const std::atomic<bool>* cancel,
+                                                                 const api::ReasoningConfig& reasoning) {
     // 采样走 SampleModel 原语(批一·病四):攒流/usage/兜错/看门狗的路只有
     // 一份,这里只剩提示拼装与解析。两条入口(RunMemoryExtraction 与
     // ModelRouterService::Sample 链)共用 FinishMemoryExtraction 收口——
@@ -605,6 +606,7 @@ std::expected<MemoryExtraction, ExtractionError> RunMemoryExtraction(api::Backen
     sample.model = model;
     sample.system = system_prompt;
     sample.reasoning_effort = reasoning_effort;
+    sample.reasoning = reasoning;
     sample.output_schema = MemoryExtractionOutputSchema();
     api::Message message;
     message.role = api::Role::User;
