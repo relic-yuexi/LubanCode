@@ -832,7 +832,8 @@ tools::Tool::Result CompleteToolCall(ToolCallFrame& frame, tools::Tool::Result r
 // 阶段一合成 is_error 结果回喂。未知工具/未挂载工具不检——原路的指路文案
 // 更贴切;已判坏 JSON 的不再叠检。
 void PrecheckModelToolCall(tools::ToolRegistry& registry,
-                           const std::function<bool(const tools::Tool&)>& tool_filter, api::ToolUseBlock& call) {
+                           const std::function<bool(const tools::Tool&)>& tool_filter, api::ToolUseBlock& call,
+                           bool emit_log = true) {
     if (!call.input_error.empty()) {
         return;
     }
@@ -840,7 +841,14 @@ void PrecheckModelToolCall(tools::ToolRegistry& registry,
     if (tool == nullptr || (tool_filter && !tool_filter(*tool))) {
         return;
     }
-    const tools::ModelInputPrecheck precheck = tools::PrecheckModelToolInput(call.input, tool->input_schema());
+    const tools::ModelInputPrecheck precheck =
+        tools::PrecheckModelToolInput(call.input, tool->input_schema(), call.name);
+    if (emit_log) {
+        for (const std::string& entry : precheck.alias_logs) {
+            platform::LogSink::Instance().Info(
+                "loop", "[tool-input-alias] " + entry + (call.id.empty() ? std::string() : " call_id=" + call.id));
+        }
+    }
     if (precheck.error.has_value()) {
         call.input_error = "工具 " + call.name + " 的入参未通过 schema 预检,本次未执行: " + *precheck.error +
                            "\n请对照该工具的 input_schema 补齐/修正参数后重新调用。";
@@ -2319,7 +2327,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                                     // 入参兜底:schema 浅检不过的不提前派发,留到批次
                                     // 收口按 inline 合成 is_error 结果(与收口时同一检)。
                                     api::ToolUseBlock done = completed;
-                                    PrecheckModelToolCall(registry_, tool_filter_, done);
+                                    PrecheckModelToolCall(registry_, tool_filter_, done, /*emit_log=*/false);
                                     if (!done.input_error.empty()) {
                                         break;
                                     }
