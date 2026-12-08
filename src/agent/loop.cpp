@@ -2654,10 +2654,14 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             wiring.on_post_step_hook(report);
         }
 
-        // 防御:stop_reason 说的是 end_turn(或者干脆是空的——终止帧丢了),
-        // 消息里却攒出了 tool_use 块。信块不信帧:照 tool_use 处理,把工具跑了、
-        // 结果成对喂回去。不然历史里就留下一条没有 tool_result 配对的 tool_use,
-        // 下一轮请求直接被 API 以 400 拒掉。
+        // 防御(双向"信块不信帧"):
+        //   1) stop_reason 说的是 end_turn(或空——终止帧丢了),消息里却攒出了
+        //      tool_use 块:照 tool_use 处理,把工具跑了、结果成对喂回去,避免历史
+        //      留下无 tool_result 配对的 tool_use;
+        //   2) stop_reason 说的是 tool_use,消息里却一枚可执行 ToolUseBlock 都没有:
+        //      绝不能进入空批次工具循环再 continue 发下一轮请求,否则会话末尾停在
+        //      assistant 消息上,不支持 assistant prefill 的模型(如 Claude 4.6+/5.5)
+        //      会直接以 HTTP 400 拒绝请求。
         const api::Message& last_assistant = context_.durable_history().back();
         bool has_tool_use = false;
         for (const auto& block : last_assistant.content) {
@@ -2667,7 +2671,12 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             }
         }
 
-        if (stop_reason != "tool_use" && !has_tool_use) {
+        if (!has_tool_use) {
+            if (stop_reason == "tool_use") {
+                platform::LogSink::Instance().Warn(
+                    "loop",
+                    "stop_reason=tool_use 但响应不含可执行 tool_use 块;按无工具收口,不续发 assistant 尾消息");
+            }
             // 输出预算耗尽且正文为空(本地兼容端实测过的现场:reasoning 吃光
             // max_tokens,finish_reason=length,一个正文字都没有)。规格根因四:
             // max_tokens 是独立状态,先给一次受控续跑——只有思考、没有正文和
@@ -3063,6 +3072,11 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         if (tool_result_message.content.empty()) {
             if (wiring.tool_batch_gate != nullptr) {
                 wiring.tool_batch_gate->PumpBatchBoundary();
+            }
+            if (batch_calls.empty()) {
+                RunOutcome outcome{false, false, false, stop_reason, steps_used};
+                outcome.output_budget = budget_report;
+                return outcome;
             }
             continue;  // 下一步循环:不带空消息发请求
         }

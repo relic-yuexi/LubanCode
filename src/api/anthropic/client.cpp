@@ -41,9 +41,9 @@ json ContentBlockToJson(const ContentBlock& block) {
                             {"source", json{{"type", "base64"}, {"media_type", b.media_type}, {"data", b.data}}}};
             } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
                 json j{{"type", "tool_use"}, {"id", b.id}, {"name", b.name}, {"input", b.input}};
-                // PTC 的调用方标识(动态工具 P3·§7.2):wire 给过的照原样带回,
-                // 没给不造字段。
-                if (!b.caller.empty()) {
+                // PTC 的调用方标识(动态工具 P3·§7.2):wire 给过非缺省 caller 的照原样带回,
+                // 没给或缺省 {"type":"direct"} 不造字段。
+                if (HasReplayableToolCaller(b.caller)) {
                     j["caller"] = b.caller;
                 }
                 return j;

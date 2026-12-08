@@ -767,3 +767,58 @@ TEST_CASE("C2 负数字段: 记异常不吞帧") {
     CHECK(done->cache_read_reported);            // 字段在场
     CHECK_FALSE(done->usage_anomaly.empty());    // 负数点名
 }
+
+TEST_CASE("tool_use.caller 兼容对象与 null: direct 缺省归一,PTC 对象无损保留,不吞 tool_use 帧") {
+    // Claude 4.5+/5.5 官方流在普通模型直呼的 content_block_start 上恒带
+    // "caller":{"type":"direct"}——此前按字符串读会抛 type_error 静默吞掉整枚
+    // ToolUseStart,导致消息只剩文本而 stop_reason=tool_use。
+    anthropic::EventParser parser;
+    MessageAssembler assembler;
+    const auto events = FeedAll(parser, {
+        R"({"type":"message_start","message":{"id":"msg_01","model":"claude-opus-5-5","content":[]}})",
+        R"({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}})",
+        R"({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}})",
+        R"({"type":"content_block_stop","index":0})",
+        R"({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})",
+        R"({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"先读规范。"}})",
+        R"({"type":"content_block_stop","index":1})",
+        R"({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_01Direct","name":"read_file","input":{},"caller":{"type":"direct"}}})",
+        R"({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"spec.md\"}"}})",
+        R"({"type":"content_block_stop","index":2})",
+        R"({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":100,"output_tokens":40}})",
+    });
+    for (const auto& ev : events) {
+        assembler.Feed(ev);
+    }
+    const Message built = assembler.BuildMessage();
+    REQUIRE(built.content.size() == 3);
+    REQUIRE(std::holds_alternative<ToolUseBlock>(built.content[2]));
+    const auto& direct_call = std::get<ToolUseBlock>(built.content[2]);
+    CHECK(direct_call.id == "toolu_01Direct");
+    CHECK(direct_call.name == "read_file");
+    CHECK(direct_call.input == nlohmann::json{{"path", "spec.md"}});
+    CHECK(direct_call.caller.is_null());
+    CHECK(assembler.stop_reason() == "tool_use");
+
+    // PTC 结构化 caller 对象原样保留;caller:null 同样不抛不吞帧。
+    const auto ptc = parse_event(Frame(
+        R"({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_ptc","name":"query","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srvtoolu_99"}}})"));
+    REQUIRE(ptc.has_value());
+    REQUIRE(std::holds_alternative<ToolUseStart>(*ptc));
+    CHECK(std::get<ToolUseStart>(*ptc).caller ==
+          nlohmann::json{{"type", "code_execution_20250825"}, {"tool_id", "srvtoolu_99"}});
+
+    const auto null_caller = parse_event(Frame(
+        R"({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_null","name":"query","input":{},"caller":null}})"));
+    REQUIRE(null_caller.has_value());
+    REQUIRE(std::holds_alternative<ToolUseStart>(*null_caller));
+    CHECK(std::get<ToolUseStart>(*null_caller).caller.is_null());
+
+    // error 帧里 code:null 回退到 type,不因 null 抛 type_error 吞掉错误事件。
+    const auto err = parse_event(Frame(
+        R"({"type":"error","error":{"type":"invalid_request_error","code":null,"message":"bad request"}})"));
+    REQUIRE(err.has_value());
+    REQUIRE(std::holds_alternative<StreamError>(*err));
+    CHECK(std::get<StreamError>(*err).code == "invalid_request_error");
+    CHECK(std::get<StreamError>(*err).message == "bad request");
+}

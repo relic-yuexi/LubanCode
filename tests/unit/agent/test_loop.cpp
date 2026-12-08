@@ -2945,3 +2945,33 @@ TEST_CASE("T12-D: provider 输入超窗发 SendOverflow 压力,原请求不重�
     // 分账面:别的 Api 稳定码不冒充超窗(overloaded 一类走恢复环自己的路)。
     CHECK_FALSE(api::IsInputContextOverflowCode("server_error"));
 }
+
+TEST_CASE("stop_reason=tool_use 但无 ToolUseBlock 时按无工具收口,不续发 assistant prefill 请求") {
+    // 回归钉:当服务端/网关返回 stop_reason=tool_use 却未携带任何可执行 ToolUseBlock 时,
+    // loop 必须在当前步收口返回,绝不能进入空批次工具循环后 continue 发出以 assistant
+    // 消息收尾的第二轮请求(Claude 4.6+/5.5 会以 HTTP 400 assistant message prefill 拒绝)。
+    FakeBackend backend;
+    backend.scripts = {
+        std::vector<api::StreamEvent>{
+            api::MessageStart{"msg_01", "claude-opus-5-5"},
+            api::ThinkingDelta{"", "sig_01"},
+            api::ContentBlockDone{0},
+            api::TextDelta{"先读规范第 6.3 节和成稿源文件。"},
+            api::ContentBlockDone{1},
+            api::MessageDone{"tool_use", api::Usage{100, 30}},
+        },
+        TextOnlyScript("不该走到第二轮请求"),
+    };
+    tools::ToolRegistry registry;
+    agent::Agent loop(backend, registry,
+                      agent::AgentProfile{.request{.model = "claude-opus-5-5"},
+                                          .runtime{.context_window_tokens = 128000},
+                                          .system_prompt = "sys"});
+
+    const auto outcome = loop.Run("请核对规范", agent::TurnWiring{});
+    REQUIRE_MESSAGE(outcome.has_value(), outcome.error());
+    CHECK(outcome->steps_used == 1);
+    CHECK(outcome->stop_reason == "tool_use");
+    REQUIRE(backend.captured_requests.size() == 1);
+    CHECK(backend.captured_requests.front().messages.back().role == api::Role::User);
+}

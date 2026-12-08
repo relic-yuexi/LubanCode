@@ -12,6 +12,16 @@ namespace {
 
 using nlohmann::json;
 
+// 读可选字符串字段:缺席或显式 null 回 fallback;在场且非字符串(数字/数组/对象)
+// 仍由 get<std::string>() 抛 type_error,维持"字段类型错按坏帧跳过"合同。
+std::string NullableStringOr(const json& obj, const char* key, std::string_view fallback = {}) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) {
+        return std::string(fallback);
+    }
+    return it->get<std::string>();
+}
+
 // 从 usage 对象读一枚整数字段(缓存用量按 Wire 归一单 C4 的判型规矩):
 //   缺席     -> nullopt,不置 seen——"没报"与"报零"从这里分家;
 //   在场合法 -> 取值并置 seen(显式零一样置);
@@ -101,11 +111,20 @@ std::optional<StreamEvent> HandleContentBlockStart(const json& data, bool parse_
     }
     ToolUseStart event;
     event.index = data.value("index", 0);
-    event.id = it->value("id", "");
-    event.name = it->value("name", "");
-    // PTC 的调用方标识(§7.2 "对应 id / caller / error"):wire 给了就带上,
-    // 没给是空串——绝大多数请求都没有。
-    event.caller = it->value("caller", "");
+    event.id = NullableStringOr(*it, "id");
+    event.name = NullableStringOr(*it, "name");
+    // PTC 的调用方标识(§7.2):官方 Messages 流式响应在普通直呼上也会返回
+    // 对象 {"type":"direct"}(沙箱调用为 {"type":"code_execution_*","tool_id":...},
+    // 部分兼容端为 null 或缺席)。不能用 it->value("caller", ""),否则遇到对象/null
+    // 会抛 json::type_error 导致整帧 content_block_start 被当坏帧静默吞掉。
+    if (const auto caller_it = it->find("caller"); caller_it != it->end() && !caller_it->is_null()) {
+        if (!caller_it->is_object() && !caller_it->is_string()) {
+            (void)caller_it->get<std::string>();  // 非法类型按坏帧跳过
+        }
+        if (HasReplayableToolCaller(*caller_it)) {
+            event.caller = *caller_it;
+        }
+    }
     return event;
 }
 
@@ -154,7 +173,7 @@ std::optional<StreamEvent> HandleMessageDelta(const json& data) {
     // 合并(开头快照 + 后续覆盖)是有状态 EventParser::Consume 的活。
     MessageDone event;
     if (auto it = data.find("delta"); it != data.end() && it->is_object()) {
-        event.stop_reason = it->value("stop_reason", "");
+        event.stop_reason = NullableStringOr(*it, "stop_reason");
     }
     if (auto it = data.find("usage"); it != data.end() && it->is_object()) {
         // 帧里真有 usage 对象才算 provider 明报(Token 账本单 A0):明报全零
@@ -184,8 +203,11 @@ std::optional<StreamEvent> HandleMessageDelta(const json& data) {
 std::optional<StreamEvent> HandleError(const json& data) {
     StreamError event;
     if (auto it = data.find("error"); it != data.end() && it->is_object()) {
-        event.message = it->value("message", "未知错误");
-        event.code = it->value("code", it->value("type", std::string()));
+        event.message = NullableStringOr(*it, "message", "未知错误");
+        event.code = NullableStringOr(*it, "code");
+        if (event.code.empty()) {
+            event.code = NullableStringOr(*it, "type");
+        }
     } else {
         event.message = "未知错误";
     }

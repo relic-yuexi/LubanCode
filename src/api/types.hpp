@@ -63,16 +63,45 @@ struct ModelImageBlock {
     std::string sha256;     // 解码后正文的 sha256
 };
 
+// 判断 tool_use.caller 是否携带需要随历史回放的非默认调用方信息。
+// Anthropic Messages 流式响应对普通模型直呼也会返回 {"type":"direct"}
+// (或 null/空串):这是协议缺省值,回放进 messages 时省略该字段,
+// 既与官方历史格式一致,也避免未开启实验 beta 的兼容网关因
+// "tool_use.caller: Extra inputs are not permitted" 报 HTTP 400。
+// 非 direct 的结构化或字符串标识(如 Programmatic Tool Calling 的
+// {"type":"code_execution_20250825","tool_id":"srvtoolu_..."})原样保留。
+inline bool HasReplayableToolCaller(const nlohmann::json& caller) {
+    if (caller.is_null()) {
+        return false;
+    }
+    if (caller.is_string()) {
+        const auto& s = caller.get_ref<const std::string&>();
+        return !s.empty() && s != "direct";
+    }
+    if (caller.is_object()) {
+        if (caller.empty()) {
+            return false;
+        }
+        const auto type_it = caller.find("type");
+        if (caller.size() == 1 && type_it != caller.end() && type_it->is_string() &&
+            type_it->get_ref<const std::string&>() == "direct") {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 // 模型发起的一次工具调用请求。
 struct ToolUseBlock {
     std::string id;
     std::string name;
     nlohmann::json input;  // 工具入参,一个 JSON 对象
-    // 调用方标识(动态工具 P3·§7.2):Anthropic 的 programmatic tool calling
-    // 会在 tool_use 块上带 caller(如 "code_execution_20260120"),标记这枚
-    // 调用发自服务端沙箱而非模型直呼。中立层只保存不解释;空 = wire 没给
-    //(绝大多数请求都没有),四家 wire 里只有 anthropic 会填。
-    std::string caller;
+    // 调用方标识(动态工具 P3·§7.2):Anthropic 会在 tool_use 块上带 caller
+    // 对象(普通直呼为 {"type":"direct"},PTC 沙箱调用如
+    // {"type":"code_execution_20250825","tool_id":"srvtoolu_..."};兼容旧单测字符串)。
+    // 中立层只保存非缺省值、不解释;null = wire 没给或为缺省 direct。
+    nlohmann::json caller = nullptr;
     // provider 在调用上标的 async 位(异步工具单 §2/§3:OpenAI Async tool
     // calling 的回包 function_call 携带 async)。中立层只保存不解释——它
     // 是"这枚调用按原生异步协议欠账"的证据,wireCallRef.async 由账面侧
@@ -495,7 +524,7 @@ struct ToolUseStart {
     int index = 0;
     std::string id;
     std::string name;
-    std::string caller;  // PTC 的调用方标识(anthropic wire 才有,空 = 没给)
+    nlohmann::json caller = nullptr;  // PTC 的调用方标识(anthropic wire 才有,null = 没给或缺省 direct)
     // provider 标的 async 位(responses 的 async tool calling;异步工具单
     // §3)。assembler 原样带进 ToolUseBlock.async_call,中立层不解释。
     bool async_call = false;

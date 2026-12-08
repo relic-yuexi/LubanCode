@@ -401,6 +401,11 @@ TEST_CASE("收场报告与未送达标注:打断后结果带标注;报告列原�
 
     // 收场报告(会话退出/清场那路):第二只任务上另排一条,报告把两只任务
     // 的未送达消息按任务各列一行、报过即清;随后取消收尾,不让线程挂着。
+    {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->started = false;
+        gate->release = false;
+    }
     agent_tool.execute(nlohmann::json{{"title", "测试任务"}, {"prompt", "再来一只"}, {"run_in_background", true}});
     WaitStarted(gate);
     CHECK(agent_tool.SendTaskMessage(2, "也来不及") == tools::TaskMessageStatus::Queued);
