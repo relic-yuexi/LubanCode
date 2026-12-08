@@ -317,6 +317,8 @@ private:
     // -Wunused-private-field(rapid_text_run_ 非平凡,构造/析构即"使用",不报)。
     std::size_t rapid_char_count_ = 0;
     std::uint64_t last_text_tick_ = 0;
+    std::wstring recent_paste_prefix_;
+    std::uint64_t last_paste_tick_ = 0;
 #endif
 };
 
