@@ -14,6 +14,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -352,4 +353,159 @@ TEST_CASE("整合 3:子代理运行中 ESC——父子各自收口,无 missing_f
         CHECK(note.find("dangling") == std::string::npos);
     }
     CHECK(w.main_bridge->unowned_trace_notes().empty());
+}
+
+TEST_CASE("整合 4:v3 单轮子代理超触发线自动走 CompactV3 闭合旧步压缩,落 compact.applied 与 CompactCheckpoint") {
+    class BigPayloadTool : public tools::Tool {
+    public:
+        std::string name() const override { return "inspect_chunk"; }
+        std::string description() const override { return "return a large unique payload"; }
+        nlohmann::json input_schema() const override {
+            return nlohmann::json{{"type", "object"},
+                                  {"properties", {{"id", {{"type", "string"}}}}}};
+        }
+        Result execute(const nlohmann::json& input) override {
+            const std::string id = input.value("id", std::string("x"));
+            // 27000 bytes (~6750 tokens): below 32 KiB v3 preview cap and
+            // below 25% hard-trim cap of a 32000-token window (8000 tokens);
+            // 3 calls (~20250 tokens) cross 60% Gate B (19200).
+            return {"chunk-" + id + ":" + std::string(27000, 'a' + static_cast<char>((++calls_) % 20)),
+                    false};
+        }
+
+    private:
+        int calls_ = 0;
+    };
+
+    class CompactingSubagentBackend : public api::Backend {
+    public:
+        int compact_calls = 0;
+        int main_calls = 0;
+        std::vector<std::size_t> main_request_message_counts;
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request, const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* /*cancel*/ = nullptr) override {
+            // CompactV3 采样显式置 disable_thinking=true 且不含工具表。
+            if (request.disable_thinking && request.tools.empty()) {
+                ++compact_calls;
+                nlohmann::json executed_actions = nlohmann::json::array();
+                if (!request.messages.empty() && !request.messages[0].content.empty()) {
+                    if (const auto* text = std::get_if<api::TextBlock>(&request.messages[0].content[0])) {
+                        const std::string marker = "证据引用：\n";
+                        const std::size_t pos = text->text.rfind(marker);
+                        if (pos != std::string::npos) {
+                            const auto parsed = nlohmann::json::parse(
+                                text->text.substr(pos + marker.size()), nullptr, /*allow_exceptions=*/false);
+                            if (!parsed.is_discarded() && parsed.is_array()) {
+                                executed_actions = parsed;
+                            }
+                        }
+                    }
+                }
+                nlohmann::json manifest{
+                    {"goal", "完成仓库排查"},
+                    {"constraints", nlohmann::json::array()},
+                    {"open_items", nlohmann::json::array({"继续汇总最终结论"})},
+                    {"next_action", "输出最终结论"}};
+                if (!executed_actions.empty()) {
+                    manifest["executed_actions"] = std::move(executed_actions);
+                }
+                const std::string summary =
+                    "# 交接摘要\n已完成前序分段扫描并保留所有工具执行证据，准备收敛最终结论。\n"
+                    "```json\n" +
+                    manifest.dump() + "\n```\n";
+                on_event(api::MessageStart{"msg-compact", request.model});
+                on_event(api::TextDelta{summary});
+                on_event(api::ContentBlockDone{0});
+                api::Usage usage;
+                usage.input_tokens = 1200;
+                usage.output_tokens = 120;
+                on_event(api::MessageDone{"end_turn", usage});
+                return {};
+            }
+
+            ++main_calls;
+            main_request_message_counts.push_back(request.messages.size());
+            if (main_calls <= 3) {
+                const std::string id = "toolu_sub_" + std::to_string(main_calls);
+                const std::string args = "{\"id\":\"" + std::to_string(main_calls) + "\"}";
+                on_event(api::MessageStart{"msg-sub-" + std::to_string(main_calls), request.model});
+                on_event(api::ToolUseStart{0, id, "inspect_chunk"});
+                on_event(api::ToolUseInputDelta{0, args});
+                on_event(api::ContentBlockDone{0});
+                on_event(api::MessageDone{"tool_use", api::Usage{}});
+                return {};
+            }
+            on_event(api::MessageStart{"msg-sub-final", request.model});
+            on_event(api::TextDelta{"子代理压缩后完成任务"});
+            on_event(api::ContentBlockDone{0});
+            on_event(api::MessageDone{"end_turn", api::Usage{}});
+            return {};
+        }
+    };
+
+    CompactingSubagentBackend backend;
+    tools::ToolRegistry sub_registry;
+    sub_registry.Register(std::make_unique<BigPayloadTool>());
+    Wiring w("lubancode-traj-int-subagent-v3-compact", backend, sub_registry);
+    agent::AgentProfile sub_profile;
+    sub_profile.provider = "demo";
+    sub_profile.prompt_sections.wire = "responses";
+    sub_profile.request.model = "sub-model";
+    w.tool->SetAgentProfile(std::move(sub_profile));
+    w.tool->SetContextWindowTokens(32000);
+
+    const tools::Tool::Result result = w.Execute("连续扫描三段并汇总结果");
+    REQUIRE_FALSE(result.is_error);
+    CHECK(result.content.find("子代理压缩后完成任务") != std::string::npos);
+    CHECK(backend.compact_calls >= 1);
+    REQUIRE(backend.main_calls == 4);
+
+    // 压缩后下一次请求的消息条数须少于未压缩时的 7 条(prompt + 3 轮 tool pair)。
+    CHECK(backend.main_request_message_counts.back() < 7);
+
+    // TaskLedger 记有 CompactCheckpoint 检查点。
+    const auto summaries = w.tool->TaskSummaries();
+    REQUIRE(summaries.size() == 1);
+    const auto task_events = w.tool->TaskEvents(summaries[0].id);
+    bool saw_checkpoint = false;
+    for (const auto& event : task_events) {
+        if (event.kind == tools::AgentTaskEventKind::CompactCheckpoint && !event.text.empty()) {
+            saw_checkpoint = true;
+        }
+    }
+    CHECK(saw_checkpoint);
+
+    agent::ToolTraceEvent finished =
+        AgentCallEvent(agent::ToolTraceEventKind::ExecutionFinished, "toolu-parent");
+    w.FinishParentTurn(/*ok=*/true, /*cancelled=*/false, finished, /*result_is_error=*/false,
+                       result.content);
+
+    // 子账 v3 JSONL 整卷验得过,且落有带 stepScope 的 compact.applied。
+    const auto sub_paths = SubagentAccountPaths(*w.ledger);
+    REQUIRE(sub_paths.size() == 1);
+    CHECK(lubancode::trajectory::v3::VerifyV3File(sub_paths[0]).ok);
+    bool saw_compact_applied = false;
+    bool saw_step_scope = false;
+    {
+        std::ifstream in(sub_paths[0], std::ios::binary);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            const auto row = nlohmann::json::parse(line, nullptr, false);
+            if (row.is_discarded() || row.value("type", std::string()) != "event") continue;
+            if (row.value("kind", std::string()) == "compact.applied") {
+                saw_compact_applied = true;
+                const auto& scope = row["payload"]["stepScope"];
+                if (scope.is_object() && scope.contains("stepIds") && scope["stepIds"].is_array() &&
+                    !scope["stepIds"].empty()) {
+                    saw_step_scope = true;
+                }
+            }
+        }
+    }
+    CHECK(saw_compact_applied);
+    CHECK(saw_step_scope);
 }

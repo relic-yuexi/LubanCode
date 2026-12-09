@@ -325,6 +325,11 @@ TEST_CASE("标题清洗:剥围栏/引号、压空白、按码点限长") {
     // 中文按码点截断:5 个字限 3,绝不在多字节中腰劈开。
     const std::string truncated = SanitizeTitle("一二三四五", 3);
     CHECK(truncated == "一二三");
+    // 剥离 ANSI 转义序列(含截断残留 CSI、OSC)与控制字符,不让思考渲染色码污染标题。
+    CHECK(SanitizeTitle("\x1b[2;3m💭 Thinking \x1b[0m \x1b[2") == "💭 Thinking");
+    CHECK(SanitizeTitle("\x1b[2;3m修登录超时\x1b[0m") == "修登录超时");
+    CHECK(SanitizeTitle("\x1b]0;term-title\x07真正标题") == "真正标题");
+    CHECK(SanitizeTitle(std::string("控制\x01\x02字符\x7f标题")) == "控制字符标题");
 }
 
 TEST_CASE("标题精炼:只喂首问,600 字节刀口不留下半个汉字") {

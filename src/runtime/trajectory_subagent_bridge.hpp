@@ -6,11 +6,38 @@
 // 窄工厂),不在此件。
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 #include "runtime/trajectory_turn_bridge.hpp"
 
 namespace lubancode::runtime {
+
+// 子代理 v3 mid-turn 压缩请求/结果:经虚接口下沉到 lubancode_runtime 实现,
+// 保持 engine -> runtime 零反向静态符号依赖(GCC 单遍链接纪律)。
+struct SubagentCompactRequest {
+    api::Backend* backend = nullptr;
+    std::string model;
+    std::string provider;
+    std::string wire;
+    std::string prompts_dir;
+    std::size_t window_tokens = 0;
+    std::size_t output_reserve_tokens = 0;
+    std::string reason = "pre_send_overflow";
+};
+
+struct SubagentCompactOutcome {
+    bool supported = false;  // false = v2/无 v3 写者,调用方走旧路
+    bool applied = false;
+    std::vector<api::Message> new_history;
+    std::string archive_text;
+    std::string terminal_kind;
+    std::string reason;
+    std::uint64_t tokens_before = 0;
+    std::uint64_t tokens_after = 0;
+};
 
 // ---------------------------------------------------------------------------
 // 子代理轨迹桥:AgentTool 派工时申请,子 loop 的边界与工具事件落子账
@@ -25,6 +52,13 @@ public:
     // 取用:每只子代理一个固定分组,不与主会话或兄弟共用。
     virtual const std::string& session_id() const { return run_id(); }
     virtual TrajectoryTurnBridge& turn_bridge() = 0;
+    // v3 子账压缩:开启 allow_closed_step_compaction 压当前单轮的闭合旧步,
+    // 提交 compact.applied 后重读链投影返回新 history(账实同步)。v2 桥返回
+    // supported=false。
+    virtual SubagentCompactOutcome CompactV3(const SubagentCompactRequest& request) {
+        (void)request;
+        return {};
+    }
     // 收口:run terminal + 关柄(§8.3 journal_sha256)。返回子账终态事件
     // 的 event_hash(父账 finished 边界引用它);账已坏给空串,父账如实
     // 标注。

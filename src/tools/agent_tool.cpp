@@ -314,6 +314,53 @@ public:
         return detached_.backend->send_stream(patched, on_event, cancel);
     }
 
+    // HC-08 五口窄转发:后台子代理通过本壳访问独立 client,补齐五口保证
+    // adapter_budget、PlanToolBatchBudget、WireMessageMap 与 extra_body
+    // 输出上限覆盖与主会话同口径生效。
+    std::string SerializeForDiagnostics(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::SerializeForDiagnostics(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->SerializeForDiagnostics(patched);
+    }
+
+    api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::PrepareWireRequest(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->PrepareWireRequest(patched);
+    }
+
+    std::optional<api::WireMessageMap> BuildWireMessageMap(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::BuildWireMessageMap(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->BuildWireMessageMap(patched);
+    }
+
+    EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::GetEffectiveOutputLimit(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->GetEffectiveOutputLimit(patched);
+    }
+
+    void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+        if (detached_.backend == nullptr) {
+            Backend::ForceMaxOutputTokensOverride(request, tokens);
+            return;
+        }
+        detached_.backend->ForceMaxOutputTokensOverride(request, tokens);
+    }
+
 private:
     DetachedAgentBackend& detached_;
 };
@@ -782,6 +829,28 @@ public:
             ledger_.RecordRequestOutcome(task_, false, api::ReasonCodeOfError(error));
         }
         return result;
+    }
+
+    // HC-08 五口窄转发:与 SpinnerBackend / RebuildableBackend 同口径,不让
+    // 诊断追踪壳吞掉叶 client 的序列化、映射与输出上限覆盖能力。
+    std::string SerializeForDiagnostics(const api::Request& request) const override {
+        return inner_.SerializeForDiagnostics(request);
+    }
+
+    api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+        return inner_.PrepareWireRequest(request);
+    }
+
+    std::optional<api::WireMessageMap> BuildWireMessageMap(const api::Request& request) const override {
+        return inner_.BuildWireMessageMap(request);
+    }
+
+    EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request& request) const override {
+        return inner_.GetEffectiveOutputLimit(request);
+    }
+
+    void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+        inner_.ForceMaxOutputTokensOverride(request, tokens);
     }
 
 private:
@@ -2186,6 +2255,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
     if (task_agent_profile.request.model.empty()) {
         task_agent_profile.request.model = task_model;
     }
+    const std::string effective_model = task_agent_profile.request.model;
     // 工具可见性(病十三的方向):谓词与拒绝文案写进皮。Explore 的只读
     // 白名单是角色限制;自定义 Agent 的 tools.allow/deny 同是角色限制
     //(P2-1:library-reviewer 只给 read_file/search,写工具确实看不见)——
@@ -2249,6 +2319,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
             return key;
         };
     }
+    const std::string sub_wire_name = task_agent_profile.prompt_sections.wire;
     agent::Agent sub_agent(loop_backend, effective_registry, std::move(task_agent_profile));
     // 子代理的项目记忆召回(存储 v2 P0-3 §6.2):派工当刻检索一次,整段
     // 冻结下发——子代理不自动扫整库;child_run_id 进快照事件的
@@ -2260,50 +2331,183 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
     }
     // 接线(批四·病十二):压力钩与收件口整份进 AgentWiring。
     agent::AgentWiring sub_wiring;
-    if (state->context_window_tokens > 0) {
-        // §2.2 滞回旗(compact 切分劈开工具原子组单):map 防线拒收过一次,
-        // 本任务不再自动重试 map 路——形状判定是确定性的,重试只会原样再拒
-        // (主会话由 CompactHysteresis.map_path_held 管,子代理没有那只活账,
-        // 这里就地立一只)。
-        auto map_hold = std::make_shared<bool>(false);
-        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, &task_model, task, map_hold](
-                                             const agent::ContextPressure& pressure) {
-            if (pressure.phase != agent::ContextPressure::Phase::PreRequest || !pressure.projected_overflow) {
-                return;  // AfterHardTrim/PreflightExceeded 是纯通报:前者安全网丢的东西压缩救不回,
-                         // 后者是最终闸的三项账(§4.4 可观测事件),这里不动作。
-            }
-            if (*map_hold) {
-                return;  // 防线拒收后的滞回:不再立刻重试 map 路
-            }
-            agent::CompactOptions options;  // 子代理没有守恒待办,双账只做结构校验
-            // 与主会话同一条双账路(四分区单·阶段 2-4):turn 分区 map +
-            // final reduce 出 UserContract/WorkState,新历史 [双账][热区原文]。
-            if (const auto compacted = agent::CompactTurnPartitioned(
-                    backend, task_model, sub_agent.History(), options,
-                    sub_agent.context().structural_options());
-                compacted.has_value()) {
-                sub_agent.ReplaceHistory(compacted->new_history);
-                if (task != nullptr) {
-                    // 消息账记一枚压缩检查点:查看态里看得到"前情进存档"的
-                    // 边界,不是只剩最终一句。
-                    std::string archive_text;
-                    for (const auto& block : compacted->archive.content) {
-                        if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
-                            archive_text += text_block->text;
-                        }
-                    }
-                    std::lock_guard<std::mutex> lock(state->coordinator->ledger().mutex);
-                    AgentTaskEvent event;
-                    event.kind = AgentTaskEventKind::CompactCheckpoint;
-                    event.text = std::move(archive_text);
-                    state->coordinator->ledger().AppendEventLocked(task, std::move(event));
+    const std::size_t sub_window_tokens = sub_agent.runtime_profile().context_window_tokens;
+    if (sub_window_tokens > 0) {
+        struct SubagentCompactState {
+            bool map_hold = false;
+            bool hysteresis_armed = false;
+            std::size_t last_post_tokens = 0;
+        };
+        auto compact_state = std::make_shared<SubagentCompactState>();
+        runtime::TrajectorySubagentBridge* trajectory_raw = trajectory.get();
+        std::size_t sub_output_reserve = 0;
+        if (sub_agent.runtime_profile().max_output_tokens.has_value() &&
+            *sub_agent.runtime_profile().max_output_tokens > 0) {
+            sub_output_reserve = static_cast<std::size_t>(*sub_agent.runtime_profile().max_output_tokens);
+            if (sub_agent.runtime_profile().max_output_tokens_source != agent::OutputBudgetSource::ConfigFile) {
+                const std::size_t cap =
+                    static_cast<std::size_t>(agent::MainSessionOutputReserveCap(sub_window_tokens));
+                if (sub_output_reserve > cap) {
+                    sub_output_reserve = cap;
                 }
-            } else if (compacted.error().message.find(agent::kMapDefenseRejectMarker) !=
-                       std::string::npos) {
-                *map_hold = true;  // 防线拒收:本任务自动路不再立刻重试 map 路
             }
-            // 压缩失败:旧历史原样不动,超大工具结果的保命索(token 轴口径)
-            // 仍在,不硬塞。
+        }
+        const std::string sub_provider = sub_agent.provider();
+        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, effective_model, task, compact_state,
+                                          trajectory_raw, sub_window_tokens, sub_output_reserve, sub_provider,
+                                          sub_wire_name](const agent::ContextPressure& pressure) {
+            const bool is_pre_request =
+                pressure.phase == agent::ContextPressure::Phase::PreRequest && pressure.projected_overflow;
+            const bool is_send_overflow =
+                pressure.phase == agent::ContextPressure::Phase::SendOverflow;
+            if (!is_pre_request && !is_send_overflow) {
+                return;  // AfterHardTrim/PreflightExceeded/PreflightDegraded 是纯通报,这里不动作。
+            }
+            const std::size_t current_tokens =
+                pressure.working_view_tokens > 0
+                    ? pressure.working_view_tokens
+                    : agent::EstimateHistoryTokens(sub_agent.History());
+            if (!is_send_overflow && compact_state->hysteresis_armed &&
+                agent::ShouldSkipCompactForHysteresis(compact_state->last_post_tokens, current_tokens)) {
+                return;
+            }
+            const auto record_checkpoint = [&](std::string archive_text) {
+                if (task == nullptr) {
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(state->coordinator->ledger().mutex);
+                AgentTaskEvent event;
+                event.kind = AgentTaskEventKind::CompactCheckpoint;
+                event.text = std::move(archive_text);
+                state->coordinator->ledger().AppendEventLocked(task, std::move(event));
+            };
+
+            // 主路径(v3 子账):走 RunV3Compact + allow_closed_step_compaction,
+            // 解决单轮长工具循环子代理没有冷轮导致旧 CompactTurnPartitioned
+            // 必败的问题,并保持子账 v3 链与内存 history 严格同步。
+            if (trajectory_raw != nullptr) {
+                runtime::SubagentCompactRequest req;
+                req.backend = &backend;
+                req.model = effective_model;
+                req.provider = sub_provider;
+                req.wire = sub_wire_name;
+                req.prompts_dir = state->prompts_dir;
+                req.window_tokens = sub_window_tokens;
+                req.output_reserve_tokens = sub_output_reserve;
+                req.reason = is_send_overflow ? "context_overflow" : "pre_send_overflow";
+                const runtime::SubagentCompactOutcome v3_outcome = trajectory_raw->CompactV3(req);
+                if (v3_outcome.supported) {
+                    if (v3_outcome.applied) {
+                        sub_agent.ReplaceHistory(v3_outcome.new_history);
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = static_cast<std::size_t>(v3_outcome.tokens_after);
+                        compact_state->map_hold = false;
+                        platform::LogSink::Instance().Info(
+                            "agent_tool",
+                            "[subagent-compact] v3 compact 成功: " +
+                                std::to_string(v3_outcome.tokens_before) + " -> " +
+                                std::to_string(v3_outcome.tokens_after) + " tokens (window=" +
+                                std::to_string(sub_window_tokens) + ")");
+                        record_checkpoint(v3_outcome.archive_text);
+                    } else {
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = current_tokens;
+                        platform::LogSink::Instance().Warn(
+                            "agent_tool",
+                            "[subagent-compact] v3 compact 未生效: terminal=" +
+                                v3_outcome.terminal_kind + " reason=" + v3_outcome.reason +
+                                " window=" + std::to_string(sub_window_tokens) +
+                                " projected=" + std::to_string(pressure.projected_tokens) +
+                                " working_view=" + std::to_string(pressure.working_view_tokens));
+                    }
+                    return;
+                }
+            }
+
+            // 非 v3 / 旧路径(无 v3 子账的旧调用方与单测):先试双账分区压缩;
+            // 单轮子代理无冷区时退回单轮组级压缩(保留首条派工 + 尾部工具组)。
+            if (compact_state->map_hold) {
+                return;
+            }
+            agent::CompactOptions options;
+            options.prompts_dir = state->prompts_dir;
+            options.budget.window_tokens = sub_window_tokens;
+            if (sub_window_tokens < 16384) {
+                options.budget.output_reserve_tokens = std::max<std::size_t>(512, sub_window_tokens / 4);
+                options.budget.protocol_headroom_tokens = std::min<std::size_t>(512, sub_window_tokens / 8);
+            }
+            const auto compacted = agent::CompactTurnPartitioned(
+                backend, effective_model, sub_agent.History(), options,
+                sub_agent.context().structural_options());
+            if (compacted.has_value()) {
+                sub_agent.ReplaceHistory(compacted->new_history);
+                compact_state->hysteresis_armed = true;
+                compact_state->last_post_tokens = agent::EstimateHistoryTokens(compacted->new_history);
+                compact_state->map_hold = false;
+                std::string archive_text;
+                for (const auto& block : compacted->archive.content) {
+                    if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
+                        archive_text += text_block->text;
+                    }
+                }
+                record_checkpoint(std::move(archive_text));
+                return;
+            }
+            if (compacted.error().message.find(agent::kMapDefenseRejectMarker) != std::string::npos) {
+                compact_state->map_hold = true;
+                compact_state->hysteresis_armed = true;
+                compact_state->last_post_tokens = current_tokens;
+                platform::LogSink::Instance().Warn(
+                    "agent_tool", "[subagent-compact] map 防线拒收: " + compacted.error().message);
+                return;
+            }
+            // 单轮无冷区退路:仅当 CompactTurnPartitioned 明确报没有冷区且
+            // 历史有足够多消息可按工具组收窄时,走单发摘要 + 组级热区保留。
+            if (compacted.error().message.find("没有冷区") != std::string::npos &&
+                sub_agent.History().size() > 3) {
+                agent::StructuralCompressionStats scratch_stats;
+                agent::ResultViewMemo scratch_memo;
+                const std::vector<api::Message> compressed_input = agent::CompressWorkingView(
+                    sub_agent.History(), sub_agent.context().structural_options(), scratch_stats, scratch_memo);
+                if (const auto single = agent::Compact(backend, effective_model, compressed_input, options);
+                    single.has_value()) {
+                    const std::size_t hot_budget =
+                        std::clamp<std::size_t>(sub_window_tokens / 4, 2048, 32768);
+                    const std::vector<api::Message> new_history =
+                        agent::BuildCompactedHistory(sub_agent.History(), single->archive, hot_budget);
+                    const std::size_t before_tokens = agent::EstimateHistoryTokens(sub_agent.History());
+                    const std::size_t after_tokens = agent::EstimateHistoryTokens(new_history);
+                    if (after_tokens < before_tokens) {
+                        sub_agent.ReplaceHistory(new_history);
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = after_tokens;
+                        platform::LogSink::Instance().Info(
+                            "agent_tool",
+                            "[subagent-compact] 单轮退路压缩成功: " + std::to_string(before_tokens) +
+                                " -> " + std::to_string(after_tokens) + " tokens");
+                        std::string archive_text;
+                        for (const auto& block : single->archive.content) {
+                            if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
+                                archive_text += text_block->text;
+                            }
+                        }
+                        record_checkpoint(std::move(archive_text));
+                        return;
+                    }
+                    platform::LogSink::Instance().Warn(
+                        "agent_tool",
+                        "[subagent-compact] 单轮退路压缩未变小(" + std::to_string(before_tokens) +
+                            " -> " + std::to_string(after_tokens) + "),历史未动");
+                } else {
+                    platform::LogSink::Instance().Warn(
+                        "agent_tool", "[subagent-compact] 单轮退路压缩失败: " + single.error().message);
+                }
+            } else {
+                platform::LogSink::Instance().Warn(
+                    "agent_tool", "[subagent-compact] 分区压缩失败: " + compacted.error().message);
+            }
+            compact_state->hysteresis_armed = true;
+            compact_state->last_post_tokens = current_tokens;
         };
     }
 
