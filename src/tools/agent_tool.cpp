@@ -2255,6 +2255,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
     if (task_agent_profile.request.model.empty()) {
         task_agent_profile.request.model = task_model;
     }
+    const std::string effective_model = task_agent_profile.request.model;
     // 工具可见性(病十三的方向):谓词与拒绝文案写进皮。Explore 的只读
     // 白名单是角色限制;自定义 Agent 的 tools.allow/deny 同是角色限制
     //(P2-1:library-reviewer 只给 read_file/search,写工具确实看不见)——
@@ -2352,7 +2353,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
             }
         }
         const std::string sub_provider = sub_agent.provider();
-        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, &task_model, task, compact_state,
+        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, effective_model, task, compact_state,
                                           trajectory_raw, sub_window_tokens, sub_output_reserve, sub_provider,
                                           sub_wire_name](const agent::ContextPressure& pressure) {
             const bool is_pre_request =
@@ -2387,7 +2388,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
             if (trajectory_raw != nullptr) {
                 runtime::SubagentCompactRequest req;
                 req.backend = &backend;
-                req.model = task_model;
+                req.model = effective_model;
                 req.provider = sub_provider;
                 req.wire = sub_wire_name;
                 req.prompts_dir = state->prompts_dir;
@@ -2436,7 +2437,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                 options.budget.protocol_headroom_tokens = std::min<std::size_t>(512, sub_window_tokens / 8);
             }
             const auto compacted = agent::CompactTurnPartitioned(
-                backend, task_model, sub_agent.History(), options,
+                backend, effective_model, sub_agent.History(), options,
                 sub_agent.context().structural_options());
             if (compacted.has_value()) {
                 sub_agent.ReplaceHistory(compacted->new_history);
@@ -2468,7 +2469,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                 agent::ResultViewMemo scratch_memo;
                 const std::vector<api::Message> compressed_input = agent::CompressWorkingView(
                     sub_agent.History(), sub_agent.context().structural_options(), scratch_stats, scratch_memo);
-                if (const auto single = agent::Compact(backend, task_model, compressed_input, options);
+                if (const auto single = agent::Compact(backend, effective_model, compressed_input, options);
                     single.has_value()) {
                     const std::size_t hot_budget =
                         std::clamp<std::size_t>(sub_window_tokens / 4, 2048, 32768);

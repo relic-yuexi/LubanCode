@@ -164,7 +164,7 @@ public:
     SubagentCompactOutcome CompactV3(const SubagentCompactRequest& request) override {
         SubagentCompactOutcome outcome;
         outcome.supported = true;
-        if (writer_ == nullptr || request.backend == nullptr || request.model.empty()) {
+        if (writer_ == nullptr || request.backend == nullptr) {
             outcome.terminal_kind = "not_begun";
             outcome.reason = "subagent.compact.invalid_input";
             return outcome;
@@ -185,7 +185,7 @@ public:
         V3CompactProfile profile;
         profile.provider = request.provider.empty() ? "subagent" : request.provider;
         profile.wire = request.wire.empty() ? "subagent" : request.wire;
-        profile.model = request.model;
+        profile.model = request.model.empty() ? "subagent" : request.model;
         profile.main_provider = profile.provider;
         profile.main_wire = profile.wire;
         profile.main_model = profile.model;

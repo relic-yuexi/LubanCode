@@ -449,6 +449,11 @@ TEST_CASE("整合 4:v3 单轮子代理超触发线自动走 CompactV3 闭合旧�
     tools::ToolRegistry sub_registry;
     sub_registry.Register(std::make_unique<BigPayloadTool>());
     Wiring w("lubancode-traj-int-subagent-v3-compact", backend, sub_registry);
+    agent::AgentProfile sub_profile;
+    sub_profile.provider = "demo";
+    sub_profile.prompt_sections.wire = "responses";
+    sub_profile.request.model = "sub-model";
+    w.tool->SetAgentProfile(std::move(sub_profile));
     w.tool->SetContextWindowTokens(32000);
 
     const tools::Tool::Result result = w.Execute("连续扫描三段并汇总结果");
