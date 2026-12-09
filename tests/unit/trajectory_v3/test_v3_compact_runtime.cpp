@@ -1545,6 +1545,117 @@ TEST_CASE("closed tool step removes declaration and selected result together") {
     CHECK(ledger->FindMessage(tool_ref) != nullptr);
 }
 
+TEST_CASE("closed tool step matches provider_tool_call_id on assistant tool_calls") {
+    Harness harness("closed-tool-provider-id");
+    auto writer = harness.Start();
+    REQUIRE(writer);
+    AppendCurrentUserFixture(*writer);
+    // 复刻生产双号落账:assistant.tool_calls[].id 放 provider 原生调用号,
+    // FoldToolActions 的 tool_call_id 是内部 action 号,provider_tool_call_id
+    // 保存原生调用号。
+    MessageDraft decl;
+    decl.turn_id = "turn-long";
+    decl.step_id = "step-dual";
+    decl.request_id = "req-dual";
+    decl.provider = "test";
+    decl.wire = "anthropic-messages";
+    decl.model = "test-model";
+    decl.response_model = nlohmann::json(nullptr);
+    decl.usage = nlohmann::json(nullptr);
+    decl.origin = MessageOrigin::SessionRuntime;
+    decl.message = nlohmann::json::object(
+        {{"role", "assistant"},
+         {"content", "先读一下文件"},
+         {"tool_calls", nlohmann::json::array({nlohmann::json::object(
+                            {{"id", "toolu_provider_01"},
+                             {"type", "function"},
+                             {"function", nlohmann::json::object(
+                                              {{"name", "read_file"}, {"arguments", "{}"}})}})})}});
+    const auto decl_receipt = writer->AppendMessage(std::move(decl), Durability::PowerLoss);
+    REQUIRE(decl_receipt.status == WriteReceipt::Status::Committed);
+    REQUIRE(writer->AdmitMessages({decl_receipt.id}).status == WriteReceipt::Status::Committed);
+
+    auto action = ToolActionSession::Admit(*writer, "turn-long", "step-dual", "action-000001",
+                                           "queued", decl_receipt.id, "toolu_provider_01");
+    REQUIRE(action.Start(*writer, "args-ref", ToolIdentity{"read_file", "builtin", "1", "test"})
+                .status == WriteReceipt::Status::Committed);
+    REQUIRE(action.Finish(*writer, 0).status == WriteReceipt::Status::Committed);
+    const auto persisted = action.PersistedResult(
+        *writer,
+        {MakeArtifactRef("res-dual", "result_metadata", "artifacts/res-dual.json",
+                         std::string(64, '2'), 512, "application/json")},
+        action.last_event_id());
+    REQUIRE(persisted.status == WriteReceipt::Status::Committed);
+    REQUIRE(action.SelectResult(*writer, {persisted.id}, {}, "done").status ==
+            WriteReceipt::Status::Committed);
+    REQUIRE(action.AppendToolMessage(*writer, BigText(5000), action.selected_event_id()).status ==
+            WriteReceipt::Status::Committed);
+    const auto tool_ref = writer->context().chain.back().message_ref;
+    const auto latest = AppendStepFixture(*writer, "step-latest");
+
+    auto client = StepSummaryClient(nlohmann::json::array({
+        {{"actionId", "action-000001"},
+         {"executionStatus", "done"},
+         {"resultOutcome", "done"},
+         {"operation", {{"name", "read_file"}, {"arguments", "{}"}}},
+         {"evidenceRefs", nlohmann::json::array({tool_ref})}}}));
+    const auto result =
+        lubancode::runtime::RunV3Compact(*writer, client, BaseProfile(), LongTurnInput());
+    REQUIRE(result.applied);
+    std::vector<std::string> refs;
+    for (const auto& node : writer->context().chain) refs.push_back(node.message_ref);
+    CHECK(std::find(refs.begin(), refs.end(), decl_receipt.id) == refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), tool_ref) == refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), latest) != refs.end());
+    const auto lines = ReadJsonLines(harness.jsonl);
+    const auto applied = EventsOf(lines, "compact.applied");
+    REQUIRE(applied.size() == 1);
+    CHECK((*applied.front())["payload"]["stepScope"]["stepIds"] ==
+          nlohmann::json::array({"step-dual"}));
+    CHECK(VerifyV3File(harness.jsonl).ok);
+}
+
+TEST_CASE("tiny delegation turn does not block closed-step compaction on long current turn") {
+    Harness harness("tiny-delegation-turn");
+    auto writer = harness.Start();
+    REQUIRE(writer);
+    // 复刻子代理 BootstrapChild 写入的极短委派头(turn-000001):不应挡住
+    // 当前长轮(turn-long)进入闭合旧步压缩。
+    MessageDraft delegation;
+    delegation.turn_id = "turn-000001";
+    delegation.origin = MessageOrigin::ParentAgent;
+    delegation.message = nlohmann::json::object({{"role", "user"}, {"content", "排查日志"}});
+    const auto delegation_receipt =
+        writer->AppendMessage(std::move(delegation), Durability::PowerLoss);
+    REQUIRE(delegation_receipt.status == WriteReceipt::Status::Committed);
+    REQUIRE(writer->AdmitMessages({delegation_receipt.id}).status ==
+            WriteReceipt::Status::Committed);
+
+    const auto user = AppendCurrentUserFixture(*writer);
+    const auto first = AppendStepFixture(*writer, "step-one");
+    const auto second = AppendStepFixture(*writer, "step-two");
+    const auto latest = AppendStepFixture(*writer, "step-latest");
+
+    auto profile = BaseProfile();
+    profile.main_window_tokens = 256000;
+    auto client = StepSummaryClient();
+    const auto result = lubancode::runtime::RunV3Compact(*writer, client, profile, LongTurnInput());
+    REQUIRE(result.applied);
+    std::vector<std::string> refs;
+    for (const auto& node : writer->context().chain) refs.push_back(node.message_ref);
+    CHECK(std::find(refs.begin(), refs.end(), delegation_receipt.id) == refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), first) == refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), second) == refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), user) != refs.end());
+    CHECK(std::find(refs.begin(), refs.end(), latest) != refs.end());
+    const auto lines = ReadJsonLines(harness.jsonl);
+    const auto applied = EventsOf(lines, "compact.applied");
+    REQUIRE(applied.size() == 1);
+    CHECK((*applied.front())["payload"]["stepScope"]["stepIds"] ==
+          nlohmann::json::array({"step-one", "step-two"}));
+    CHECK(VerifyV3File(harness.jsonl).ok);
+}
+
 TEST_CASE("old turns with sufficient capacity leave current steps unchanged") {
     Harness harness("prefer-old-turns");
     auto writer = harness.Start();

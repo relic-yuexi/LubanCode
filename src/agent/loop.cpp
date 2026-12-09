@@ -1474,7 +1474,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         // 逐 step 取:上一请求的样本刚记完,系数可能已更新。没接线(单测/
         // 旧路径)恒 1.0,行为与从前一字不差。
         const double token_calibration =
-            wiring.token_calibrator != nullptr && !wiring.rewrite_tool_results_for_history
+            wiring.token_calibrator != nullptr && !adapter_budget
                 ? wiring.token_calibrator->Coefficient(agent.profile_.provider, model_)
                 : 1.0;
         // 有效窗口(token 轴唯一裁剪的基准):profile 声明了用声明值,0(模型
@@ -1611,6 +1611,17 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             // 单独偏科;没接线时 1.0,双闸既有单测的数字一字不动。
             std::size_t working_view_tokens =
                 EstimateHistoryTokens(working_view.messages, token_calibration);
+            // !adapter_budget 路径下的 B 闸溢出判定须把 system 与工具定义按
+            // 同口径日常尺计入,避免 system+tools 较大时 working_view.messages
+            // 低于 60% 导致 PreRequest 不触发而紧随其后的 preflight 拒发。
+            // working_view_tokens 字段本身维持消息工作视图口径不变。
+            std::size_t real_request_tokens =
+                working_view_tokens + EstimateUtf8Tokens(request.system, token_calibration);
+            for (const auto& tool : request.tools) {
+                real_request_tokens += EstimateUtf8Tokens(tool.name, token_calibration) +
+                                       EstimateUtf8Tokens(tool.description, token_calibration) +
+                                       EstimateUtf8Tokens(tool.input_schema.dump(), token_calibration);
+            }
             if (adapter_budget) {
                 auto candidate = request;
                 candidate.messages = working_view.messages;
@@ -1620,6 +1631,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 if (!api::HasUnestimatedInput(*snapshot)) {
                     const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*snapshot);
                     working_view_tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
+                    real_request_tokens = working_view_tokens;
                     const auto limit = backend_.GetEffectiveOutputLimit(candidate);
                     const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
@@ -1630,6 +1642,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     // policy. The final adapter gate reports that specific cause.
                     projected = 0;
                     working_view_tokens = 0;
+                    real_request_tokens = 0;
                 }
             }
             const std::size_t projected_line = AutoCompactTriggerLine(window_tokens);
@@ -1640,7 +1653,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             pressure.projected_tokens = projected;
             pressure.window_tokens = window_tokens;
             pressure.working_view_tokens = working_view_tokens;
-            pressure.working_view_overflow = working_view_tokens >= real_line;
+            pressure.working_view_overflow = real_request_tokens >= real_line;
             pressure.projected_overflow = projected >= projected_line &&
                                           (adapter_budget || pressure.working_view_overflow);
             const int epoch_before = context_.cache_epoch();

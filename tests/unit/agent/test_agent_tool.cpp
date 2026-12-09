@@ -2259,3 +2259,169 @@ TEST_CASE("agent 病十:四段开关随皮走——默认全补,显式关就真�
         CHECK(system.find("协议说明(Anthropic Messages)") != std::string::npos);
     }
 }
+
+TEST_CASE("SubagentTraceBackend 与 DetachedRequestBackend 转发 HC-08 预算与上限覆盖方法") {
+    struct SpyStats {
+        std::atomic<int> effective_limit_calls{0};
+        std::atomic<int> force_override_calls{0};
+        std::atomic<int> last_forced_tokens{0};
+    };
+
+    class ForwardingSpyBackend : public api::Backend {
+    public:
+        explicit ForwardingSpyBackend(std::shared_ptr<SpyStats> stats) : stats_(std::move(stats)) {}
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request, const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            on_event(api::MessageStart{"msg-spy", request.model});
+            on_event(api::TextDelta{"收尾结论"});
+            on_event(api::ContentBlockDone{0});
+            on_event(api::MessageDone{"end_turn", api::Usage{}});
+            return {};
+        }
+
+        std::string SerializeForDiagnostics(const api::Request& request) const override {
+            return "{\"model\":\"" + request.model + "\"}";
+        }
+
+        EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request&) const override {
+            stats_->effective_limit_calls.fetch_add(1);
+            // 模拟 provider extra_body 声明了一个超大输出上限(31000),在 32000 窗口
+            // 下触发 loop 的应急收窄并调用 ForceMaxOutputTokensOverride。
+            return {31000, /*overridden=*/true};
+        }
+
+        void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+            stats_->force_override_calls.fetch_add(1);
+            stats_->last_forced_tokens.store(tokens);
+            request.max_tokens = tokens;
+        }
+
+    private:
+        std::shared_ptr<SpyStats> stats_;
+    };
+
+    SUBCASE("前台子代理经 SubagentTraceBackend 转发 GetEffectiveOutputLimit 与 ForceMaxOutputTokensOverride") {
+        auto stats = std::make_shared<SpyStats>();
+        ForwardingSpyBackend spy(stats);
+        tools::ToolRegistry sub_registry;
+        tools::AgentTool agent_tool(spy, sub_registry, "/work/dir");
+        agent_tool.SetContextWindowTokens(32000);
+        const auto res = agent_tool.execute(nlohmann::json{{"title", "前台转发"}, {"prompt", "检查"}});
+        REQUIRE_FALSE(res.is_error);
+        CHECK(stats->effective_limit_calls.load() >= 1);
+        CHECK(stats->force_override_calls.load() >= 1);
+        CHECK(stats->last_forced_tokens.load() > 0);
+        CHECK(stats->last_forced_tokens.load() < 31000);
+    }
+
+    SUBCASE("后台子代理经 DetachedRequestBackend + SubagentTraceBackend 转发") {
+        FakeBackend fg_unused;
+        auto stats = std::make_shared<SpyStats>();
+        tools::ToolRegistry sub_registry;
+        tools::AgentTool agent_tool(fg_unused, sub_registry, "/work/dir");
+        agent_tool.SetContextWindowTokens(32000);
+        agent_tool.SetDetachedBackendFactory([stats]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::make_unique<ForwardingSpyBackend>(stats);
+            detached.request_profile.model = "bg-model";
+            return detached;
+        });
+        REQUIRE_FALSE(
+            agent_tool
+                .execute(nlohmann::json{{"title", "后台转发"}, {"prompt", "检查"}, {"run_in_background", true}})
+                .is_error);
+        REQUIRE(WaitTaskFinished(agent_tool));
+        CHECK(stats->effective_limit_calls.load() >= 1);
+        CHECK(stats->force_override_calls.load() >= 1);
+        CHECK(stats->last_forced_tokens.load() > 0);
+        CHECK(stats->last_forced_tokens.load() < 31000);
+    }
+}
+
+TEST_CASE("非 v3 单轮子代理退路压缩:无冷轮时按单发摘要+组级热区压缩并记检查点") {
+    class BigTool : public tools::Tool {
+    public:
+        std::string name() const override { return "scan_part"; }
+        std::string description() const override { return "returns large unique text"; }
+        nlohmann::json input_schema() const override {
+            return nlohmann::json{{"type", "object"},
+                                  {"properties", {{"idx", {{"type", "string"}}}}}};
+        }
+        Result execute(const nlohmann::json& input) override {
+            const std::string idx = input.value("idx", std::string("0"));
+            // 27000 bytes (~6750 tokens): below 8000-token hard-trim cap for
+            // 32000 window; 3 calls (~20250 tokens) cross 60% Gate B (19200).
+            return {"part-" + idx + ":" + std::string(27000, 'k' + static_cast<char>((++n_) % 10)),
+                    false};
+        }
+
+    private:
+        int n_ = 0;
+    };
+
+    class LegacyCompactBackend : public api::Backend {
+    public:
+        int compact_calls = 0;
+        int main_calls = 0;
+        std::vector<std::size_t> message_counts;
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request, const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            if (request.disable_thinking && request.tools.empty()) {
+                ++compact_calls;
+                const std::string summary =
+                    "## 任务目标\n扫描三段数据并汇报。\n## 工作状态\n已完成前序分段扫描。\n"
+                    "```json\n{\"goal\":\"扫描三段数据\",\"constraints\":[],"
+                    "\"open_items\":[\"汇总结果\"],\"next_action\":\"输出结论\"}\n```\n";
+                on_event(api::MessageStart{"msg-c", request.model});
+                on_event(api::TextDelta{summary});
+                on_event(api::ContentBlockDone{0});
+                on_event(api::MessageDone{"end_turn", api::Usage{}});
+                return {};
+            }
+            ++main_calls;
+            message_counts.push_back(request.messages.size());
+            if (main_calls <= 3) {
+                const std::string id = "toolu_leg_" + std::to_string(main_calls);
+                const std::string args = "{\"idx\":\"" + std::to_string(main_calls) + "\"}";
+                on_event(api::MessageStart{"msg-m", request.model});
+                on_event(api::ToolUseStart{0, id, "scan_part"});
+                on_event(api::ToolUseInputDelta{0, args});
+                on_event(api::ContentBlockDone{0});
+                on_event(api::MessageDone{"tool_use", api::Usage{}});
+                return {};
+            }
+            on_event(api::MessageStart{"msg-done", request.model});
+            on_event(api::TextDelta{"旧路径单轮压缩完成"});
+            on_event(api::ContentBlockDone{0});
+            on_event(api::MessageDone{"end_turn", api::Usage{}});
+            return {};
+        }
+    };
+
+    LegacyCompactBackend backend;
+    tools::ToolRegistry sub_registry;
+    sub_registry.Register(std::make_unique<BigTool>());
+    tools::AgentTool agent_tool(backend, sub_registry, "/work/dir");
+    agent_tool.SetContextWindowTokens(32000);
+
+    const auto res = agent_tool.execute(nlohmann::json{{"title", "旧路单轮压"}, {"prompt", "扫描三段"}});
+    REQUIRE_FALSE(res.is_error);
+    CHECK(res.content.find("旧路径单轮压缩完成") != std::string::npos);
+    CHECK(backend.compact_calls >= 1);
+    REQUIRE(backend.main_calls == 4);
+    CHECK(backend.message_counts.back() < 7);
+
+    const auto summaries = agent_tool.TaskSummaries();
+    REQUIRE(summaries.size() == 1);
+    bool saw_checkpoint = false;
+    for (const auto& ev : agent_tool.TaskEvents(summaries[0].id)) {
+        if (ev.kind == tools::AgentTaskEventKind::CompactCheckpoint && !ev.text.empty()) {
+            saw_checkpoint = true;
+        }
+    }
+    CHECK(saw_checkpoint);
+}

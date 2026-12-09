@@ -484,6 +484,14 @@ bool ToolStatusTerminal(const std::string& status) {
     return status == "done" || status == "failed" || status == "cancelled" || status == "rejected";
 }
 
+// 与 agent::AutoCompactTriggerLine(w) = w * 80% - 4096 - 8192 同口径,用于
+// 判断仅压旧轮能否把下一请求拉回触发线以下(不引入 agent/context.hpp 依赖)。
+std::uint64_t AutoCompactTriggerCeiling(std::uint64_t window_tokens) {
+    const std::uint64_t percent_line = window_tokens * 80 / 100;
+    constexpr std::uint64_t kTriggerReserves = 4096 + 8192;
+    return percent_line > kTriggerReserves ? percent_line - kTriggerReserves : 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -678,13 +686,33 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     }
     plan.protected_turns.assign(protected_turns.begin(), protected_turns.end());
 
+    std::uint64_t system_message_tokens = 0;
+    std::string main_system_text;
+    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
+        system_message_tokens = EstimateMessageTokens(*system_line);
+        const auto content_it = system_line->message.find("content");
+        if (content_it != system_line->message.end() && content_it->is_string()) {
+            main_system_text = content_it->get<std::string>();
+        }
+    }
+
     // Only enter the current turn when old turns cannot free enough space.
     // Keep every user input verbatim and the latest step. Identity comes from
     // the envelopes and action ledger, never from append sequence numbers.
-    const bool old_turns_insufficient = plan.removed.empty() ||
-        (profile.main_window_tokens > 0 &&
-         plan.RetainedTokens() + profile.main_output_reserve_tokens +
-             profile.compact_output_reserve_tokens >= profile.main_window_tokens);
+    // Also enter when removed old turns are too small to beat summary overhead
+    // (e.g. a subagent's tiny parent_agent delegation header) or when retaining
+    // the whole current turn still leaves the request at/above the auto-compact
+    // trigger line.
+    const std::uint64_t retained_plus_reserves =
+        system_message_tokens + plan.RetainedTokens() + profile.main_output_reserve_tokens +
+        profile.compact_output_reserve_tokens;
+    const std::uint64_t trigger_ceiling =
+        profile.main_window_tokens > 0 ? AutoCompactTriggerCeiling(profile.main_window_tokens) : 0;
+    const std::uint64_t capacity_ceiling =
+        trigger_ceiling > 0 ? trigger_ceiling : profile.main_window_tokens;
+    const bool old_turns_insufficient =
+        plan.removed.empty() || plan.RemovedTokens() <= 64 ||
+        (profile.main_window_tokens > 0 && retained_plus_reserves >= capacity_ceiling);
     if (input.allow_closed_step_compaction && input.parent_turn_id && old_turns_insufficient) {
         const auto& current_turn = *input.parent_turn_id;
         const auto actions = trajectory::v3::FoldToolActions(ledger);
@@ -737,14 +765,22 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                         action.assistant_message_ref && ids.count(*action.assistant_message_ref) > 0;
                 }
                 // A declaration absent from the folded action ledger is not closed.
+                // Production assistant.tool_calls[].id stores the provider call id
+                // while FoldToolActions keys tool_call_id by internal action id.
                 for (const auto* line : step.messages) {
                     if (auto calls = line->message.find("tool_calls");
                         calls != line->message.end() && calls->is_array()) {
                         for (const auto& call : *calls) {
                             const auto id = call.value("id", std::string());
                             closed = closed && std::any_of(actions.begin(), actions.end(),
-                                [&](const auto& action) { return action.tool_call_id == id &&
-                                    action.turn_id == current_turn && action.step_id == *step.step_id; });
+                                [&](const auto& action) {
+                                    const bool id_matches =
+                                        action.tool_call_id == id ||
+                                        (action.provider_tool_call_id.has_value() &&
+                                         *action.provider_tool_call_id == id);
+                                    return id_matches && action.turn_id == current_turn &&
+                                           action.step_id == *step.step_id;
+                                });
                         }
                     }
                 }
@@ -768,15 +804,6 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
     // ---- T12-B 干跑的数字面:结构可回收量,同一把尺(bytes/4)。只报
     // 结构数字,不编造摘要实际 token(tokens_after 恒 0)。 ----
-    std::uint64_t system_message_tokens = 0;
-    std::string main_system_text;
-    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
-        system_message_tokens = EstimateMessageTokens(*system_line);
-        const auto content_it = system_line->message.find("content");
-        if (content_it != system_line->message.end() && content_it->is_string()) {
-            main_system_text = content_it->get<std::string>();
-        }
-    }
     const std::uint64_t initial_tokens_before =
         system_message_tokens + plan.RemovedTokens() + plan.RetainedTokens();
     result.tokens_before = initial_tokens_before;

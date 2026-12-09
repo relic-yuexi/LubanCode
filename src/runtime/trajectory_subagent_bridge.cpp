@@ -6,16 +6,25 @@
 
 #include "runtime/trajectory_session.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <limits>
+#include <mutex>
 #include <utility>
 
+#include "agent/prompt_assembler.hpp"
+#include "agent/sample_model.hpp"
+#include "api/model_request_recovery.hpp"
 #include "platform/log_sink.hpp"
 #include "platform/paths.hpp"
 #include "platform/text_encoding.hpp"  // SanitizeExternalText:子账 payload 账前兜底(UTF-8 清洗门单)
 #include "runtime/trajectory_session_impl.hpp"
 #include "runtime/trajectory_subagent_bridge.hpp"
+#include "runtime/v3_compact_runtime.hpp"
 #include "trajectory/directory.hpp"          // GenerateSessionId/DiscardUncommittedStream
+#include "trajectory/session_manager.hpp"    // EffectiveConversationFromV3
+#include "trajectory/v3/reader.hpp"          // ReadV3Ledger/ProjectModelContext
 #include "trajectory/v3/subagent.hpp"        // 接线点 1:子账五步
 
 namespace lubancode::runtime {
@@ -82,6 +91,58 @@ private:
     bool finished_ = false;
 };
 
+// 子代理 v3 compact 采样适配器:与主会话 SampleModelV3CompactClient 同口径——
+// 待压缩材料序列化进单条 user 纯文本消息,并显式禁思考/强制输出上限。
+class SubagentV3CompactClient : public V3CompactModelClient {
+public:
+    SubagentV3CompactClient(api::Backend& backend, std::string model, int output_limit)
+        : backend_(backend), model_(std::move(model)), output_limit_(output_limit) {}
+
+    V3CompactModelReply Send(const std::string& system,
+                             const std::vector<nlohmann::json>& messages) override {
+        agent::SampleRequest sample;
+        sample.model = model_;
+        sample.max_tokens = output_limit_;
+        sample.enforce_output_limit = true;
+        sample.disable_thinking = true;
+        sample.system = system;
+        api::Message user_message;
+        user_message.role = api::Role::User;
+        user_message.content.push_back(api::TextBlock{SerializeV3CompactMaterialPrompt(messages)});
+        sample.messages.push_back(std::move(user_message));
+        const agent::SampleResult sampled = agent::SampleModel(backend_, sample);
+        V3CompactModelReply reply;
+        reply.ok = sampled.ok;
+        if (!sampled.ok) {
+            reply.error_code = sampled.error.kind == api::ErrorKind::Cancelled ? "cancelled"
+                                                                               : "provider_error";
+            if (api::IsInputContextOverflowCode(sampled.error.api_code)) {
+                reply.error_code = "input_context_overflow";
+            }
+            reply.error_detail = sampled.error.message;
+            return reply;
+        }
+        reply.text = sampled.text;
+        reply.truncated = sampled.stop_reason == "length" || sampled.stop_reason == "max_tokens" ||
+                          sampled.stop_reason == "max_output_tokens";
+        if (sampled.usage_reported) {
+            reply.usage = nlohmann::json::object(
+                {{"inputTokens", sampled.usage.input_tokens + sampled.usage.cache_read_tokens +
+                                     sampled.usage.cache_creation_tokens},
+                 {"outputTokens", sampled.usage.output_tokens},
+                 {"reasoningTokens", sampled.usage.output_reasoning_tokens},
+                 {"cacheReadTokens", sampled.usage.cache_read_tokens},
+                 {"cacheWriteTokens", sampled.usage.cache_creation_tokens}});
+        }
+        return reply;
+    }
+
+private:
+    api::Backend& backend_;
+    std::string model_;
+    int output_limit_;
+};
+
 // 接线点 1 的 v3 子代理桥:持子账 V3Writer(sessions/<parent>/subagents/
 // <childSessionId>/<childSessionId>.jsonl),Finish 落 session.ended 并回
 // 末行 hash(父侧对账用,与 v2 桥同一只口)。子轮桥是 v3 模式桥,绑子
@@ -99,6 +160,101 @@ public:
     const std::string& run_id() const override { return run_id_; }
     const std::string& session_id() const override { return session_id_; }
     TrajectoryTurnBridge& turn_bridge() override { return *bridge_; }
+
+    SubagentCompactOutcome CompactV3(const SubagentCompactRequest& request) override {
+        SubagentCompactOutcome outcome;
+        outcome.supported = true;
+        if (writer_ == nullptr || request.backend == nullptr || request.model.empty()) {
+            outcome.terminal_kind = "not_begun";
+            outcome.reason = "subagent.compact.invalid_input";
+            return outcome;
+        }
+        std::unique_lock<std::recursive_mutex> shared_lock;
+        if (bridge_ != nullptr && bridge_->v3_shared_mutex() != nullptr) {
+            shared_lock = std::unique_lock<std::recursive_mutex>(*bridge_->v3_shared_mutex());
+        }
+
+        const std::uint64_t window = static_cast<std::uint64_t>(request.window_tokens);
+        const std::uint64_t compact_output =
+            (window > 0 && window < 16384) ? std::max<std::uint64_t>(512, window / 4) : 4096;
+        const std::uint64_t compact_margin =
+            (window > 0 && window < 16384) ? std::min<std::uint64_t>(512, window / 8) : 2048;
+        const std::uint64_t min_retreat =
+            (window > 0 && window < 32768) ? std::max<std::uint64_t>(256, window / 8) : 8192;
+
+        V3CompactProfile profile;
+        profile.provider = request.provider.empty() ? "subagent" : request.provider;
+        profile.wire = request.wire.empty() ? "subagent" : request.wire;
+        profile.model = request.model;
+        profile.main_provider = profile.provider;
+        profile.main_wire = profile.wire;
+        profile.main_model = profile.model;
+        profile.compact_window_tokens = window;
+        profile.compact_output_reserve_tokens = compact_output;
+        profile.compact_margin_tokens = compact_margin;
+        profile.main_window_tokens = window;
+        profile.main_output_reserve_tokens = static_cast<std::uint64_t>(request.output_reserve_tokens);
+        profile.min_retreat_tokens = min_retreat;
+
+        V3CompactRunInput run_input;
+        run_input.trigger = "auto";
+        run_input.reason = request.reason.empty() ? "pre_send_overflow" : request.reason;
+        if (bridge_ != nullptr && !bridge_->current_turn_id().empty()) {
+            run_input.parent_turn_id = bridge_->current_turn_id();
+        }
+        run_input.allow_closed_step_compaction = true;
+        {
+            std::string special =
+                agent::ModuleTextByPath(request.prompts_dir, "features/compact-handoff.md");
+            special +=
+                "\n\n交接摘要正文之后,另起一行输出一枚 JSON 代码块(```json 围栏),键名逐字照写:\n"
+                "```json\n"
+                "{\"goal\": \"当前任务目标一句话\", \"constraints\": [\"用户明示的约束或禁止\"], "
+                "\"open_items\": [\"未完成事项\"], \"next_action\": \"下一步该做的具体动作\"}\n"
+                "```\n"
+                "goal 与 open_items 不许为空数组/空串;constraints 没有就给空数组,元素必须是字符串;"
+                "next_action 不许缺席或为空串。JSON 必须能直接解析,不要加注释。";
+            run_input.special_system = std::move(special);
+        }
+
+        const int output_limit =
+            compact_output > static_cast<std::uint64_t>((std::numeric_limits<int>::max)())
+                ? (std::numeric_limits<int>::max)()
+                : static_cast<int>(compact_output);
+        SubagentV3CompactClient client(*request.backend, request.model, output_limit);
+        const V3CompactRunResult run = RunV3Compact(*writer_, client, profile, std::move(run_input));
+        outcome.terminal_kind = run.terminal_kind;
+        outcome.reason = run.reason;
+        outcome.tokens_before = run.tokens_before;
+        outcome.tokens_after = run.tokens_after;
+        if (!run.applied) {
+            return outcome;
+        }
+        const auto ledger = v3::ReadV3Ledger(writer_->path());
+        if (!ledger.has_value()) {
+            outcome.terminal_kind = "failed";
+            outcome.reason = "compact.swap.ledger_unreadable: " + ledger.error();
+            if (books_ != nullptr && !books_->execution_blocked) {
+                books_->execution_blocked = true;
+                books_->execution_block_reason = outcome.reason;
+                books_->execution_block_revision = writer_->context().revision;
+            }
+            return outcome;
+        }
+        const v3::ModelContext projected_ctx = v3::ProjectModelContext(*ledger);
+        trajectory::ReplayState projection_state;
+        projection_state.effective_conversation =
+            trajectory::EffectiveConversationFromV3(*ledger, projected_ctx);
+        outcome.new_history = ProjectHistoryFromReplay(projection_state);
+        if (!projected_ctx.inputs.empty() && projected_ctx.inputs.front().message.is_object()) {
+            const auto& first = projected_ctx.inputs.front().message;
+            if (first.contains("content") && first["content"].is_string()) {
+                outcome.archive_text = first["content"].get<std::string>();
+            }
+        }
+        outcome.applied = true;
+        return outcome;
+    }
 
     std::string Finish(bool ok, const std::string& reason) override {
         if (finished_) {
