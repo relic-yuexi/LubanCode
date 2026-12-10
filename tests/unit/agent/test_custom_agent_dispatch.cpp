@@ -65,13 +65,16 @@ public:
 
 class FakeTool : public tools::Tool {
 public:
-    FakeTool(std::string name, tools::Tool::Result result, bool confirm = false)
-        : name_(std::move(name)), result_(std::move(result)), confirm_(confirm) {}
+    FakeTool(std::string name, tools::Tool::Result result, bool confirm = false,
+             tools::ApprovalClass approval_class = tools::ApprovalClass::None)
+        : name_(std::move(name)), result_(std::move(result)), confirm_(confirm),
+          approval_class_(approval_class) {}
 
     std::string name() const override { return name_; }
     std::string description() const override { return "fake tool for test"; }
     nlohmann::json input_schema() const override { return nlohmann::json::object(); }
     bool needs_confirm() const override { return confirm_; }
+    tools::ApprovalClass approval_class() const override { return approval_class_; }
     tools::Tool::Result execute(const nlohmann::json&) override {
         ++call_count;
         return result_;
@@ -83,6 +86,7 @@ private:
     std::string name_;
     tools::Tool::Result result_;
     bool confirm_;
+    tools::ApprovalClass approval_class_;
 };
 
 std::vector<api::StreamEvent> TextScript(const std::string& text) {
@@ -764,5 +768,74 @@ TEST_CASE("权限求交执法:自定义 Agent 总携带有效档;父档没账时
         input["agent_type"] = "library-reviewer";
         CHECK_FALSE(agent_tool.execute(input).is_error);
         CHECK(plain_calls == 1);
+    }
+}
+
+TEST_CASE("后台自定义 Agent 权限收窄:父 yolo 下 inherit 全放,accept_edits 放写拒命令,default 全拒未预放行") {
+    struct Case {
+        const char* child_mode;
+        int expected_writes;
+        int expected_commands;
+        std::size_t expected_notices;
+    };
+    const std::vector<Case> cases = {
+        {"inherit", 1, 1, 0},
+        {"accept_edits", 1, 0, 1},
+        {"default", 0, 0, 2},
+    };
+    for (const Case& tc : cases) {
+        CAPTURE(tc.child_mode);
+        FakeBackend foreground_backend;
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        auto* run_ptr = new FakeTool("run_command", tools::Tool::Result{"跑了", false}, /*confirm=*/true,
+                                     tools::ApprovalClass::Command);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        sub_registry.Register(std::unique_ptr<FakeTool>(run_ptr));
+
+        tools::CustomAgentMaterial material = ReviewerMaterial();
+        material.definition.tools.allow = {"write_file", "run_command"};
+        material.definition.permissions_mode = tc.child_mode;
+
+        auto detached_backend = std::make_unique<FakeBackend>();
+        detached_backend->scripts = {
+            ToolUseScript("t_w", "write_file"),
+            ToolUseScript("t_c", "run_command"),
+            TextScript("后台自定义收工"),
+        };
+
+        tools::AgentTool agent_tool(foreground_backend, sub_registry, "/work/dir");
+        agent_tool.SetResolveEnvironment([]() -> agent::AgentProfileResolveEnvironment {
+            agent::AgentProfileResolveEnvironment env;
+            env.parent_permission = lubancode::ApprovalMode::Yolo;
+            return env;
+        });
+        agent_tool.SetBackgroundPermissionSource([]() {
+            tools::BackgroundPermissionLedger ledger;
+            ledger.mode = lubancode::ApprovalMode::Yolo;
+            return ledger;
+        });
+        agent_tool.SetDetachedBackendFactory([&detached_backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(detached_backend);
+            return detached;
+        });
+        agent_tool.SetCustomAgentResolver(CatalogResolver(std::move(material)));
+
+        REQUIRE_FALSE(agent_tool
+                          .execute(nlohmann::json{{"title", "后台自定义收窄"},
+                                                  {"prompt", "写并跑"},
+                                                  {"agent_type", "library-reviewer"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        for (int i = 0; i < 300 && agent_tool.HasRunningTasks(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE_FALSE(agent_tool.HasRunningTasks());
+
+        CHECK(write_ptr->call_count == tc.expected_writes);
+        CHECK(run_ptr->call_count == tc.expected_commands);
+        CHECK(agent_tool.TakePermissionDenialNotices().size() == tc.expected_notices);
     }
 }
