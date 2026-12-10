@@ -61,6 +61,7 @@
 #include "platform/log_sink.hpp"  // 窗口探测来源记一条 info
 #include "api/responses/client.hpp"
 #include "app/backend_stack.hpp"
+#include "app/harness_spec.hpp"
 #include "app/tool_runtime.hpp"
 #include "app/turn_runner.hpp"
 #include "app/commands/session_commands.hpp"
@@ -1051,6 +1052,9 @@ int RunCli(const std::vector<std::string>& args) {
         case CliAction::BadUpdate:
             std::cerr << parsed_cli.error_text << "\n";
             return 1;
+        case CliAction::BadHarness:
+            std::cerr << parsed_cli.error_text << "\n";
+            return 1;
         case CliAction::ResetSystemPrompt: {
             // 跟 /prompt reset 同效,只是不进交互、不二次确认(命令行参数
             // 本身就是明确意图),打结果就退。
@@ -1104,6 +1108,33 @@ int RunCli(const std::vector<std::string>& args) {
     }
     const CliOptions& cli_options = parsed_cli.options;
 
+    // 分层 Harness 与消融规格定稿:CLI 旗标优先于 LUBANCODE_HARNESS_* 环境变量;
+    // 坏环境变量在此同样明拒退出(绝不静默退回全开污染实验);--print-harness
+    // 早退在配置校验前兑现,离线无 API key 的容器/评测脚本也能随时自检规格指纹。
+    HarnessResolveInput harness_input;
+    if (cli_options.harness_profile_given) {
+        harness_input.cli_profile = cli_options.harness_profile;
+    }
+    harness_input.cli_feature_specs = cli_options.harness_features;
+    harness_input.cli_tool_specs = cli_options.harness_tools;
+    harness_input.cli_hermetic = cli_options.hermetic;
+    harness_input.cli_no_hermetic = cli_options.no_hermetic;
+    harness_input.env_profile = lubancode::platform::GetEnvVar("LUBANCODE_HARNESS_PROFILE");
+    harness_input.env_features = lubancode::platform::GetEnvVar("LUBANCODE_HARNESS_FEATURES");
+    harness_input.env_tools = lubancode::platform::GetEnvVar("LUBANCODE_HARNESS_TOOLS");
+    const auto resolved_harness = ResolveHarnessSpec(harness_input);
+    if (!resolved_harness.has_value()) {
+        std::cerr << resolved_harness.error() << "\n";
+        return 1;
+    }
+    const HarnessSpec harness_spec = *resolved_harness;
+    if (cli_options.print_harness) {
+        nlohmann::json report = harness_spec.ToJson();
+        report["spec_sha256"] = harness_spec.SpecSha256();
+        std::cout << report.dump(2) << "\n";
+        return 0;
+    }
+
     const auto config_result = lubancode::config::LoadFromEnv();
     if (!config_result.has_value()) {
         std::cerr << config_result.error() << "\n";
@@ -1131,9 +1162,11 @@ int RunCli(const std::vector<std::string>& args) {
     // 模块,内容播种自嵌入版)缺哪样补哪样,已存在的绝不覆盖。官方 skills
     // 从发行包资源目录直接读取,不再往主目录播种。静默做,不打
     // 输出(单发/管道模式的输出常被重定向,不该混进这些话)。
-    if (const auto luban_dir = lubancode::config::HomeLubancodeDir(); luban_dir.has_value()) {
-        lubancode::config::EnsurePromptScaffold(*luban_dir, lubancode::agent::DefaultPersona(),
-                                                 lubancode::agent::PromptModuleSeeds());
+    if (!harness_spec.features.hermetic) {
+        if (const auto luban_dir = lubancode::config::HomeLubancodeDir(); luban_dir.has_value()) {
+            lubancode::config::EnsurePromptScaffold(*luban_dir, lubancode::agent::DefaultPersona(),
+                                                     lubancode::agent::PromptModuleSeeds());
+        }
     }
 
     // 模型目录(models.json):启动时读一次,坏 JSON/坏条目只打警告跳过,
@@ -1192,9 +1225,13 @@ int RunCli(const std::vector<std::string>& args) {
     // 再压一级)。只替换人格段,工作目录、工具调用这些运行必需的上下文
     // (prompts.hpp 的 EnvironmentSegment)照样由 BuildSystemPrompt 追加,
     // 不受这里影响。
+    const bool allow_config_prompt_file =
+        !harness_spec.features.hermetic ||
+        config_result->sources.system_prompt_file == lubancode::config::Source::ProjectConfigFile;
     const std::string effective_prompt_file =
-        !cli_options.system_prompt_file_arg.empty() ? cli_options.system_prompt_file_arg
-                                                             : config_result->config.system_prompt_file;
+        !cli_options.system_prompt_file_arg.empty()
+            ? cli_options.system_prompt_file_arg
+            : (allow_config_prompt_file ? config_result->config.system_prompt_file : std::string());
     std::string persona;
     std::string law_source = tr("law.builtin");  // /prompt 裸敲展示用
     if (!effective_prompt_file.empty()) {
@@ -1206,29 +1243,31 @@ int RunCli(const std::vector<std::string>& args) {
         persona = *persona_result;
         law_source = !cli_options.system_prompt_file_arg.empty() ? trf("law.cli_arg", effective_prompt_file)
                                                       : trf("law.config_file", effective_prompt_file);
-    } else if (const auto luban_dir = lubancode::config::HomeLubancodeDir(); luban_dir.has_value()) {
-        // 魂法分家:没有 CLI/配置指定的人格文件时,法从 ~/.lubancode/
-        // system_prompt.md 来(顶部注释剥掉;文件缺失或剥完全空白,persona
-        // 留空串,BuildSystemPrompt 自回退内置默认)。
-        const std::string law_path = lubancode::config::SystemPromptFilePath(*luban_dir);
-        const auto law_content = lubancode::config::ReadTextFileIfExists(law_path);
-        persona = lubancode::agent::ResolvePersona(std::string(), law_content.value_or(std::string()));
-        if (!persona.empty()) {
-            // 提示词运行时化(0.21.x):播种的法文件本来就是内置默认人格的
-            // 原样副本——CRLF 归一后跟嵌入默认逐字节相同,就当"用户没改过
-            // 法",人格留空,core 走运行时模块(prompts/core/*.md 用户文件
-            // 优先);真被用户改出内容差异,才整段替换 core,语义不变。
-            std::string normalized;
-            normalized.reserve(persona.size());
-            for (const char c : persona) {
-                if (c != '\r') {
-                    normalized += c;
+    } else if (!harness_spec.features.hermetic) {
+        if (const auto luban_dir = lubancode::config::HomeLubancodeDir(); luban_dir.has_value()) {
+            // 魂法分家:没有 CLI/配置指定的人格文件时,法从 ~/.lubancode/
+            // system_prompt.md 来(顶部注释剥掉;文件缺失或剥完全空白,persona
+            // 留空串,BuildSystemPrompt 自回退内置默认)。
+            const std::string law_path = lubancode::config::SystemPromptFilePath(*luban_dir);
+            const auto law_content = lubancode::config::ReadTextFileIfExists(law_path);
+            persona = lubancode::agent::ResolvePersona(std::string(), law_content.value_or(std::string()));
+            if (!persona.empty()) {
+                // 提示词运行时化(0.21.x):播种的法文件本来就是内置默认人格的
+                // 原样副本——CRLF 归一后跟嵌入默认逐字节相同,就当"用户没改过
+                // 法",人格留空,core 走运行时模块(prompts/core/*.md 用户文件
+                // 优先);真被用户改出内容差异,才整段替换 core,语义不变。
+                std::string normalized;
+                normalized.reserve(persona.size());
+                for (const char c : persona) {
+                    if (c != '\r') {
+                        normalized += c;
+                    }
                 }
-            }
-            if (normalized == lubancode::agent::DefaultPersona()) {
-                persona.clear();
-            } else {
-                law_source = trf("law.file", law_path);
+                if (normalized == lubancode::agent::DefaultPersona()) {
+                    persona.clear();
+                } else {
+                    law_source = trf("law.file", law_path);
+                }
             }
         }
     }
@@ -1350,10 +1389,13 @@ int RunCli(const std::vector<std::string>& args) {
                                       std::to_string(*probed) + " tokens)");
                 }
             }
-            // 魂:按配置的 soul 名读一次(缺文件不警告——管道输出保持干净),
-            // 拼在系统提示最后。
+            // 魂:按配置的 soul 名读一次(缺文件不警告——管道输出保持干净;
+            // hermetic 开启时不读个人 SOUL.md,避免污染评测实验),拼在系统提示最后。
             const std::string soul_content =
-                LoadSoulContentByName(once_config.soul.empty() ? "default" : once_config.soul, /*warn=*/false);
+                harness_spec.features.hermetic
+                    ? std::string()
+                    : LoadSoulContentByName(once_config.soul.empty() ? "default" : once_config.soul,
+                                            /*warn=*/false);
             // 墙钟预算定稿(one-shot 墙钟预算单):--time-budget 优先,其次
             // LUBANCODE_TIME_BUDGET_SECS;环境变量值认不得就当没给,stderr 明说。
             std::optional<OneShotTimeBudget> once_time_budget;
@@ -1370,7 +1412,8 @@ int RunCli(const std::vector<std::string>& args) {
             return AskOnce(once_config, cli_options.positional, cli_options.auto_confirm, theme, persona,
                             spinner_enabled,
                             settings_local, catalog_apply.base_instructions, soul_content,
-                            cli_options.package_dirs, harness_output_absolute, once_time_budget);
+                            cli_options.package_dirs, harness_output_absolute, once_time_budget,
+                            harness_spec);
         }
 
         // 交互模式缺连接时开欢迎页。用户可以直接添 provider，也可以明选
@@ -1401,6 +1444,7 @@ int RunCli(const std::vector<std::string>& args) {
         // 统一 Package 封装单:--package-dir 递给会话钉快照(阶段 3 挂载的
         // dev 层)与 /package 命令面。
         session_options.package_dirs = cli_options.package_dirs;
+        session_options.harness_spec = harness_spec;
         std::unique_ptr<lubancode::app::SessionStack> session_stack =
             lubancode::app::BuildSessionStack(session_options);
         session_options.stack = session_stack.get();

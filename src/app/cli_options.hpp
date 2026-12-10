@@ -53,6 +53,17 @@ struct CliOptions {
     //(选项优先)。
     int time_budget_secs = 0;
     bool time_budget_given = false;
+    // 分层 Harness 配置与消融开关:--harness-profile <minimal|standard|full>、
+    // --harness-features <+feat,-feat>、--harness-tools <+tool,-tool|t1,t2>、
+    // --hermetic / --no-hermetic、--print-harness。非法档名/未知特性名/矛盾依赖
+    // 在解析层即退 BadHarness,绝不静默忽略拼写错误污染消融实验。
+    std::string harness_profile;
+    bool harness_profile_given = false;
+    std::vector<std::string> harness_features;
+    std::vector<std::string> harness_tools;
+    bool hermetic = false;
+    bool no_hermetic = false;
+    bool print_harness = false;
 };
 
 // 墙钟预算秒数的合法区间:1 秒 ~ 7 天(再长就不是"预算"了)。
@@ -291,6 +302,7 @@ enum class CliAction {
     BadHook,                  // hook 子命令参数不对:人话已塞进 error_text
     RunUpdate,                // update 子命令:一键整包更新(GitHubRelease P1)
     BadUpdate,                // update 子命令参数不对:人话已塞进 error_text
+    BadHarness,               // --harness-* / --hermetic 参数或组合非法:人话在 error_text
 };
 
 struct ParsedCliArgs {

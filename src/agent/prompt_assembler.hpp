@@ -117,6 +117,10 @@ struct PromptOptions {
     // 开合,web/mcp/lsp 也以能力为准(不看上面的配置开关——开关是父会话
     // 的账,自定义 Agent 只认自己的有效工具表)。空 = 旧行为。
     std::optional<PromptCapabilities> capabilities;
+    // 分层 Harness 的极简宿主框定:真时在非 Plan 模式下省去 modes/default.md
+    // 切换铺垫,且 unattended 下改用不含验证教练指令的纯环境事实声明,用于测
+    // 模型原生能力基线。缺省 false 与既有拼装逐字节一致。
+    bool minimal_host_framing = false;
 };
 
 // 一段提示词的来源层。前五层是契约 §6.2 的模块五层;PackageProfile 是
@@ -238,5 +242,10 @@ std::string ModeInstructionSegment(bool plan_mode);
 // time_budget_secs 有值时末尾添一句总预算(one-shot 墙钟预算单)。
 std::string UnattendedInstructionSegment(const std::string& language,
                                          std::optional<int> time_budget_secs = std::nullopt);
+
+// 极简档(minimal_host_framing)无人值守环境约束:只陈述"无人工交互/勿起交互程序"
+// 的客观运行边界(及可选墙钟总预算),不注入"收尾前实测"等教练式工作流脚手架。
+std::string MinimalUnattendedInstructionSegment(const std::string& language,
+                                                std::optional<int> time_budget_secs = std::nullopt);
 
 }  // namespace lubancode::agent

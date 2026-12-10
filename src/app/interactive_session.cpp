@@ -986,7 +986,7 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // ——超大工具结果的保命索(token 轴口径)还在,不会真的爆掉;
         // 工具循环中途的溢出由 loop 的压力通报(HandleContextPressure)另走
         // mid-turn 路。
-        if (context_tracker.ShouldAutoCompact()) {
+        if (opts_.harness_spec.features.compact && context_tracker.ShouldAutoCompact()) {
             lubancode::app::TryRunCompact(/*midturn=*/false, MakeCompactInputs());
         }
     } else {
@@ -1160,8 +1160,10 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // 写前作用域闸(AGENTS.md 作用域单 P0):主 Agent 的账在会话栈上,
         // Resolver 三路共用同一只。嵌套 AGENTS.md 首次写入前拦下注入,重试
         // 放行;root->cwd 基线已预登记,同 scope 不重复拦。
-        turn.scope_gate = lubancode::tools::BuildScopeGateCallback(stack_.instruction_resolver,
-                                                                   stack_.instruction_scope_state);
+        if (opts_.harness_spec.features.project_docs) {
+            turn.scope_gate = lubancode::tools::BuildScopeGateCallback(stack_.instruction_resolver,
+                                                                       stack_.instruction_scope_state);
+        }
         turn.approval_observer = [this](bool asked, bool allowed) {
             loop_wiring_.NotePermissionWait(asked, allowed);
         };

@@ -211,7 +211,7 @@ void AddEvolutionStoreSelections(lubancode::package::PackageMountInput& input);
 lubancode::package::PackageMountInput BuildSessionPackageMountInput(
     const lubancode::config::Config& config, const std::vector<std::string>& package_dirs,
     const lubancode::package::PackageTrustSnapshot& pinned_trust,
-    std::vector<std::string>* warnings = nullptr);
+    std::vector<std::string>* warnings = nullptr, bool hermetic = false);
 
 // P0-4 环境快照的取材件(§9.1):定义在 interactive_session_assembly.cpp,
 // 单发轨迹断档单起 one_shot 与交互会话共用(实现住在哪只是链接事,口径
@@ -219,5 +219,9 @@ lubancode::package::PackageMountInput BuildSessionPackageMountInput(
 lubancode::trajectory::ToolsetSummary BuildToolsetSummary(
     const std::vector<std::unique_ptr<lubancode::tools::Tool>>& tools);
 nlohmann::json BuildRedactedConfigSnapshot(const lubancode::config::Config& config);
+lubancode::agent::PromptCapabilities BuildHarnessPromptCapabilities(
+    const lubancode::tools::ToolRegistry& registry);
+void AttachHarnessSnapshot(nlohmann::json& config_snapshot_redacted, const HarnessSpec& harness,
+                           const lubancode::tools::ToolRegistry& registry);
 
 }  // namespace lubancode::app

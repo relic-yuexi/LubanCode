@@ -12,6 +12,7 @@
 
 #include "agent/agent.hpp"
 #include "app/commands/session_commands.hpp"  // CompactSessionInputs / HandleContextPressure
+#include "app/harness_spec.hpp"
 #include "cli/theme.hpp"
 #include "config/config.hpp"
 #include "config/settings_local.hpp"
@@ -68,6 +69,7 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
             const std::string& model_instructions = std::string(), const std::string& soul_content = std::string(),
             const std::vector<std::string>& package_dirs = std::vector<std::string>{},
             const std::string& harness_output = std::string(),
-            const std::optional<OneShotTimeBudget>& time_budget = std::nullopt);
+            const std::optional<OneShotTimeBudget>& time_budget = std::nullopt,
+            const HarnessSpec& harness_spec = HarnessSpec{});
 
 }  // namespace lubancode::app

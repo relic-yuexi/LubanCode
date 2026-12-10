@@ -355,11 +355,14 @@ endif()
 # ---------------------------------------------------------------------------
 set(_lubancode_prompts_dir "${CMAKE_CURRENT_SOURCE_DIR}/src/prompts")
 set(_lubancode_embedded_prompts "${CMAKE_BINARY_DIR}/generated/embedded_prompts.hpp")
+file(GLOB_RECURSE _lubancode_prompt_profile_modules CONFIGURE_DEPENDS
+  "${_lubancode_prompts_dir}/profiles/*.md")
 file(GLOB _lubancode_prompt_modules CONFIGURE_DEPENDS
   "${_lubancode_prompts_dir}/core/*.md"
   "${_lubancode_prompts_dir}/features/*.md"
   "${_lubancode_prompts_dir}/platforms/*.md"
   "${_lubancode_prompts_dir}/modes/*.md")
+list(APPEND _lubancode_prompt_modules ${_lubancode_prompt_profile_modules})
 add_custom_command(
   OUTPUT "${_lubancode_embedded_prompts}"
   COMMAND ${CMAKE_COMMAND}
@@ -1435,6 +1438,7 @@ add_library(lubancode_app STATIC
   # 空闲拍收账,收口即刻还输入框)。
   src/app/turn_memory_extractor.cpp
   src/app/runtime_profile.cpp
+  src/app/harness_spec.cpp
   src/app/tool_runtime.cpp
   src/app/turn_runner.cpp
   # 骨架拆解批二余款:终端画屏的事件流 sink(Callbacks 老路拔除后,显示

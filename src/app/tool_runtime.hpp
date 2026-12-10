@@ -25,6 +25,7 @@
 
 #include "api/backend.hpp"
 #include "agent/agent_profile_resolver.hpp"  // AgentProfileResolveEnvironment:阶段 3 解析环境
+#include "app/harness_spec.hpp"
 #include "cli/theme.hpp"
 #include "runtime/worktree.hpp"
 #include "config/config.hpp"
@@ -79,6 +80,9 @@ lubancode::memory::Options MemoryOptionsFromConfig(const lubancode::config::Memo
 // 干"搜了再读再总结"正合适)。
 lubancode::tools::ToolRegistry BuildBaseToolRegistry(const std::vector<lubancode::tools::SkillMeta>& skills,
                                                      const lubancode::config::SearchConfig& search_config);
+lubancode::tools::ToolRegistry BuildBaseToolRegistryForHarness(
+    const std::vector<lubancode::tools::SkillMeta>& skills,
+    const lubancode::config::SearchConfig& search_config, const HarnessSpec& harness);
 
 // 自定义 Agent 的解析体(统一封装单阶段 3/6,自 ToolRuntime 的 resolver
 // lambda 折出):AgentCatalog 现扫(包层成品件从给定快照折来并入;快照空
@@ -95,6 +99,8 @@ std::optional<lubancode::tools::CustomAgentMaterial> ResolveCustomAgentMaterial(
 // Explore 的硬边界落在工具表，不只写在提示词里。只给文件读取、代码
 // 搜索与网页查阅；命令、写入、技能和外挂工具一概不挂。
 lubancode::tools::ToolRegistry BuildExploreToolRegistry(const lubancode::config::SearchConfig& search_config);
+lubancode::tools::ToolRegistry BuildExploreToolRegistryForHarness(
+    const lubancode::config::SearchConfig& search_config, const HarnessSpec& harness);
 
 // M8:一个已经跑起来的 MCP 服务器运行时状态——协议客户端本体,加上握手时
 // 拿到的工具清单。/mcp 命令、注册进 registry 都要用这个。
@@ -125,7 +131,8 @@ std::vector<McpServerRuntime> StartMcpServers(
 // 不会因为注册了两份就多起一个进程)。packaged MCP(带 package_origin)
 // 的注册名用 wire 服务段、说明前缀用带点 canonical 名,注册元数据记
 // ToolOrigin(阶段 5 来源账)。
-void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::tools::ToolRegistry& registry);
+void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::tools::ToolRegistry& registry,
+                      const HarnessSpec* harness = nullptr);
 
 // M7:一条插件工具的挂载记录,/plugins 命令展示用。
 struct PluginMountInfo {
@@ -146,7 +153,7 @@ struct PluginMountInfo {
 // 阶段 4):adapter 引用 ManifestLuaRuntime 接管的 state,不走 process 帧。
 void PublishPackagedPlugins(const lubancode::package::PackageCodeMountResult& staged,
                             lubancode::tools::ToolRegistry& registry, std::vector<PluginMountInfo>& mounted,
-                            bool report);
+                            bool report, const HarnessSpec* harness = nullptr);
 
 // 发布段的 embedded-lua 半边(阶段 4):Package 事务暂存、已被 owner 接管
 // (Adopt)的 Lua 插件逐件工具造 ManifestLuaToolAdapter(wire 覆盖名 +
@@ -154,7 +161,7 @@ void PublishPackagedPlugins(const lubancode::package::PackageCodeMountResult& st
 // 里记账(kind 记 package-embedded-lua)。
 void PublishPackagedLuaPlugins(const std::vector<lubancode::runtime::ManifestLuaPlugin*>& plugins,
                                lubancode::tools::ToolRegistry& registry, std::vector<PluginMountInfo>& mounted,
-                               bool report);
+                               bool report, const HarnessSpec* harness = nullptr);
 
 // M7:扫两类插件(<主目录>/.lubancode/plugins 下的 *.dll 和 *.lua),挂进
 // 目标 registry——主表与子代理表都挂(子代理与 main 同能力,独立任务
@@ -177,7 +184,8 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
                       detail::kEmptyPluginManifests,
                   std::vector<std::string>& process_warnings = detail::kEmptyPluginWarnings,
                   const std::string& project_root_utf8 = std::string(),
-                  const lubancode::config::PluginTrustStore* project_trust = nullptr);
+                  const lubancode::config::PluginTrustStore* project_trust = nullptr,
+                  bool skip_user_home = false, const HarnessSpec* harness = nullptr);
 
 // 一场会话的工具全栈:主循环表、子代理表、(交互模式的)Explore 只读表,
 // 连同它们背后的拥有者——MCP 子进程(mcp_servers_)、插件宿主(plugin_host_)、
@@ -225,6 +233,8 @@ public:
         std::optional<lubancode::tools::DeferredToolMode> deferred_mode;
         // 原生路的搜索变体("regex"/"bm25";目录声明,装配层原样递进)。
         std::string native_server_tool_search;
+        // 分层 Harness 与消融规格(缺省 configured=false,与既有全量装配逐字节一致)。
+        HarnessSpec harness;
     };
 
     ToolRuntime(const lubancode::config::Config& config, const lubancode::cli::Theme& theme,
@@ -391,6 +401,7 @@ private:
     // 阶段 3:自定义 Agent 解析环境的静态半份(技能/MCP 名单、角色路由、
     // 思考档表——构造时定格)。权限档是会话活账,供应商回调里现读。
     lubancode::agent::AgentProfileResolveEnvironment resolve_env_static_;
+    HarnessSpec harness_;
 };
 
 }  // namespace lubancode::app

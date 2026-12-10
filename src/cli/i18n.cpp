@@ -67,7 +67,14 @@ const Entry kZhCN[] = {
      "                         工具调用这些运行必需的上下文照样追加,不受影响。压过配置文件里的\n"
      "                         system_prompt_file 字段,也压过 ~/.lubancode/system_prompt.md\n"
      "  --reset-system-prompt  把 ~/.lubancode/system_prompt.md(法)还原成内置默认,旧文件挪成\n"
-     "                         system_prompt.md.bak(同 /prompt reset,只是不进交互、打结果就退)\n"},
+     "                         system_prompt.md.bak(同 /prompt reset,只是不进交互、打结果就退)\n"
+     "  --harness-profile <档> 评测分层预设:minimal(最薄提示+核心文件/命令四件套)、standard(单\n"
+     "                         Agent 标准 Coding+压缩+催验证)、full(全特性开启);选档默认开 hermetic\n"
+     "  --harness-features <表> 消融开关叠加(+开/-关,逗号分隔):memory,skills,lsp,mcp,plugins,web,\n"
+     "                         subagent,tool_search,ptc,compact,view_fold,goal_verify,todo,project_docs,hermetic\n"
+     "  --harness-tools <表>   工具面微调(+search,-write_file 增减,或无符号列表精确锁定白名单)\n"
+     "  --hermetic / --no-hermetic 强制开启/关闭本机个人材料(~/.lubancode 魂/法/提示词/全局插件)隔离\n"
+     "  --print-harness        打印解析后的 Harness 生效规格与 SHA-256 指纹(JSON)后退出\n"},
     {"help.scaffold",
      "魂法分家(首次启动自动生成,缺了每次启动补齐,已存在不覆盖):\n"
      "  ~/.lubancode/system_prompt.md  \"法\"——系统提示词人格段,改它定制行为;内容剥掉顶部注释后\n"
@@ -2266,7 +2273,14 @@ const Entry kEn[] = {
      "                         ~/.lubancode/system_prompt.md\n"
      "  --reset-system-prompt  restore ~/.lubancode/system_prompt.md to the built-in default; the old\n"
      "                         file is kept as system_prompt.md.bak (same as /prompt reset, but\n"
-     "                         non-interactive: prints the result and exits)\n"},
+     "                         non-interactive: prints the result and exits)\n"
+     "  --harness-profile <p>  evaluation harness tier: minimal (thin prompt + 4 core file/shell tools),\n"
+     "                         standard (single-agent coding + compaction + verify nudge), or full\n"
+     "  --harness-features <f> ablation toggles (+on/-off, comma-separated): memory,skills,lsp,mcp,plugins,\n"
+     "                         web,subagent,tool_search,ptc,compact,view_fold,goal_verify,todo,project_docs,hermetic\n"
+     "  --harness-tools <list> fine-grained tool delta (+search,-write_file) or exact allowlist\n"
+     "  --hermetic / --no-hermetic toggle isolation from personal ~/.lubancode prompts/soul/extensions\n"
+     "  --print-harness        print the resolved harness spec and SHA-256 digest as JSON and exit\n"},
     {"help.scaffold",
      "Prompt scaffold (auto-generated on first launch, re-created if missing, never overwritten):\n"
      "  ~/.lubancode/system_prompt.md  the \"law\" - persona segment of the system prompt; edit it to\n"

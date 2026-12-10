@@ -84,7 +84,8 @@ std::vector<lubancode::tools::SkillMeta> LoadSessionSkills(
 //(谁都没批,code 件一律待信任,拦得住);reload 复用这份钉住的账(见
 // 控制器的 ReloadPackages),code 门禁会话启动定终身(契约 §7.1)。
 std::shared_ptr<const lubancode::package::PackageSnapshot> BuildStartupPackageSnapshot(
-    const lubancode::config::Config& config, const std::vector<std::string>& package_dirs) {
+    const lubancode::config::Config& config, const std::vector<std::string>& package_dirs,
+    bool hermetic) {
     lubancode::package::PackageTrustSnapshot trust;
     if (const auto path = lubancode::package::PackageTrustStore::DefaultStorePath();
         path.has_value()) {
@@ -95,7 +96,8 @@ std::shared_ptr<const lubancode::package::PackageSnapshot> BuildStartupPackageSn
         trust = store.Snapshot();
     }
     return lubancode::package::BuildPackageSnapshot(
-        BuildSessionPackageMountInput(config, package_dirs, trust), /*generation=*/1);
+        BuildSessionPackageMountInput(config, package_dirs, trust, nullptr, hermetic),
+        /*generation=*/1);
 }
 
 }  // namespace
@@ -125,11 +127,14 @@ static std::string BuildBaselineInstructions(const lubancode::config::ProjectIns
 // 启停账每次现读(disable 只落账不拆在跑的,重折时才见效)。
 lubancode::package::PackageMountInput BuildSessionPackageMountInput(
     const lubancode::config::Config& config, const std::vector<std::string>& package_dirs,
-    const lubancode::package::PackageTrustSnapshot& pinned_trust, std::vector<std::string>* warnings) {
+    const lubancode::package::PackageTrustSnapshot& pinned_trust, std::vector<std::string>* warnings,
+    bool hermetic) {
     lubancode::package::PackageMountInput input;
     lubancode::package::ScanOptions& scan = input.scan;
-    if (const auto home_lubancode = lubancode::config::HomeLubancodeDir(); home_lubancode.has_value()) {
-        scan.user_root = lubancode::platform::Utf8ToPath(*home_lubancode) / "packages";
+    if (!hermetic) {
+        if (const auto home_lubancode = lubancode::config::HomeLubancodeDir(); home_lubancode.has_value()) {
+            scan.user_root = lubancode::platform::Utf8ToPath(*home_lubancode) / "packages";
+        }
     }
     scan.project_root = std::filesystem::current_path() / ".lubancode" / "packages";
     if (const auto official = lubancode::platform::OfficialPackagesDir(); official.has_value()) {
@@ -158,28 +163,31 @@ lubancode::package::PackageMountInput BuildSessionPackageMountInput(
     input.external.agents.insert("Explore");
     // 只取名单喂信任扫描输入——冲突播报归正式装配那一趟(RefreshSkills/
     // LoadSessionSkills),这里静默,否则同名冲突每扫一遍播一遍。
-    for (const auto& meta : lubancode::tools::LoadSkills(CurrentDirUtf8(),
-                                                         lubancode::config::PersonalMaterialsHomeDir(),
-                                                         lubancode::platform::OfficialSkillsDir(), {},
-                                                         /*report_collisions=*/false)) {
+    for (const auto& meta : lubancode::tools::LoadSkills(
+             CurrentDirUtf8(),
+             hermetic ? std::nullopt : lubancode::config::PersonalMaterialsHomeDir(),
+             lubancode::platform::OfficialSkillsDir(), {},
+             /*report_collisions=*/false)) {
         input.external.skills.insert(meta.name);
     }
     input.trust = pinned_trust;
     // 启停账的只读快照(阶段 6):每次折输入现读——enable/disable 只落账,
     // 生效靠下一折(下回启动或 reload)。读不动警告 + 按全启用续(启停是
     // "别挂谁"的账,不是放行账,缺省态是启用)。
-    if (const auto path = lubancode::package::PackageStateStore::DefaultStatePath(); path.has_value()) {
-        auto [store, load_error] = lubancode::package::PackageStateStore::Load(path);
-        if (load_error.has_value()) {
-            if (warnings != nullptr) {
-                warnings->push_back("[package] " + *load_error);
-            } else {
-                TermOut() << "[package] " << *load_error << "\n";
+    if (!hermetic) {
+        if (const auto path = lubancode::package::PackageStateStore::DefaultStatePath(); path.has_value()) {
+            auto [store, load_error] = lubancode::package::PackageStateStore::Load(path);
+            if (load_error.has_value()) {
+                if (warnings != nullptr) {
+                    warnings->push_back("[package] " + *load_error);
+                } else {
+                    TermOut() << "[package] " << *load_error << "\n";
+                }
             }
+            input.state = store.Snapshot();
         }
-        input.state = store.Snapshot();
+        AddEvolutionStoreSelections(input);
     }
-    AddEvolutionStoreSelections(input);
     return input;
 }
 
@@ -301,29 +309,48 @@ std::function<lubancode::tools::DetachedAgentBackend()> SessionStack::BuildFroze
 SessionStack::SessionStack(const InteractiveSessionOptions& options)
     : config_result(options.config_result),
       model_catalog(options.model_catalog),
-      home_dir(lubancode::config::PersonalMaterialsHomeDir()),
+      home_dir(options.harness_spec.features.hermetic ? std::nullopt
+                                                      : lubancode::config::PersonalMaterialsHomeDir()),
       official_skills_dir(lubancode::platform::OfficialSkillsDir()),
-      package_snapshot(BuildStartupPackageSnapshot(config_result.config, options.package_dirs)),
-      skills(LoadSessionSkills(home_dir, official_skills_dir, *package_snapshot.load())),
-      skills_segment(lubancode::tools::BuildSkillsPromptSegment(skills)),
+      package_snapshot(BuildStartupPackageSnapshot(config_result.config, options.package_dirs,
+                                                   options.harness_spec.features.hermetic)),
+      skills(options.harness_spec.features.skills
+                 ? LoadSessionSkills(home_dir, official_skills_dir, *package_snapshot.load())
+                 : std::vector<lubancode::tools::SkillMeta>{}),
+      skills_segment(options.harness_spec.features.skills
+                         ? lubancode::tools::BuildSkillsPromptSegment(skills)
+                         : std::string()),
       home_lubancode(lubancode::config::HomeLubancodeDir()),
-      prompts_dir(home_lubancode.has_value() ? (*home_lubancode + "/prompts") : std::string()),
-      project_memory(BuildProjectMemory(config_result.config, lubancode::config::StateRootDir(),
-                                        options.executable)),
+      prompts_dir((!options.harness_spec.features.hermetic && home_lubancode.has_value())
+                      ? (*home_lubancode + "/prompts")
+                      : std::string()),
+      project_memory(options.harness_spec.features.memory
+                         ? BuildProjectMemory(config_result.config, lubancode::config::StateRootDir(),
+                                              options.executable)
+                         : nullptr),
       // 作用域单 P1/P2:Resolver 按会话口径装配——全局层(~/.lubancode/
-      // AGENTS.md,存在才生效)与 fallback 名单(project_doc_fallback_
-      // filenames,显式配置才生效)。默认构造不带这两样,行为与从前一致。
-      instruction_resolver(std::make_shared<const lubancode::config::ProjectInstructionResolver>(
-          lubancode::config::SessionResolverOptions(
-              config_result.config.project_doc_fallback_filenames))),
+      // AGENTS.md,存在才生效;hermetic 下剥掉)与 fallback 名单(project_doc_
+      // fallback_filenames,显式配置才生效)。
+      instruction_resolver([&] {
+          auto resolver_opts = lubancode::config::SessionResolverOptions(
+              config_result.config.project_doc_fallback_filenames);
+          if (options.harness_spec.features.hermetic) {
+              resolver_opts.global_instructions_path.reset();
+          }
+          return std::make_shared<const lubancode::config::ProjectInstructionResolver>(
+              std::move(resolver_opts));
+      }()),
       instruction_scope_state(std::make_shared<lubancode::tools::InstructionScopeState>()),
-      // 作用域单 P0:baseline 字符串改由共用的 Resolver 出账(同一只手,
-      // 零退化——格式与旧 LoadProjectInstructions 逐字节一致,单测钉死)。
-      project_instructions(BuildBaselineInstructions(*instruction_resolver,
-                                                     std::filesystem::current_path())),
-      project_instruction_sources(BuildBaselineSources(*instruction_resolver,
-                                                       std::filesystem::current_path())),
-      global_skills_root(home_lubancode.has_value()
+      // 作用域单 P0:baseline 字符串改由共用的 Resolver 出账(project_docs 关时不注)。
+      project_instructions(options.harness_spec.features.project_docs
+                               ? BuildBaselineInstructions(*instruction_resolver,
+                                                           std::filesystem::current_path())
+                               : std::string()),
+      project_instruction_sources(options.harness_spec.features.project_docs
+                                      ? BuildBaselineSources(*instruction_resolver,
+                                                             std::filesystem::current_path())
+                                      : std::vector<std::string>{}),
+      global_skills_root((!options.harness_spec.features.hermetic && home_lubancode.has_value())
                              ? lubancode::tools::Utf8ToPath(*home_lubancode) / "skills"
                              : std::filesystem::path()),
       project_skills_root(lubancode::tools::Utf8ToPath(CurrentDirUtf8()) / ".lubancode" / "skills"),
@@ -334,16 +361,22 @@ SessionStack::SessionStack(const InteractiveSessionOptions& options)
       // 能力档位的事,选了 all 切到不认的模型要重校验,全局写死反而害事。
       current_think_history(std::make_shared<lubancode::api::ReasoningHistoryMode>()),
       current_model_instructions(std::make_shared<std::string>()),
-      current_soul_name(config_result.config.soul.empty() ? "default" : config_result.config.soul),
-      current_soul(std::make_shared<std::string>(LoadSoulContentByName(current_soul_name, /*warn=*/true))),
+      current_soul_name(options.harness_spec.features.hermetic
+                            ? std::string("off")
+                            : (config_result.config.soul.empty() ? "default" : config_result.config.soul)),
+      current_soul(std::make_shared<std::string>(
+          options.harness_spec.features.hermetic
+              ? std::string()
+              : LoadSoulContentByName(current_soul_name, /*warn=*/true))),
       // Soul 会话冻结单 P0:开场的会话快照 = configured 默认值的定格拷贝,
       // 未锁定(/soul 在首请求前可改草稿;锁定后定格,见 §5.1)。此后
       // current_* 是默认值活账,soul_session 是本会话账,两本分开走。
       soul_session(std::make_shared<lubancode::runtime::SessionSoulSnapshot>(
-          lubancode::runtime::SessionSoulSnapshot{current_soul_name, *current_soul,
-                                                  "config:" + current_soul_name,
-                                                  lubancode::runtime::SessionSoulContentHash(*current_soul),
-                                                  /*revision=*/0, /*locked=*/false})),
+          lubancode::runtime::SessionSoulSnapshot{
+              current_soul_name, *current_soul,
+              options.harness_spec.features.hermetic ? "harness:hermetic" : ("config:" + current_soul_name),
+              lubancode::runtime::SessionSoulContentHash(*current_soul),
+              /*revision=*/0, /*locked=*/false})),
       wrapped_backend(real_backend, options.theme, options.spinner_enabled),
       context_tracker(config_result.config.context_window_tokens),
       detached_skills(skills),
@@ -421,6 +454,7 @@ std::unique_ptr<SessionStack> BuildSessionStack(const InteractiveSessionOptions&
     // 的装配全收进 ToolRuntime(引用寿命由成员声明顺序保住),交互与单发
     // 共用一套;会话可变的钩子在下面接着灌。
     lubancode::app::ToolRuntime::Options runtime_options;
+    runtime_options.harness = options.harness_spec;
     runtime_options.with_explore = true;
     runtime_options.with_ask_user = spinner_enabled;
     runtime_options.ask_user_handler = [theme](const lubancode::tools::AskUserQuestion& question) {
@@ -586,8 +620,10 @@ std::unique_ptr<SessionStack> BuildSessionStack(const InteractiveSessionOptions&
 
     // 作用域单 P0(§7.1):root->cwd 基线已拼进主系统提示,同 scope 的写
     // 不重复拦。内容逐字节对上且未截断才登记——口径见 MarkBaselineSeen。
-    lubancode::tools::MarkBaselineSeen(*stack->instruction_resolver, *stack->instruction_scope_state,
-                                       std::filesystem::current_path(), stack->project_instructions);
+    if (options.harness_spec.features.project_docs) {
+        lubancode::tools::MarkBaselineSeen(*stack->instruction_resolver, *stack->instruction_scope_state,
+                                           std::filesystem::current_path(), stack->project_instructions);
+    }
     return stack;
 }
 
