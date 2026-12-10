@@ -641,7 +641,6 @@ TEST_CASE("Trajectory Export: AttachHarnessSnapshot 随 V3 环境快照落进 ha
 
     lubancode::trajectory::v3::EventDraft ended;
     ended.kind = lubancode::trajectory::v3::EventKindV3::SessionEnded;
-    ended.status = lubancode::trajectory::v3::OpStatus::Done;
     ended.payload = nlohmann::json::object();
     REQUIRE(writer->AppendEvent(std::move(ended), lubancode::trajectory::v3::Durability::PowerLoss).status ==
             lubancode::trajectory::v3::WriteReceipt::Status::Committed);
