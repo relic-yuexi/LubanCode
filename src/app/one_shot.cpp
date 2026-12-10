@@ -176,7 +176,8 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
             const lubancode::config::SettingsLocal& settings_local,
             const std::string& model_instructions, const std::string& soul_content,
             const std::vector<std::string>& package_dirs, const std::string& harness_output,
-            const std::optional<OneShotTimeBudget>& time_budget) {
+            const std::optional<OneShotTimeBudget>& time_budget,
+            const HarnessSpec& harness_spec) {
     // app-server 防守(app-server 单:绝不能把子命令当单发问题送进 AskOnce
     // ——那会在协议管线上打出一坨终端文案,搅坏 stdout 分帧)。旗标在
     // ParseCliArgs/RunCli 两层都拦了,这里守最后一道:问题正文恰是裸
@@ -185,7 +186,8 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
         std::cerr << "app-server 是子命令,不是问题;该走协议主循环,不进单发\n";
         return 2;
     }    // M9:技能扫描,理由同 InteractiveLoop——单发模式也该能用技能。
-    const std::optional<std::string> home_dir = lubancode::config::PersonalMaterialsHomeDir();
+    const std::optional<std::string> home_dir =
+        harness_spec.features.hermetic ? std::nullopt : lubancode::config::PersonalMaterialsHomeDir();
     // Package 会话钉快照(统一封装单阶段 3;阶段 6 起与交互会话共用
     // BuildSessionPackageMountInput 一只折算):单发一场即一会话,启动装配
     // 一次,跑完即弃。信任账同样在此钉住(读不动警告 + 空白续),启停账
@@ -201,34 +203,51 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     }
     const std::shared_ptr<const lubancode::package::PackageSnapshot> package_snapshot =
         lubancode::package::BuildPackageSnapshot(
-            lubancode::app::BuildSessionPackageMountInput(config, package_dirs, pinned_trust),
+            lubancode::app::BuildSessionPackageMountInput(config, package_dirs, pinned_trust, nullptr,
+                                                          harness_spec.features.hermetic),
             /*generation=*/1);
-    const std::vector<lubancode::tools::SkillMeta> skills = lubancode::tools::LoadSkills(
-        CurrentDirUtf8(), home_dir, lubancode::platform::OfficialSkillsDir(),
-        lubancode::package::MountSkillRoots(package_snapshot->mount()));
-    const std::string skills_segment = lubancode::tools::BuildSkillsPromptSegment(skills);
+    const std::vector<lubancode::tools::SkillMeta> skills =
+        harness_spec.features.skills
+            ? lubancode::tools::LoadSkills(CurrentDirUtf8(), home_dir,
+                                           lubancode::platform::OfficialSkillsDir(),
+                                           lubancode::package::MountSkillRoots(package_snapshot->mount()))
+            : std::vector<lubancode::tools::SkillMeta>{};
+    const std::string skills_segment =
+        harness_spec.features.skills ? lubancode::tools::BuildSkillsPromptSegment(skills) : std::string();
 
-    // 提示词运行时化:单发模式同走用户模块目录,拼出去的结构跟交互模式一致。
+    // 提示词运行时化:单发模式同走用户模块目录,拼出去的结构跟交互模式一致;
+    // hermetic 开启时屏蔽宿主机 ~/.lubancode/prompts 用户覆盖,只用内置嵌入版。
     const auto home_lubancode = lubancode::config::HomeLubancodeDir();
     const std::string prompts_dir =
-        home_lubancode.has_value() ? (*home_lubancode + "/prompts") : std::string();
+        (!harness_spec.features.hermetic && home_lubancode.has_value())
+            ? (*home_lubancode + "/prompts")
+            : std::string();
     // 作用域单 P1:单发与交互同一套闸与口径——Resolver 按会话口径装配
-    //(全局层/fallback 名单),root->cwd 基线与逐 source 账一并出。
-    const auto instruction_resolver =
-        std::make_shared<const lubancode::config::ProjectInstructionResolver>(
-            lubancode::config::SessionResolverOptions(config.project_doc_fallback_filenames));
-    const lubancode::config::InstructionChain instruction_baseline =
-        instruction_resolver->ResolveForPath(std::filesystem::current_path());
-    const std::string project_instructions = instruction_baseline.content;
+    //(全局层/fallback 名单;hermetic 剥掉全局 AGENTS.md),project_docs 关时不注。
+    const auto instruction_resolver = [&] {
+        auto resolver_opts =
+            lubancode::config::SessionResolverOptions(config.project_doc_fallback_filenames);
+        if (harness_spec.features.hermetic) {
+            resolver_opts.global_instructions_path.reset();
+        }
+        return std::make_shared<const lubancode::config::ProjectInstructionResolver>(
+            std::move(resolver_opts));
+    }();
+    std::string project_instructions;
     std::vector<std::string> project_instruction_sources;
-    for (const std::filesystem::path& source : instruction_baseline.sources) {
-        project_instruction_sources.push_back(lubancode::tools::PathToUtf8(source));
-    }
     const auto instruction_scope_state = std::make_shared<lubancode::tools::InstructionScopeState>();
-    lubancode::tools::MarkBaselineSeen(*instruction_resolver, *instruction_scope_state,
-                                       std::filesystem::current_path(), project_instructions);
+    if (harness_spec.features.project_docs) {
+        const lubancode::config::InstructionChain instruction_baseline =
+            instruction_resolver->ResolveForPath(std::filesystem::current_path());
+        project_instructions = instruction_baseline.content;
+        for (const std::filesystem::path& source : instruction_baseline.sources) {
+            project_instruction_sources.push_back(lubancode::tools::PathToUtf8(source));
+        }
+        lubancode::tools::MarkBaselineSeen(*instruction_resolver, *instruction_scope_state,
+                                           std::filesystem::current_path(), project_instructions);
+    }
     std::shared_ptr<lubancode::memory::ProjectMemory> project_memory;
-    if (home_lubancode.has_value() && config.memory.enabled) {
+    if (harness_spec.features.memory && home_lubancode.has_value() && config.memory.enabled) {
         auto identity = lubancode::memory::ResolveProjectIdentity(
             std::filesystem::current_path(), lubancode::tools::Utf8ToPath(*home_lubancode));
         if (identity.has_value()) {
@@ -251,6 +270,7 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     // options 里:单发无 explore、无 ask_user、不挂 memory_save)。单发
     // 没有横幅与 /mcp、/plugins、/lsp、/tools 命令,挂载行/机制照旧。
     lubancode::app::ToolRuntime::Options runtime_options;
+    runtime_options.harness = harness_spec;
     // Package 会话钉快照递进工具栈(阶段 3/6 换供应商口):单发一场一会
     // 话、没有 reload,供应商固定回这一折;local 变量 package_snapshot
     // 声明在前、活得比 tool_runtime 久。
@@ -311,14 +331,16 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
         // 统一 Package 封装单阶段 3:包层 Profile 根,canonical 名在包里解析。
         agent_tool->SetPackageProfileRoots(lubancode::package::MountProfileRoots(package_snapshot->mount()));
         agent_tool->SetProjectInstructions(project_instructions);
-        // 作用域单 P0:单发的子代理与 main 共用同一只 Resolver。
-        agent_tool->SetInstructionResolver(instruction_resolver);
+        // 作用域单 P0:单发的子代理与 main 共用同一只 Resolver(project_docs 开启时)。
+        if (harness_spec.features.project_docs) {
+            agent_tool->SetInstructionResolver(instruction_resolver);
+        }
         // 病十(批三):四段开关随皮走——单发的子代理与 main 同段(mcp/web/
-        // lsp 按配置、platforms 按 wire),不再走"四段不传"的薄壳。
+        // lsp 按配置与 harness 开关、platforms 按 wire),不再走"四段不传"的薄壳。
         lubancode::agent::AgentProfile subagent_profile;
-        subagent_profile.prompt_sections.mcp = !config.mcp_servers.empty();
-        subagent_profile.prompt_sections.web = config.search.Configured();
-        subagent_profile.prompt_sections.lsp = !config.lsp_servers.empty();
+        subagent_profile.prompt_sections.mcp = harness_spec.features.mcp && !config.mcp_servers.empty();
+        subagent_profile.prompt_sections.web = harness_spec.features.web && config.search.Configured();
+        subagent_profile.prompt_sections.lsp = harness_spec.features.lsp && !config.lsp_servers.empty();
         subagent_profile.prompt_sections.wire = lubancode::config::ProviderWireName(config.wire);
         // 运行策略同级(规格根因一):单发模式的子代理也吃 main 的有效
         // profile 派生份——输出上限/上下文窗口/续跑次数同一份,不落回
@@ -360,11 +382,16 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     prompt_options.skills_segment = skills_segment;
     prompt_options.project_instructions = project_instructions;
     prompt_options.project_instruction_sources = project_instruction_sources;
-    prompt_options.mcp = !config.mcp_servers.empty();
-    prompt_options.web = config.search.Configured();
-    prompt_options.lsp = !config.lsp_servers.empty();
+    prompt_options.mcp = harness_spec.features.mcp && !config.mcp_servers.empty();
+    prompt_options.web = harness_spec.features.web && config.search.Configured();
+    prompt_options.lsp = harness_spec.features.lsp && !config.lsp_servers.empty();
     prompt_options.wire = lubancode::config::ProviderWireName(config.wire);
     prompt_options.prompts_dir = prompts_dir;  // 运行时模块:构造时现读现拼
+    prompt_options.profile = harness_spec.prompt_profile;
+    prompt_options.minimal_host_framing = harness_spec.minimal_host_framing;
+    if (harness_spec.configured) {
+        prompt_options.capabilities = lubancode::app::BuildHarnessPromptCapabilities(registry);
+    }
     // 统一 Package 封装单阶段 3:包层 Profile 根(canonical 名在包里解析)。
     prompt_options.package_profile_roots = lubancode::package::MountProfileRoots(package_snapshot->mount());
     // 无人值守(one-shot 无人值守适配):单发没人回答提问(ask_user 已关),
@@ -402,10 +429,11 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     once_agent_profile.prompt_sections.lsp = prompt_options.lsp;
     once_agent_profile.prompt_sections.wire = prompt_options.wire;
     once_agent_profile.runtime = main_profile;
+    const std::string effective_soul = harness_spec.features.hermetic ? std::string() : soul_content;
     once_agent_profile.system_prompt = lubancode::agent::WithSoul(
         lubancode::agent::WithModelInstructions(
             lubancode::agent::AssembleSystemPrompt(prompt_options), model_instructions),
-        soul_content);
+        effective_soul);
     // tool_search 的索引段(从前由 DeferredIndexBackend 现拼):皮上的活口,
     // Agent 拼请求时现查;单发只跑一轮,行为与从前逐字节一致。动态工具 P1:
     // proxy 模式不注索引段(system 恒定,§8.1),改灌解引用器与执行资格。
@@ -433,6 +461,7 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     // 环境快照要在皮 move 进 loop 前留一份系统提示(§9.1 的真值取材)。
     const std::string oneshot_system_prompt = once_agent_profile.system_prompt;
     lubancode::agent::Agent loop(wrapped_backend, registry, std::move(once_agent_profile));
+    loop.context().set_structural_compression_enabled(harness_spec.features.view_fold);
     std::string turn_context;
     if (project_memory != nullptr) {
         // 单发模式的问题就是用户提问,query_origin=user 才跑检索。
@@ -482,6 +511,8 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
         environment_facts.toolset = lubancode::app::BuildToolsetSummary(registry.All());
         environment_facts.project_instruction_refs = project_instruction_sources;
         environment_facts.config_snapshot_redacted = lubancode::app::BuildRedactedConfigSnapshot(config);
+        lubancode::app::AttachHarnessSnapshot(environment_facts.config_snapshot_redacted, harness_spec,
+                                              registry);
         if (!config.think.empty()) {
             environment_facts.model_parameters["reasoning_effort"] = config.think;
         }
@@ -623,7 +654,7 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
         in.trajectory_wire = oneshot_wire;
         return in;
     };
-    {
+    if (harness_spec.features.compact) {
         lubancode::agent::AgentWiring oneshot_wiring = loop.wiring();
         oneshot_wiring.on_context_pressure =
             BuildOneShotContextWiring(make_oneshot_compact_inputs).on_context_pressure;
@@ -659,8 +690,11 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
     turn.model_images_dir = oneshot_artifacts.generic_string();
     turn.tool_artifact_dir = oneshot_artifacts.generic_string();
     // 作用域单 P0:单发 main 的写前作用域闸(嵌套 AGENTS.md 首写拦下注入,
-    // 重试放行)。
-    turn.scope_gate = lubancode::tools::BuildScopeGateCallback(instruction_resolver, instruction_scope_state);
+    // 重试放行;project_docs 关时不挂)。
+    if (harness_spec.features.project_docs) {
+        turn.scope_gate =
+            lubancode::tools::BuildScopeGateCallback(instruction_resolver, instruction_scope_state);
+    }
     // 单发轨迹断档单:账本/栅栏递进 RunTurn(模型边界/usage/工具事件/子代理
     // 派工全接同一口,与交互会话同一套装配);单发的问题就是用户提问,
     // trigger=external_user。
@@ -686,13 +720,13 @@ int AskOnce(const lubancode::config::Config& config, const std::string& question
                             unattended_chinese);
         turn.wall_budget = &*wall_budget;
     }
-    {
+    if (harness_spec.features.goal_verify) {
         // 收工前催验证:模型不带工具调用就收口时,写了没验/todo 未完就再
         // 递一条 user 消息跑一轮(整场至多两回,剩不足 60 秒不催)。续跑
         // 消息走 DriveTurn 的续投源,正规 user 消息落账,不在 loop 里硬塞。
         lubancode::agent::VerifyNudgeOptions verify_options;
         verify_options.agent = &loop;
-        verify_options.todo_state = todo_state;
+        verify_options.todo_state = harness_spec.features.todo ? todo_state : nullptr;
         verify_options.wall_budget = wall_budget.has_value() ? &*wall_budget : nullptr;
         verify_options.chinese = unattended_chinese;
         verify_options.on_nudge = [](int nudge_index) {

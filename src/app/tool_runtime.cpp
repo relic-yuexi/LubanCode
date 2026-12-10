@@ -99,41 +99,78 @@ lubancode::memory::Options MemoryOptionsFromConfig(const lubancode::config::Memo
 
 lubancode::tools::ToolRegistry BuildBaseToolRegistry(const std::vector<lubancode::tools::SkillMeta>& skills,
                                                      const lubancode::config::SearchConfig& search_config) {
+    return BuildBaseToolRegistryForHarness(skills, search_config, HarnessSpec{});
+}
+
+lubancode::tools::ToolRegistry BuildBaseToolRegistryForHarness(
+    const std::vector<lubancode::tools::SkillMeta>& skills,
+    const lubancode::config::SearchConfig& search_config, const HarnessSpec& harness) {
     lubancode::tools::ToolRegistry registry;
-    registry.Register(std::make_unique<lubancode::tools::ReadFileTool>());
-    registry.Register(std::make_unique<lubancode::tools::RunCommandTool>());
+    if (harness.AllowsTool("read_file")) {
+        registry.Register(std::make_unique<lubancode::tools::ReadFileTool>());
+    }
+    if (harness.AllowsTool("run_command")) {
+        registry.Register(std::make_unique<lubancode::tools::RunCommandTool>());
+    }
     // 后台命令三件套:run_command 起后台(background_tasks 登记 task_id + watcher
     // 探活),background_output 查状态/读输出,stop_background 收尾。两个新工具
     // 是纯进程内单例查询/控制,无外部依赖,直接进基础表(子代理也能用)。
-    registry.Register(std::make_unique<lubancode::tools::BackgroundOutputTool>());
-    registry.Register(std::make_unique<lubancode::tools::StopBackgroundTool>());
+    if (harness.AllowsTool("background_output")) {
+        registry.Register(std::make_unique<lubancode::tools::BackgroundOutputTool>());
+    }
+    if (harness.AllowsTool("stop_background")) {
+        registry.Register(std::make_unique<lubancode::tools::StopBackgroundTool>());
+    }
 #ifndef _WIN32
     // terminal:PTY 交互会话(vim/REPL/安装向导/ssh/gdb)。会话台账是进程级
     // 单例,与后台命令三件套同理直接进基础表;Windows 本单不做 ConPTY,不挂。
-    registry.Register(std::make_unique<lubancode::tools::TerminalSessionTool>());
+    if (harness.AllowsTool("terminal")) {
+        registry.Register(std::make_unique<lubancode::tools::TerminalSessionTool>());
+    }
 #endif
-    registry.Register(std::make_unique<lubancode::tools::WriteFileTool>());
-    registry.Register(std::make_unique<lubancode::tools::EditFileTool>());
+    if (harness.AllowsTool("write_file")) {
+        registry.Register(std::make_unique<lubancode::tools::WriteFileTool>());
+    }
+    if (harness.AllowsTool("edit_file")) {
+        registry.Register(std::make_unique<lubancode::tools::EditFileTool>());
+    }
     // ripgrep 迁移单 P0-5:search 生产主路(装配与 SearchTool 默认构造同一款
     // runner,定位只认 exe-dir/libexec,缺件即稳定错,无本地内核 fallback)。
-    registry.Register(std::make_unique<lubancode::tools::SearchTool>(
-        std::make_shared<lubancode::tools::BundledRipgrepRunner>()));
-    registry.Register(std::make_unique<lubancode::tools::SkillTool>(skills));
-    registry.Register(std::make_unique<lubancode::tools::WebFetchTool>("lubancode/" + std::string(kVersion)));
-    if (search_config.Configured()) {
+    if (harness.AllowsTool("search")) {
+        registry.Register(std::make_unique<lubancode::tools::SearchTool>(
+            std::make_shared<lubancode::tools::BundledRipgrepRunner>()));
+    }
+    if (harness.features.skills && harness.AllowsTool("skill")) {
+        registry.Register(std::make_unique<lubancode::tools::SkillTool>(skills));
+    }
+    if (harness.features.web && harness.AllowsTool("web_fetch")) {
+        registry.Register(std::make_unique<lubancode::tools::WebFetchTool>("lubancode/" + std::string(kVersion)));
+    }
+    if (harness.features.web && search_config.Configured() && harness.AllowsTool("web_search")) {
         registry.Register(std::make_unique<lubancode::tools::WebSearchTool>(search_config));
     }
     return registry;
 }
 
 lubancode::tools::ToolRegistry BuildExploreToolRegistry(const lubancode::config::SearchConfig& search_config) {
+    return BuildExploreToolRegistryForHarness(search_config, HarnessSpec{});
+}
+
+lubancode::tools::ToolRegistry BuildExploreToolRegistryForHarness(
+    const lubancode::config::SearchConfig& search_config, const HarnessSpec& harness) {
     lubancode::tools::ToolRegistry registry;
-    registry.Register(std::make_unique<lubancode::tools::ReadFileTool>());
+    if (harness.AllowsTool("read_file")) {
+        registry.Register(std::make_unique<lubancode::tools::ReadFileTool>());
+    }
     // 同基础表:Explore 表的 search 也注入同一款默认 runner(P0-5 主路)。
-    registry.Register(std::make_unique<lubancode::tools::SearchTool>(
-        std::make_shared<lubancode::tools::BundledRipgrepRunner>()));
-    registry.Register(std::make_unique<lubancode::tools::WebFetchTool>("lubancode/" + std::string(kVersion)));
-    if (search_config.Configured()) {
+    if (harness.AllowsTool("search")) {
+        registry.Register(std::make_unique<lubancode::tools::SearchTool>(
+            std::make_shared<lubancode::tools::BundledRipgrepRunner>()));
+    }
+    if (harness.features.web && harness.AllowsTool("web_fetch")) {
+        registry.Register(std::make_unique<lubancode::tools::WebFetchTool>("lubancode/" + std::string(kVersion)));
+    }
+    if (harness.features.web && search_config.Configured() && harness.AllowsTool("web_search")) {
         registry.Register(std::make_unique<lubancode::tools::WebSearchTool>(search_config));
     }
     return registry;
@@ -170,7 +207,8 @@ std::vector<McpServerRuntime> StartMcpServers(
     return out;
 }
 
-void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::tools::ToolRegistry& registry) {
+void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::tools::ToolRegistry& registry,
+                      const HarnessSpec* harness) {
     for (auto& runtime : mcp_servers) {
         // 每只 MCP 的 tools 按 qualified name 排序后注册:服务端 ListTools
         // 若乱序,LubanCode 也跟着乱——跨进程 /resume 时 schema 内容虽一样,
@@ -190,10 +228,13 @@ void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::too
                 display_server =
                     origin.package_id + "." + origin.component_id.substr(origin.component_id.find(':') + 1);
             }
+            auto mcp_tool = std::make_unique<lubancode::mcp::McpTool>(
+                *runtime.client, runtime.name, tool_info, std::move(display_server));
+            if (harness != nullptr && !harness->AllowsTool(mcp_tool->name())) {
+                continue;
+            }
             lubancode::tools::ToolRegistration registration;
-            registration.tool = std::make_unique<lubancode::tools::DeferredTool>(
-                std::make_unique<lubancode::mcp::McpTool>(*runtime.client, runtime.name, tool_info,
-                                                          std::move(display_server)));
+            registration.tool = std::make_unique<lubancode::tools::DeferredTool>(std::move(mcp_tool));
             // 来源账不分 packaged/standalone(逐枚追踪单):无论走不走 Package
             // 封装,这都是一枚 MCP 工具——之前只在 packaged 分支里记 source_kind,
             // standalone(config.json 直配的 MCP server,常见路)全落回默认
@@ -211,13 +252,16 @@ void RegisterMcpTools(std::vector<McpServerRuntime>& mcp_servers, lubancode::too
 
 void PublishPackagedPlugins(const lubancode::package::PackageCodeMountResult& staged,
                             lubancode::tools::ToolRegistry& registry, std::vector<PluginMountInfo>& mounted,
-                            bool report) {
+                            bool report, const HarnessSpec* harness) {
     for (const auto& plugin : staged.plugins) {
         for (const auto& tool : plugin.manifest->tools) {
             const std::string local_id =
                 plugin.canonical_id.substr(plugin.canonical_id.find(':') + 1);
             const std::string wire_name = lubancode::runtime::BuildPackagedToolWireName(
                 "plugin", plugin.package_id, local_id, tool.name);
+            if (harness != nullptr && !harness->AllowsTool(wire_name)) {
+                continue;
+            }
             const std::string display_name = lubancode::runtime::BuildPackagedToolDisplayName(
                 "plugin", plugin.package_id, local_id, tool.name);
             lubancode::tools::ToolRegistration registration;
@@ -245,11 +289,15 @@ void PublishPackagedPlugins(const lubancode::package::PackageCodeMountResult& st
 
 void PublishPackagedLuaPlugins(const std::vector<lubancode::runtime::ManifestLuaPlugin*>& plugins,
                                lubancode::tools::ToolRegistry& registry, std::vector<PluginMountInfo>& mounted,
-                               bool report) {
+                               bool report, const HarnessSpec* harness) {
     for (lubancode::runtime::ManifestLuaPlugin* const plugin : plugins) {
         for (const auto& tool : plugin->manifest->tools) {
             const std::string wire_name = lubancode::runtime::BuildPackagedToolWireName(
                 "plugin", plugin->package_id, plugin->local_id, tool.name);
+            if (harness != nullptr && !harness->AllowsTool(wire_name)) {
+                continue;
+            }
+            (void)wire_name;
             const std::string display_name = lubancode::runtime::BuildPackagedToolDisplayName(
                 "plugin", plugin->package_id, plugin->local_id, tool.name);
             lubancode::tools::ToolRegistration registration;
@@ -277,63 +325,77 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
                   std::vector<PluginMountInfo>& mounted, std::vector<std::string>& warnings, bool report,
                   std::vector<std::shared_ptr<const lubancode::runtime::PluginManifest>>& process_manifests,
                   std::vector<std::string>& process_warnings, const std::string& project_root_utf8,
-                  const lubancode::config::PluginTrustStore* project_trust) {
-    const auto home_dir = lubancode::config::HomeLubancodeDir();
-    if (!home_dir.has_value()) {
-        return;  // 找不到主目录,也就没有插件目录可扫
+                  const lubancode::config::PluginTrustStore* project_trust,
+                  bool skip_user_home, const HarnessSpec* harness) {
+    const auto home_dir = skip_user_home ? std::nullopt : lubancode::config::HomeLubancodeDir();
+    if (!home_dir.has_value() && project_root_utf8.empty()) {
+        return;  // 既不扫用户主目录、也没有项目根可扫
     }
     const std::filesystem::path plugins_dir =
-        std::filesystem::path(
-            std::u8string(reinterpret_cast<const char8_t*>(home_dir->data()), home_dir->size())) /
-        "plugins";
+        home_dir.has_value()
+            ? (std::filesystem::path(
+                   std::u8string(reinterpret_cast<const char8_t*>(home_dir->data()), home_dir->size())) /
+               "plugins")
+            : std::filesystem::path();
 
-    // C ABI DLL 插件
-    std::vector<std::string> new_warnings = plugin_host.LoadDirectory(plugins_dir);
-    auto wrapped_plugins = plugin_host.WrapTools(new_warnings);
-    if (report) {
-        for (auto& warning : new_warnings) {
-            std::cout << theme.error << warning << theme.reset << "\n";
-            warnings.push_back(std::move(warning));
-        }
-    }
-    for (auto& wrapped : wrapped_plugins) {
+    // C ABI DLL 插件(仅用户主目录)
+    if (!plugins_dir.empty()) {
+        std::vector<std::string> new_warnings = plugin_host.LoadDirectory(plugins_dir);
+        auto wrapped_plugins = plugin_host.WrapTools(new_warnings);
         if (report) {
-            std::cout << trf("plugin.mounted_line", wrapped.stem, wrapped.tools.size()) << "\n";
-        }
-        for (auto& tool : wrapped.tools) {
-            if (report) {
-                mounted.push_back({tool->name(), "DLL"});
+            for (auto& warning : new_warnings) {
+                std::cout << theme.error << warning << theme.reset << "\n";
+                warnings.push_back(std::move(warning));
             }
-            // 旧门 Register(unique_ptr) 按 builtin 记账(逐枚追踪单的保守默认)
-            // ——C ABI DLL 插件走新门带上真实来源,/tools、/context 分类才认得出。
+        }
+        for (auto& wrapped : wrapped_plugins) {
+            if (report) {
+                std::cout << trf("plugin.mounted_line", wrapped.stem, wrapped.tools.size()) << "\n";
+            }
+            for (auto& tool : wrapped.tools) {
+                if (harness != nullptr && !harness->AllowsTool(tool->name())) {
+                    continue;
+                }
+                if (report) {
+                    mounted.push_back({tool->name(), "DLL"});
+                }
+                // 旧门 Register(unique_ptr) 按 builtin 记账(逐枚追踪单的保守默认)
+                // ——C ABI DLL 插件走新门带上真实来源,/tools、/context 分类才认得出。
+                lubancode::tools::ToolRegistration registration;
+                registration.source_kind = lubancode::tools::ToolSourceKind::PluginNative;
+                registration.source_instance = wrapped.stem;
+                registration.tool = std::move(tool);
+                registry.Register(std::move(registration));
+            }
+        }
+
+        // Lua 插件:第 4 步起走 EmbeddedLuaRuntime(引擎不变:每文件一 state、
+        // mutex 串行、文件名稳定排序;新:profile 分级、指令预算、内存帽、
+        // 取消链)。第二遍调用(main/sub 各一遍)只造轻 adapter,不重扫。
+        std::vector<std::string> lua_warnings = lua_runtime.LoadDirectory(plugins_dir);
+        if (report) {
+            for (auto& warning : lua_warnings) {
+                std::cout << theme.error << warning << theme.reset << "\n";
+                warnings.push_back(std::move(warning));
+            }
+            for (const auto& record : lua_runtime.records()) {
+                if (harness != nullptr && !harness->AllowsTool(record.tool_name)) {
+                    continue;
+                }
+                std::cout << trf("plugin.mounted_line", record.id, 1) << "\n";
+                mounted.push_back({record.tool_name, "lua"});
+            }
+        }
+        for (auto& adapter : lua_runtime.MakeAdapters()) {
+            if (harness != nullptr && !harness->AllowsTool(adapter->name())) {
+                continue;
+            }
+            // 旧门按 builtin 记账——独立 .lua 单文件插件走新门带上真实来源。
             lubancode::tools::ToolRegistration registration;
-            registration.source_kind = lubancode::tools::ToolSourceKind::PluginNative;
-            registration.source_instance = wrapped.stem;
-            registration.tool = std::move(tool);
+            registration.source_kind = lubancode::tools::ToolSourceKind::PluginLua;
+            registration.tool = std::move(adapter);
             registry.Register(std::move(registration));
         }
-    }
-
-    // Lua 插件:第 4 步起走 EmbeddedLuaRuntime(引擎不变:每文件一 state、
-    // mutex 串行、文件名稳定排序;新:profile 分级、指令预算、内存帽、
-    // 取消链)。第二遍调用(main/sub 各一遍)只造轻 adapter,不重扫。
-    std::vector<std::string> lua_warnings = lua_runtime.LoadDirectory(plugins_dir);
-    if (report) {
-        for (auto& warning : lua_warnings) {
-            std::cout << theme.error << warning << theme.reset << "\n";
-            warnings.push_back(std::move(warning));
-        }
-        for (const auto& record : lua_runtime.records()) {
-            std::cout << trf("plugin.mounted_line", record.id, 1) << "\n";
-            mounted.push_back({record.tool_name, "lua"});
-        }
-    }
-    for (auto& adapter : lua_runtime.MakeAdapters()) {
-        // 旧门按 builtin 记账——独立 .lua 单文件插件走新门带上真实来源。
-        lubancode::tools::ToolRegistration registration;
-        registration.source_kind = lubancode::tools::ToolSourceKind::PluginLua;
-        registration.tool = std::move(adapter);
-        registry.Register(std::move(registration));
     }
 
     // process 插件(plugin.json 一插件一目录,plugins 单第 7 步挂进):Scan
@@ -343,26 +405,30 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
     // hash 审批),未信任的跳过并警告(manifest-backed Lua 同一道门:未信任
     // 的 v2 件连 Lua state 都不建,chunk 一字不跑)。
     if (process_manifests.empty()) {
-        const auto scan = lubancode::runtime::ScanPluginDirectories(plugins_dir);
-        process_manifests = scan.manifests;
-        process_warnings.insert(process_warnings.end(), scan.warnings.begin(), scan.warnings.end());
-        const std::filesystem::path project_dir = lubancode::tools::Utf8ToPath(project_root_utf8);
-        const auto project_scan = lubancode::runtime::ScanProjectPluginDirectories(project_dir, project_trust);
-        // 主目录与项目级重名:项目级让位(先到先得,主目录是用户亲手放的)。
-        std::set<std::string> home_ids;
-        for (const auto& m : process_manifests) {
-            home_ids.insert(m->id);
+        if (!plugins_dir.empty()) {
+            const auto scan = lubancode::runtime::ScanPluginDirectories(plugins_dir);
+            process_manifests = scan.manifests;
+            process_warnings.insert(process_warnings.end(), scan.warnings.begin(), scan.warnings.end());
         }
-        for (const auto& m : project_scan.manifests) {
-            if (home_ids.count(m->id) != 0) {
-                process_warnings.push_back("[plugin] " + m->id +
-                                           ": 与用户主目录插件重名,项目级让位,跳过");
-                continue;
+        if (!project_root_utf8.empty()) {
+            const std::filesystem::path project_dir = lubancode::tools::Utf8ToPath(project_root_utf8);
+            const auto project_scan = lubancode::runtime::ScanProjectPluginDirectories(project_dir, project_trust);
+            // 主目录与项目级重名:项目级让位(先到先得,主目录是用户亲手放的)。
+            std::set<std::string> home_ids;
+            for (const auto& m : process_manifests) {
+                home_ids.insert(m->id);
             }
-            process_manifests.push_back(m);
+            for (const auto& m : project_scan.manifests) {
+                if (home_ids.count(m->id) != 0) {
+                    process_warnings.push_back("[plugin] " + m->id +
+                                               ": 与用户主目录插件重名,项目级让位,跳过");
+                    continue;
+                }
+                process_manifests.push_back(m);
+            }
+            process_warnings.insert(process_warnings.end(), project_scan.warnings.begin(),
+                                    project_scan.warnings.end());
         }
-        process_warnings.insert(process_warnings.end(), project_scan.warnings.begin(),
-                                project_scan.warnings.end());
     }
     // manifest-backed Lua(阶段 4):扫描账里的 v2 embedded-lua 件挂进
     // ManifestLuaRuntime(幂等——第二遍只造 adapter)。顶层零副作用加载与
@@ -389,6 +455,9 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
         }
     }
     for (auto& adapter : manifest_lua_runtime.MakeAdapters()) {
+        if (harness != nullptr && !harness->AllowsTool(adapter->name())) {
+            continue;
+        }
         // 只收 standalone 件(packaged 件由 PublishPackagedLuaPlugins 发布,
         // 两边各注册会撞名);MakeAdapters 内部已按 package_id 过滤。旧门按
         // builtin 记账——这里走新门带上真实来源。
@@ -408,6 +477,9 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
             }
             std::cout << trf("plugin.mounted_line", manifest->id, manifest->tools.size()) << "\n";
             for (const auto& tool : manifest->tools) {
+                if (harness != nullptr && !harness->AllowsTool(tool.full_name)) {
+                    continue;
+                }
                 mounted.push_back(
                     {tool.full_name, std::string(lubancode::runtime::RuntimeKindName(manifest->kind))});
             }
@@ -418,6 +490,9 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
             continue;  // v2 embedded-lua 走 ManifestLuaToolAdapter(上面已注册)
         }
         for (const auto& tool : manifest->tools) {
+            if (harness != nullptr && !harness->AllowsTool(tool.full_name)) {
+                continue;
+            }
             // 旧门按 builtin 记账——standalone process 插件走新门带上真实来源。
             lubancode::tools::ToolRegistration registration;
             registration.source_kind = lubancode::tools::ToolSourceKind::PluginNative;
@@ -475,10 +550,14 @@ std::optional<lubancode::tools::CustomAgentMaterial> ResolveCustomAgentMaterial(
 
 ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancode::cli::Theme& theme,
                          lubancode::api::Backend& agent_backend, const std::vector<lubancode::tools::SkillMeta>& skills,
-                         const std::string& skills_segment, const std::string& cwd_utf8, Options options) {
+                         const std::string& skills_segment, const std::string& cwd_utf8, Options options)
+    : harness_(options.harness) {
     // M8:起服务器打出 "[mcp] xxx: N 个工具已挂载" 行,紧跟着调用方
     // 刚打完的横幅;单个服务器出岔子只打警告跳过,不阻塞会话。
-    mcp_servers_ = StartMcpServers(config.mcp_servers, theme);
+    // 分层 Harness:features.mcp 关时零启动(不留"先启动再过滤")。
+    if (harness_.features.mcp) {
+        mcp_servers_ = StartMcpServers(config.mcp_servers, theme);
+    }
     // 统一 Package 封装单阶段 5:packaged Plugin/MCP 走挂载事务(整包成
     // 整包败)。暂存在事务里完成——plugin 探针进程过协议、MCP 起服握手列
     // 工具;全件起得来才把 MCP client 并进 mcp_servers_(发布),坏一件
@@ -486,7 +565,7 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // resolve_env_static_ 折账前跑:packaged MCP 的 canonical 名要进 Agent
     // 解析环境的名单。plugin adapter 的注册晚一步(registry 建好后
     // PublishPackagedPlugins),那步不失败,不破坏原子性。
-    if (options.package_snapshot != nullptr) {
+    if (options.package_snapshot != nullptr && (harness_.features.mcp || harness_.features.plugins)) {
         lubancode::package::PackageCodeMountOptions code_options;
         code_options.cwd_utf8 = cwd_utf8;
         if (const auto state_root = lubancode::config::StateRootDir();
@@ -504,29 +583,35 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
         const std::shared_ptr<const lubancode::package::PackageSnapshot> startup_snapshot =
             options.package_snapshot();
         package_code_ = lubancode::package::MountPackageCode(startup_snapshot->mount(), code_options);
-        for (auto& staged : package_code_.mcp_servers) {
-            McpServerRuntime runtime;
-            runtime.name = staged.wire_server_name;
-            runtime.tools = std::move(staged.tools);
-            runtime.package_origin = lubancode::tools::ToolOrigin{
-                staged.package_id, staged.package_version, staged.canonical_id};
-            std::cout << trf("package.code.mounted_mcp", staged.canonical_id, runtime.tools.size(),
-                             staged.package_id + " " + staged.package_version)
-                      << "\n";
-            runtime.client = std::move(staged.client);
-            mcp_servers_.push_back(std::move(runtime));
-        }
-        for (auto& staged : package_code_.plugins) {
-            const bool is_lua = staged.lua != nullptr;
-            if (is_lua) {
-                // v2 embedded-lua(阶段 4):暂存 state 移交 owner(Adopt),
-                // 发布段造 wire adapter——回滚路的 state 根本到不了这里。
-                packaged_lua_plugins_.push_back(manifest_lua_runtime_.Adopt(std::move(staged.lua)));
+        if (harness_.features.mcp) {
+            for (auto& staged : package_code_.mcp_servers) {
+                McpServerRuntime runtime;
+                runtime.name = staged.wire_server_name;
+                runtime.tools = std::move(staged.tools);
+                runtime.package_origin = lubancode::tools::ToolOrigin{
+                    staged.package_id, staged.package_version, staged.canonical_id};
+                std::cout << trf("package.code.mounted_mcp", staged.canonical_id, runtime.tools.size(),
+                                 staged.package_id + " " + staged.package_version)
+                          << "\n";
+                runtime.client = std::move(staged.client);
+                mcp_servers_.push_back(std::move(runtime));
             }
-            std::cout << trf(is_lua ? "package.code.mounted_plugin_lua" : "package.code.mounted_plugin",
-                             staged.canonical_id, staged.manifest->tools.size(),
-                             staged.package_id + " " + staged.package_version)
-                      << "\n";
+        }
+        if (harness_.features.plugins) {
+            for (auto& staged : package_code_.plugins) {
+                const bool is_lua = staged.lua != nullptr;
+                if (is_lua) {
+                    // v2 embedded-lua(阶段 4):暂存 state 移交 owner(Adopt),
+                    // 发布段造 wire adapter——回滚路的 state 根本到不了这里。
+                    packaged_lua_plugins_.push_back(manifest_lua_runtime_.Adopt(std::move(staged.lua)));
+                }
+                std::cout << trf(is_lua ? "package.code.mounted_plugin_lua" : "package.code.mounted_plugin",
+                                 staged.canonical_id, staged.manifest->tools.size(),
+                                 staged.package_id + " " + staged.package_version)
+                          << "\n";
+            }
+        } else {
+            package_code_.plugins.clear();
         }
         for (const auto& note : package_code_.notes) {
             std::cout << theme.stats << "[package] " << note << theme.reset << "\n";
@@ -536,11 +621,11 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
             std::cout << theme.error << line << theme.reset << "\n";
             plugin_warnings_.push_back(std::move(line));
         }
-        package_code_.mcp_servers.clear();  // client 已移交,清掉防双重持有
+        package_code_.mcp_servers.clear();  // client 已移交或按特性裁掉,清掉防双重持有
     }
-    // LSP:配了 lsp 段才构造;构造本身不起进程(懒启动,首次用到某语言
+    // LSP:配了 lsp 段且特性放行才构造;构造本身不起进程(懒启动,首次用到某语言
     // 才拉),析构时把还活着的服务器按 shutdown/exit + 2s 兜底全关。
-    if (!config.lsp_servers.empty()) {
+    if (harness_.features.lsp && harness_.AllowsTool("lsp") && !config.lsp_servers.empty()) {
         lsp_manager_.emplace(config.lsp_servers, cwd_utf8);
     }
     // 三份表:sub_registry 与 main_registry 同为"基础 + MCP + LSP"的全能力
@@ -548,15 +633,17 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // ——子表挂的是转发壳(AgentDispatchTool),递归不再靠拿掉工具防,改由
     // AgentTool 的全局并发槽 + 显式深度上限治理(SetDispatchGovernance)。
     // explore 只读硬边界:独立一张只读表,不含 agent/todo/写入类。
-    if (options.with_explore) {
-        explore_registry_.emplace(BuildExploreToolRegistry(config.search));
+    if (options.with_explore && harness_.features.subagent && harness_.AllowsTool("agent")) {
+        explore_registry_.emplace(BuildExploreToolRegistryForHarness(config.search, harness_));
     }
-    sub_registry_ = BuildBaseToolRegistry(skills, config.search);
-    main_registry_ = BuildBaseToolRegistry(skills, config.search);
+    sub_registry_ = BuildBaseToolRegistryForHarness(skills, config.search, harness_);
+    main_registry_ = BuildBaseToolRegistryForHarness(skills, config.search, harness_);
     // MCP 工具进主表 + 子代理表(不进 explore);两份独立 McpTool 实例,
     // 底下同一个 mcp::Client&。
-    RegisterMcpTools(mcp_servers_, sub_registry_);
-    RegisterMcpTools(mcp_servers_, main_registry_);
+    if (harness_.features.mcp) {
+        RegisterMcpTools(mcp_servers_, sub_registry_, &harness_);
+        RegisterMcpTools(mcp_servers_, main_registry_, &harness_);
+    }
     // lsp 工具同样进主表 + 子代理表,有 explore 也一并;两份(三份)
     // LspTool 共享同一个 Manager。
     if (lsp_manager_.has_value()) {
@@ -570,9 +657,11 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // 继承主代理的;0 的语义全路一致(不限步)。旧版这里先后写死
     // 过 40、构造器默认 15——两处暗闸都拆掉,不再有魔数。
     const int subagent_default_steps_per_turn = config.subagent.max_steps_per_turn.value_or(config.max_steps_per_turn);
-    main_registry_.Register(std::make_unique<lubancode::tools::AgentTool>(
-        agent_backend, sub_registry_, cwd_utf8, config.model, subagent_default_steps_per_turn,
-        skills_segment));
+    if (harness_.features.subagent && harness_.AllowsTool("agent")) {
+        main_registry_.Register(std::make_unique<lubancode::tools::AgentTool>(
+            agent_backend, sub_registry_, cwd_utf8, config.model, subagent_default_steps_per_turn,
+            skills_segment));
+    }
     agent_tool_ = dynamic_cast<lubancode::tools::AgentTool*>(main_registry_.Find("agent"));
     if (agent_tool_ != nullptr) {
         // 任务总 turn 的宿主默认(turn 预算单 §4.2):subagent.default_max_turns
@@ -701,12 +790,16 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // 是运行期现造,不能共享一份。execute 只调 AgentTool::SendTaskMessage,
     // 与查看态传话、排队转投共用同一本 TaskRecord::inbox。
     if (agent_tool_ != nullptr) {
-        main_registry_.Register(std::make_unique<lubancode::tools::AgentMessageTool>(agent_tool_));
+        if (harness_.AllowsTool("agent_message")) {
+            main_registry_.Register(std::make_unique<lubancode::tools::AgentMessageTool>(agent_tool_));
+        }
         // agent_watch(监督器单 P1-0):main 挂 caller_task_id=0 的实例——可看
         // 整棵会话树、独享 diagnostic 档;有界只读等待,与 agent_message 的
         // 分工见工具描述(看状态/等变化找它,传话找 agent_message)。
         // 子代理的窄实例由 AgentTool::RunTask 第二段随 scoped agent 一并现挂。
-        main_registry_.Register(std::make_unique<lubancode::tools::AgentWatchTool>(agent_tool_));
+        if (harness_.AllowsTool("agent_watch")) {
+            main_registry_.Register(std::make_unique<lubancode::tools::AgentWatchTool>(agent_tool_));
+        }
     }
     if (agent_tool_ != nullptr && explore_registry_.has_value()) {
         agent_tool_->SetExploreRegistry(&*explore_registry_);
@@ -714,23 +807,26 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // todo_write:主表挂会话级待办(/todos、RunTurn 渲染读同一份 state);
     // 子表也挂(同级能力),但 AgentTool::RunTask 会把每只任务的 todo_write
     // 换成该任务独占的实例——子代理有自己的私有 todo,不乱写 main 的
-    // 待办,也不与别只子代理共用一块板。
+    // 待办,也不与别只子代理共用一块板。state 恒造一份空板保非空指针契约。
     todo_state_ = std::make_shared<lubancode::tools::TodoListState>();
-    main_registry_.Register(std::make_unique<lubancode::tools::TodoWriteTool>(todo_state_));
     sub_todo_state_ = std::make_shared<lubancode::tools::TodoListState>();
-    sub_registry_.Register(std::make_unique<lubancode::tools::TodoWriteTool>(sub_todo_state_));
-    if (options.with_ask_user) {
+    if (harness_.features.todo && harness_.AllowsTool("todo_write")) {
+        main_registry_.Register(std::make_unique<lubancode::tools::TodoWriteTool>(todo_state_));
+        sub_registry_.Register(std::make_unique<lubancode::tools::TodoWriteTool>(sub_todo_state_));
+    }
+    if (options.with_ask_user && harness_.AllowsTool("ask_user")) {
         main_registry_.Register(std::make_unique<lubancode::tools::AskUserTool>(options.ask_user_handler));
     }
     // memory_save 同级(规格"同级能力审计"memory 写入行):同授权、默认写
     // 候选——子表也挂,与主表同一个 ProjectMemory 引擎。
-    if (options.memory != nullptr && options.memory->generate_enabled()) {
+    if (harness_.features.memory && harness_.AllowsTool("memory_save") &&
+        options.memory != nullptr && options.memory->generate_enabled()) {
         main_registry_.Register(std::make_unique<lubancode::memory::MemorySaveTool>(options.memory));
         sub_registry_.Register(std::make_unique<lubancode::memory::MemorySaveTool>(options.memory));
     }
     // 模型侧 worktree 工具:只挂主表(子代理不起房,带 isolation 的
     // 子代理由 agent_tool 另走 base_dir 包装那条路)。
-    if (options.worktree_session != nullptr) {
+    if (options.worktree_session != nullptr && harness_.AllowsTool("worktree")) {
         main_registry_.Register(std::make_unique<lubancode::tools::WorktreeTool>(
             *options.worktree_session, options.worktree_confirm, options.on_worktree_moved));
     }
@@ -743,39 +839,43 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // 一并存下(信任流 UI 的 /plugin trust|untrust 要按同一份路径口径重扫
     // 才算得出对得上的账本键)。
     project_root_utf8_ = cwd_utf8;
-    if (const auto path = lubancode::config::PluginTrustStore::DefaultStorePath(); path.has_value()) {
-        auto [store, load_error] = lubancode::config::PluginTrustStore::Load(path);
-        if (load_error.has_value()) {
-            plugin_warnings_.push_back(*load_error);
+    if (harness_.features.plugins) {
+        if (const auto path = lubancode::config::PluginTrustStore::DefaultStorePath(); path.has_value()) {
+            auto [store, load_error] = lubancode::config::PluginTrustStore::Load(path);
+            if (load_error.has_value()) {
+                plugin_warnings_.push_back(*load_error);
+            }
+            project_plugin_trust_ = std::move(store);
         }
-        project_plugin_trust_ = std::move(store);
-    }
-    MountPlugins(plugin_host_, lua_runtime_, manifest_lua_runtime_, main_registry_, theme, plugin_mounted_,
-                 plugin_warnings_,
-                 /*report=*/true, process_manifests_, process_plugin_warnings_, cwd_utf8,
-                 project_plugin_trust_.has_value() ? &*project_plugin_trust_ : nullptr);
-    MountPlugins(plugin_host_, lua_runtime_, manifest_lua_runtime_, sub_registry_, theme, plugin_mounted_,
-                 plugin_warnings_,
-                 /*report=*/false, process_manifests_, process_plugin_warnings_, cwd_utf8,
-                 project_plugin_trust_.has_value() ? &*project_plugin_trust_ : nullptr);
-    // 阶段 5 发布段 plugin 半边:事务暂存的 plugin 造 adapter(wire 覆盖名
-    // + 来源账)注册进两表;MCP 半边早在 mcp_servers_ 定型时一并进了
-    // RegisterMcpTools。放在 SetCwd 循环前,packaged adapter 同吃项目根。
-    PublishPackagedPlugins(package_code_, main_registry_, plugin_mounted_, /*report=*/true);
-    PublishPackagedPlugins(package_code_, sub_registry_, plugin_mounted_, /*report=*/false);
-    // 阶段 4:packaged v2 embedded-lua 的发布半边(wire 名 + 来源账)。
-    PublishPackagedLuaPlugins(packaged_lua_plugins_, main_registry_, plugin_mounted_, /*report=*/true);
-    PublishPackagedLuaPlugins(packaged_lua_plugins_, sub_registry_, plugin_mounted_, /*report=*/false);
-    for (const auto& adapter : main_registry_.All()) {
-        if (auto* plugin_adapter = dynamic_cast<lubancode::runtime::PluginToolAdapter*>(adapter.get());
-            plugin_adapter != nullptr) {
-            plugin_adapter->SetCwd(cwd_utf8);
+        MountPlugins(plugin_host_, lua_runtime_, manifest_lua_runtime_, main_registry_, theme, plugin_mounted_,
+                     plugin_warnings_,
+                     /*report=*/true, process_manifests_, process_plugin_warnings_, cwd_utf8,
+                     project_plugin_trust_.has_value() ? &*project_plugin_trust_ : nullptr,
+                     /*skip_user_home=*/harness_.features.hermetic, &harness_);
+        MountPlugins(plugin_host_, lua_runtime_, manifest_lua_runtime_, sub_registry_, theme, plugin_mounted_,
+                     plugin_warnings_,
+                     /*report=*/false, process_manifests_, process_plugin_warnings_, cwd_utf8,
+                     project_plugin_trust_.has_value() ? &*project_plugin_trust_ : nullptr,
+                     /*skip_user_home=*/harness_.features.hermetic, &harness_);
+        // 阶段 5 发布段 plugin 半边:事务暂存的 plugin 造 adapter(wire 覆盖名
+        // + 来源账)注册进两表;MCP 半边早在 mcp_servers_ 定型时一并进了
+        // RegisterMcpTools。放在 SetCwd 循环前,packaged adapter 同吃项目根。
+        PublishPackagedPlugins(package_code_, main_registry_, plugin_mounted_, /*report=*/true, &harness_);
+        PublishPackagedPlugins(package_code_, sub_registry_, plugin_mounted_, /*report=*/false, &harness_);
+        // 阶段 4:packaged v2 embedded-lua 的发布半边(wire 名 + 来源账)。
+        PublishPackagedLuaPlugins(packaged_lua_plugins_, main_registry_, plugin_mounted_, /*report=*/true, &harness_);
+        PublishPackagedLuaPlugins(packaged_lua_plugins_, sub_registry_, plugin_mounted_, /*report=*/false, &harness_);
+        for (const auto& adapter : main_registry_.All()) {
+            if (auto* plugin_adapter = dynamic_cast<lubancode::runtime::PluginToolAdapter*>(adapter.get());
+                plugin_adapter != nullptr) {
+                plugin_adapter->SetCwd(cwd_utf8);
+            }
         }
-    }
-    for (const auto& adapter : sub_registry_.All()) {
-        if (auto* plugin_adapter = dynamic_cast<lubancode::runtime::PluginToolAdapter*>(adapter.get());
-            plugin_adapter != nullptr) {
-            plugin_adapter->SetCwd(cwd_utf8);
+        for (const auto& adapter : sub_registry_.All()) {
+            if (auto* plugin_adapter = dynamic_cast<lubancode::runtime::PluginToolAdapter*>(adapter.get());
+                plugin_adapter != nullptr) {
+                plugin_adapter->SetCwd(cwd_utf8);
+            }
         }
     }
 
@@ -812,6 +912,12 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     }
     if (options.deferred_mode.has_value()) {
         mode = *options.deferred_mode;
+    }
+    if (!harness_.features.tool_search || !harness_.AllowsTool("tool_search")) {
+        mode = lubancode::tools::DeferredToolMode::Disabled;
+    } else if (mode == lubancode::tools::DeferredToolMode::ProxyReference &&
+               !harness_.AllowsTool("tool_invoke")) {
+        mode = lubancode::tools::DeferredToolMode::LegacyExpand;
     }
     main_mode_ = mode;
     sub_mode_ = mode;
@@ -915,7 +1021,8 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, const lubancod
     // 不齐明报回落 json。auto:画像 verified + 门槛过才选 ptc——首版没有
     // verified 画像,恒落 json(ResolveToolCalling 照规格实现,不放宽)。
     ptc_resolution_ = "json";
-    if (config.tool_calling != lubancode::config::ToolCallingMode::Json) {
+    if (harness_.features.ptc && harness_.AllowsTool("programmatic_tool_calling") &&
+        config.tool_calling != lubancode::config::ToolCallingMode::Json) {
         lubancode::ptc::PtcHardConditions hard;
 #ifdef _WIN32
         hard.sandbox_reliable = true;  // Job Object + 受限 token
@@ -1063,7 +1170,10 @@ void ToolRuntime::SetPluginLogSink(lubancode::runtime::PluginLogSink sink) {
 }
 
 void ToolRuntime::AttachMemoryTool(std::shared_ptr<lubancode::memory::ProjectMemory> memory) {
-    // capability gate:全局未授权时连工具都不注册(规格"授权边界"节)。
+    // capability gate:全局未授权或本场 Harness 禁了 memory 时连工具都不注册。
+    if (!harness_.features.memory || !harness_.AllowsTool("memory_save")) {
+        return;
+    }
     if (memory != nullptr && memory->generate_enabled() &&
         main_registry_.Find("memory_save") == nullptr) {
         main_registry_.Register(std::make_unique<lubancode::memory::MemorySaveTool>(std::move(memory)));
@@ -1075,7 +1185,7 @@ void ToolRuntime::AttachUndoTool(lubancode::runtime::ToolTraceHub* trace_hub) {
     // 写操作,needs_confirm 恒真,与 write/edit 同一道确认门,子代理调它
     // 一样要过自己的确认链。explore 只读表不挂。hub 为空 = 会话没装
     // trace,工具挂了也查不到凭据,干脆不挂。
-    if (trace_hub == nullptr) {
+    if (trace_hub == nullptr || !harness_.AllowsTool("undo_file_edit")) {
         return;
     }
     tools::UndoTokenLookup lookup;
@@ -1086,7 +1196,7 @@ void ToolRuntime::AttachUndoTool(lubancode::runtime::ToolTraceHub* trace_hub) {
         return trace_hub->OwnerOfExecution(execution_id);
     };
     if (main_registry_.Find("undo_file_edit") == nullptr) {
-        main_registry_.Register(std::make_unique<lubancode::tools::UndoFileEditTool>(std::move(lookup)));
+        main_registry_.Register(std::make_unique<lubancode::tools::UndoFileEditTool>(lookup));
     }
     if (sub_registry_.Find("undo_file_edit") == nullptr) {
         sub_registry_.Register(std::make_unique<lubancode::tools::UndoFileEditTool>(std::move(lookup)));
