@@ -28,6 +28,7 @@
 #include "agent/agent_profile_resolver.hpp"  // AgentProfileResolveEnvironment:冻结解析账
 #include "api/backend.hpp"                   // Backend:detached 材料的 client 形状
 #include "api/types.hpp"                     // RequestProfile
+#include "approval_mode.hpp"                 // ApprovalMode:后台定格父有效审批档位
 #include "hooks/dispatcher.hpp"              // HookDispatcher:进程级稳定指针
 #include "runtime/agent_supervisor.hpp"  // AgentSupervisor:监督器单 P0-2,与台账同寿
 #include "tools/registry.hpp"
@@ -55,15 +56,16 @@ struct DetachedAgentBackend {
     std::string soul;
 };
 
-// 后台子代理的放行账快照(修"后台审批不查放行账",2026-08):主会话的
-// "总是允许"账(settings.local.json 的 allow_tools + 会话内按 a 落的集合)
-// 与 allow/deny 命令前缀,由装配层经 SetBackgroundPermissionSource 递进来。
-// 定格成"派出时刻用户已知的账",任务线程只读;嵌套孩子原样继承——后台
-// 的免问只有预放行一条路,且只能吃派出时已有的账(单子不变量 7)。
+// 后台子代理的放行账快照:主会话派出时刻的审批档位(mode)、--yes 自动放行
+// (auto_confirm)、"总是允许"账(settings.local.json 的 allow_tools + 会话内按 a
+// 落的集合)与 allow/deny 命令前缀,由装配层经 SetBackgroundPermissionSource 递进来。
+// 定格成"派出时刻用户已授予的账",任务线程只读;嵌套孩子沿树继承或收窄(不变量 6/7)。
 struct BackgroundPermissionLedger {
+    std::optional<ApprovalMode> mode;          // 派出时刻有效审批档位(空 = 未显式提供,落回解析环境或 Default)
+    bool auto_confirm = false;                 // 派出时刻父会话是否开启 --yes 自动放行
     std::set<std::string> always_allowed;      // 工具名账(allow_tools + 按 a 落的)
     std::vector<std::string> allow_commands;   // run_command 前缀白名单
-    std::vector<std::string> deny_commands;    // run_command 前缀黑名单(压过 allow)
+    std::vector<std::string> deny_commands;    // run_command 前缀黑名单(非 yolo/--yes 下压过 allow)
 };
 
 // 运行身份(单子 §4.3):谁在派、在哪一层。task_id=0 即 main。depth 只由

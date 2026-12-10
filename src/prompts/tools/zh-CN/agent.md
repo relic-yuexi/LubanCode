@@ -1,6 +1,6 @@
 ## description
 
-把独立任务委托给子代理。先想一个 4~16 字(英文 2~6 个词)的语义短标题填 title——名词短语或短命令,能彼此区分,不要照抄 prompt 首句、不要塞路径清单或套话;再把完整的任务说明写进 prompt。title 给人看(代理面板/日志),prompt 给子代理执行,两者各司其职。agent_type=Explore 是只读代码搜索代理;general-purpose 能研究、执行多步任务和改代码。子代理有独立上下文,只把结论交回主对话。执行模式看 execution_mode(缺省 auto):交互会话里探索、生成、写代码、调研这类独立任务用缺省 auto 即可——后台独立跑,完成后结论自动交回,主对话还能继续干别的;不要为了拿结果习惯性写 foreground,后台结果一样会回流,只有紧接着的下一步非等这份结果不可才显式写 foreground。管道/单发场景 auto 等价前台(阻塞等结论)。后台任务不能弹权限确认,未预先放行的操作会被拒绝。子代理看不见当前对话历史,prompt 必须自包含。
+把独立任务委托给子代理。先想一个 4~16 字(英文 2~6 个词)的语义短标题填 title——名词短语或短命令,能彼此区分,不要照抄 prompt 首句、不要塞路径清单或套话;再把完整的任务说明写进 prompt。title 给人看(代理面板/日志),prompt 给子代理执行,两者各司其职。agent_type=Explore 是只读代码搜索代理;general-purpose 能研究、执行多步任务和改代码。子代理有独立上下文,只把结论交回主对话。执行模式看 execution_mode(缺省 auto):交互会话里探索、生成、写代码、调研这类独立任务用缺省 auto 即可——后台独立跑,完成后结论自动交回,主对话还能继续干别的;不要为了拿结果习惯性写 foreground,后台结果一样会回流,只有紧接着的下一步非等这份结果不可才显式写 foreground。管道/单发场景 auto 等价前台(阻塞等结论)。后台任务继承派出时的自动放行档位(如 accept_edits/auto/yolo)与预放行规则,但不能弹权限确认,仍需交互确认的操作会被拒绝。子代理看不见当前对话历史,prompt 必须自包含。
 
 ## param.title
 
@@ -25,7 +25,7 @@
 
 ## param.execution_mode
 
-执行模式,缺省 auto。auto:交互会话里默认后台独立跑,结论完成后会在后续请求边界或下一回合自动附入主对话上下文。派发后台任务后若还有其他独立工作可继续推进;若只等汇总子代理结论且手头无其他工作,直接结束当前回复等宿主自动唤醒送回即可,不要同回合循环调 agent_watch 干等。只有单只任务且下一步非等它不可时才显式写 foreground(注意同批多只 foreground 会串行阻塞,要并发跑多只请保持 auto 或 background)。管道/单发场景 auto 等价前台(阻塞等结论)。background:立刻返回任务编号,后台独立跑;background 任务不能弹权限确认,未预先放行的操作会被拒绝。foreground:本次调用阻塞等子代理结论。旧参数 run_in_background 仍认(true=background,false=foreground);两者都给时,显式(非 auto)的 execution_mode 优先。
+执行模式,缺省 auto。auto:交互会话里默认后台独立跑,结论完成后会在后续请求边界或下一回合自动附入主对话上下文。派发后台任务后若还有其他独立工作可继续推进;若只等汇总子代理结论且手头无其他工作,直接结束当前回复等宿主自动唤醒送回即可,不要同回合循环调 agent_watch 干等。只有单只任务且下一步非等它不可时才显式写 foreground(注意同批多只 foreground 会串行阻塞,要并发跑多只请保持 auto 或 background)。管道/单发场景 auto 等价前台(阻塞等结论)。background:立刻返回任务编号,后台独立跑;background 任务继承派出时的自动放行档位与预放行规则,但不能弹权限确认,仍需交互确认的操作会被拒绝。foreground:本次调用阻塞等子代理结论。旧参数 run_in_background 仍认(true=background,false=foreground);两者都给时,显式(非 auto)的 execution_mode 优先。
 
 ## param.run_in_background
 

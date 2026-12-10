@@ -38,9 +38,11 @@
 #include "runtime/turn_runtime.hpp"    // MapPreToolDecision:PreToolUse 归并映射与主路径同一颗
 #include "tools/agent_message_tool.hpp"  // scoped agent_message(P1-1:子代理只投自己直接孩子)
 #include "tools/agent_watch_tool.hpp"  // scoped agent_watch(监督器单 P1-0:子代理只看自己直接孩子)
+#include "tools/command_safety.hpp"    // CommandHasUnquotedScriptBlock:后台 allow_commands 脚本块闸
 #include "tools/instruction_scope.hpp"  // 写前作用域闸(AGENTS.md 作用域单 P0)
 #include "tools/observation_filter.hpp"  // 观察边界(P2-5):子代理日志目录默认不可搜
 #include "tools/path_utils.hpp"
+#include "tools/run_command.hpp"        // EffectiveRunCommandShell:后台命令预放行 shell 口径
 #include "tools/subagent_env_appendix.hpp"  // 环境附录探测成文与六件套套壳(2.1/2.2)
 #include "tools/subagent_isolation.hpp"
 #include "tools/todo_tool.hpp"
@@ -950,7 +952,8 @@ std::string BuildAgentToolDescription() {
                     "执行模式看 execution_mode(缺省 auto):交互会话里探索、生成、写代码、调研这类独立任务用缺省 auto "
                     "即可——后台独立跑,完成后结论自动交回,主对话还能继续干别的;不要为了拿结果习惯性写 foreground,"
                     "后台结果一样会回流,只有紧接着的下一步非等这份结果不可才显式写 foreground。管道/单发场景 auto "
-                    "等价前台(阻塞等结论)。后台任务不能弹权限确认,未预先放行的操作会被拒绝。子代理看不见当前对话历史,"
+                    "等价前台(阻塞等结论)。后台任务继承派出时的自动放行档位(如 accept_edits/auto/yolo)与预放行规则,"
+                    "但不能弹权限确认,仍需交互确认的操作会被拒绝。子代理看不见当前对话历史,"
                     "prompt 必须自包含。");
 }
 
@@ -1021,8 +1024,8 @@ nlohmann::json BuildAgentToolInputSchema(const AgentRunState& state) {
                  "直接结束当前回复等宿主自动唤醒送回即可,不要同回合循环调 agent_watch 干等。"
                  "只有单只任务且下一步非等它不可时才显式写 foreground(注意同批多只 foreground 会串行阻塞,"
                  "要并发跑多只请保持 auto 或 background)。管道/单发场景 auto 等价前台(阻塞等结论)。"
-                 "background:立刻返回任务编号,后台独立跑;background 任务不能弹权限确认,"
-                 "未预先放行的操作会被拒绝。foreground:本次调用阻塞等子代理结论。"
+                 "background:立刻返回任务编号,后台独立跑;background 任务继承派出时的自动放行档位与预放行规则,"
+                 "但不能弹权限确认,仍需交互确认的操作会被拒绝。foreground:本次调用阻塞等子代理结论。"
                  "旧参数 run_in_background 仍认(true=background,false=foreground);"
                  "两者都给时,显式(非 auto)的 execution_mode 优先。");
     if (!background_available) {
@@ -1454,6 +1457,18 @@ Tool::Result ExecuteAgentDispatchOnRunState(const AgentDispatchRequest& dispatch
             environment = env->resolve_environment;
         } else if (state->resolve_environment) {
             environment = state->resolve_environment();
+        } else if (env != nullptr && env->background_permissions != nullptr &&
+                   env->background_permissions->mode.has_value()) {
+            agent::AgentProfileResolveEnvironment seeded;
+            seeded.parent_permission = *env->background_permissions->mode;
+            environment = std::move(seeded);
+        } else if (state->background_permission_source) {
+            const BackgroundPermissionLedger probe = state->background_permission_source();
+            if (probe.mode.has_value()) {
+                agent::AgentProfileResolveEnvironment seeded;
+                seeded.parent_permission = *probe.mode;
+                environment = std::move(seeded);
+            }
         }
     }
     std::optional<agent::ResolvedAgentProfile> resolved_storage;
@@ -1501,6 +1516,10 @@ Tool::Result ExecuteAgentDispatchOnRunState(const AgentDispatchRequest& dispatch
     std::optional<lubancode::ApprovalMode> permission_floor;
     if (resolved != nullptr) {
         permission_floor = resolved->permission;
+    } else if (env != nullptr && env->resolve_environment.has_value()) {
+        // 嵌套内置子代理(general-purpose/Explore):沿用父任务已定格收窄的档位,
+        // 防止被收窄的前台父任务派内置子代理越回主会话活档。
+        permission_floor = env->resolve_environment->parent_permission;
     }
     request.permission_floor = permission_floor;
     request.custom = custom;
@@ -1581,6 +1600,43 @@ Tool::Result AgentTool::ExecuteDispatch(const AgentDispatchRequest& dispatch, Ag
     return ExecuteAgentDispatchOnRunState(dispatch, run_state_, &fail_account);
 }
 
+namespace {
+
+// 后台/无头派工的有效权限账定格:把派出当口父会话的审批档位(accept_edits/auto/
+// yolo 等)、--yes 自动放行、总是允许工具集与命令前缀黑白名单一次定格成只读快照,
+// 并与自定义 Agent 定义求交后的 permission_floor 及祖先收窄环境求交(沿树只可
+// 相等或收窄,不变量 6/7)。两源都没配审批档时落回 Default(零档位自动放行,与旧
+// 单测一致)。
+std::shared_ptr<const BackgroundPermissionLedger> FreezeEffectiveBackgroundPermissions(
+    const AgentRunState& state, const SubagentDispatchEnv* env,
+    std::optional<lubancode::ApprovalMode> permission_floor) {
+    const bool headless = env != nullptr && env->headless;
+    BackgroundPermissionLedger snapshot;
+    if (headless && env->background_permissions != nullptr) {
+        snapshot = *env->background_permissions;
+    } else if (state.background_permission_source) {
+        snapshot = state.background_permission_source();
+    }
+    lubancode::ApprovalMode effective_mode = lubancode::ApprovalMode::Default;
+    if (env != nullptr && env->resolve_environment.has_value()) {
+        effective_mode = snapshot.mode.has_value()
+                             ? agent::IntersectPermissionModes(*snapshot.mode,
+                                                               env->resolve_environment->parent_permission)
+                             : env->resolve_environment->parent_permission;
+    } else if (snapshot.mode.has_value()) {
+        effective_mode = *snapshot.mode;
+    } else if (state.resolve_environment) {
+        effective_mode = state.resolve_environment().parent_permission;
+    }
+    if (permission_floor.has_value()) {
+        effective_mode = agent::IntersectPermissionModes(effective_mode, *permission_floor);
+    }
+    snapshot.mode = effective_mode;
+    return std::make_shared<BackgroundPermissionLedger>(std::move(snapshot));
+}
+
+}  // namespace
+
 Tool::Result ExecuteForegroundTask(const AgentDispatchPlan& request, ToolRegistry& task_registry,
                                    const AgentRunIdentity& caller,
                                    const std::shared_ptr<const SubagentDispatchEnv>& env,
@@ -1658,7 +1714,7 @@ Tool::Result ExecuteForegroundTask(const AgentDispatchPlan& request, ToolRegistr
     std::shared_ptr<lubancode::hooks::DetachedHookSession> headless_hooks;
     std::shared_ptr<const BackgroundPermissionLedger> headless_permissions;
     if (headless) {
-        headless_permissions = env->background_permissions;
+        headless_permissions = FreezeEffectiveBackgroundPermissions(*state, env.get(), request.permission_floor);
         if (env->hook_dispatcher != nullptr && !env->hook_dispatcher->Empty()) {
             headless_hooks = std::make_shared<lubancode::hooks::DetachedHookSession>(
                 env->hook_dispatcher, env->hook_dispatcher->context());
@@ -1913,16 +1969,10 @@ Tool::Result LaunchBackgroundTask(const AgentDispatchPlan& request, ToolRegistry
         background_hooks =
             std::make_shared<lubancode::hooks::DetachedHookSession>(hook_dispatcher, hook_dispatcher->context());
     }
-    // 放行账快照(修"后台审批不查放行账"):无 UI 的嵌套树原样继承祖先的
-    // 冻结账(单子不变量 7:只能吃派出时已有的放行账);main 线程上的派工
-    // 在派工线程定格源。源没配 = 空账,后台照旧全拒。
-    std::shared_ptr<const BackgroundPermissionLedger> background_permissions;
-    if (headless && env->background_permissions != nullptr) {
-        background_permissions = env->background_permissions;
-    } else if (state->background_permission_source) {
-        background_permissions =
-            std::make_shared<BackgroundPermissionLedger>(state->background_permission_source());
-    }
+    // 放行账快照(审批档位继承 + 放行账定格):在派工当口按父会话/祖先冻结账与
+    // 本任务 permission_floor 求交定格;任务线程只读,运行中主会话切档不影响在跑任务。
+    std::shared_ptr<const BackgroundPermissionLedger> background_permissions =
+        FreezeEffectiveBackgroundPermissions(*state, env.get(), request.permission_floor);
     // P0-2/P1-2 轨迹:main 直派的后台派工在派工线程申请子账(spawn 钩子
     // 引用的父桥此刻活着);子账随线程走,收口在 RunTask 里办。嵌套路
     // (parent 是某只子代理,不论它自己前台/后台)现在也申请——parent_run_id
@@ -1964,12 +2014,23 @@ Tool::Result LaunchBackgroundTask(const AgentDispatchPlan& request, ToolRegistry
         child_env->registry_factory = registry_source;
     } else {
         child_env->registry_factory = state->detached_registry_factory;
-        child_env->background_permissions = background_permissions;
         child_env->hook_dispatcher = state->hook_dispatcher;
         if (state->resolve_environment) {
             child_env->resolve_environment = state->resolve_environment();
         }
         child_env->backend_factory = backend_source;
+    }
+    child_env->background_permissions = background_permissions;
+    if (background_permissions != nullptr && background_permissions->mode.has_value()) {
+        if (child_env->resolve_environment.has_value()) {
+            child_env->resolve_environment->parent_permission =
+                agent::IntersectPermissionModes(child_env->resolve_environment->parent_permission,
+                                                *background_permissions->mode);
+        } else {
+            agent::AgentProfileResolveEnvironment seeded;
+            seeded.parent_permission = *background_permissions->mode;
+            child_env->resolve_environment = std::move(seeded);
+        }
     }
     child_env->detached_shared = detached;
     child_env->base_registry = nullptr;   // RunTask 里按这只任务自己的生效表填
@@ -2132,6 +2193,27 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
             child_env->resolve_environment = state->resolve_environment();
         }
         child_env->headless = false;
+    }
+    if (background_permissions != nullptr) {
+        child_env->background_permissions = background_permissions;
+    }
+    std::optional<lubancode::ApprovalMode> self_effective_mode = permission_floor;
+    if (background_permissions != nullptr && background_permissions->mode.has_value()) {
+        self_effective_mode = self_effective_mode.has_value()
+                                  ? agent::IntersectPermissionModes(*background_permissions->mode,
+                                                                    *self_effective_mode)
+                                  : background_permissions->mode;
+    }
+    if (self_effective_mode.has_value()) {
+        if (child_env->resolve_environment.has_value()) {
+            child_env->resolve_environment->parent_permission =
+                agent::IntersectPermissionModes(child_env->resolve_environment->parent_permission,
+                                                *self_effective_mode);
+        } else if (env != nullptr || background_permissions != nullptr) {
+            agent::AgentProfileResolveEnvironment seeded;
+            seeded.parent_permission = *self_effective_mode;
+            child_env->resolve_environment = std::move(seeded);
+        }
     }
     child_env->run_state = state;  // AR-01:孩子的派工与执行认同一份运行账
     child_env->base_registry = &effective_registry;
@@ -3022,32 +3104,81 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                 turn_wiring.on_tool_confirm = foreground_hooks->on_tool_confirm;
             }
         } else {
-            // 后台任务没人可问:审批先查放行账快照(修"后台审批不查放行账",
-            // 2026-08)——deny 命令前缀压过一切(与主路 EvaluatePermission 的
-            // "策略黑名单最高"同序),always_allowed 命中(settings.local 的
-            // allow_tools + 会话内按 a 落的账,派出时刻定格)或 run_command
-            // 的 allow 前缀命中即放行。账不认再问 PermissionRequest 钩子,钩
-            // 子也不放才拒。档位成分(auto/yolo 的免问)不带给后台:那是"有
-            // 人可问"时的豁免,后台的免问只有预放行一条路。需确认的操作被
-            // 拒那一刻,除了给子代理一份如实的拒绝文案,还当场推一条通知进
-            // 台账——主会话空闲拍里取走,toast + transcript 事件同拍落地。
+            // 后台任务没有终端可弹交互确认,但派出当口定格的有效自动放行档位
+            // (accept_edits / auto / yolo / --yes)与预放行账(always_allowed +
+            // allow_commands)照常继承生效:
+            //   1. EvaluatePermission 按定格后的有效档位裁定:已被档位、--yes、
+            //      always_allowed 或 PreToolUse allow 自动放行的操作直接 Allow;
+            //   2. 非 yolo/--yes 下命中 deny_commands 一律当场 Deny(黑名单最高);
+            //   3. 其余落入 Ask 的操作(仍需用户拍板):若命令命中 allow_commands
+            //      且不含未加引号的 PowerShell 脚本块则按预放行 Allow;否则若有
+            //      PermissionRequest 钩子则放进 on_tool_confirm 问钩子,无钩子直接按
+            //      无确认终端 Deny 并推台账通知。
             const std::shared_ptr<lubancode::hooks::DetachedHookSession> hooks_session =
                 background_hooks != nullptr && !background_hooks->Empty() ? background_hooks : nullptr;
+            const bool has_permission_request_hooks =
+                hooks_session != nullptr &&
+                hooks_session->HasHandlersFor(lubancode::hooks::HookEvent::PermissionRequest);
+            lubancode::ApprovalMode effective_background_mode = lubancode::ApprovalMode::Default;
+            if (background_permissions != nullptr && background_permissions->mode.has_value()) {
+                effective_background_mode =
+                    permission_floor.has_value()
+                        ? agent::IntersectPermissionModes(*background_permissions->mode, *permission_floor)
+                        : *background_permissions->mode;
+            } else if (permission_floor.has_value()) {
+                effective_background_mode = *permission_floor;
+            }
+            const bool effective_auto_confirm =
+                background_permissions != nullptr && background_permissions->auto_confirm;
             turn_wiring.on_permission_evaluate =
-                [state, task, background_permissions, &last_denial_hook_reason,
+                [state, task, background_permissions, effective_background_mode, effective_auto_confirm,
+                 has_permission_request_hooks, &last_denial_hook_reason,
                  &last_denial_by_deny_prefix](const std::string&, const std::string& name,
                                                      ApprovalClass approval_class,
                                                      const nlohmann::json& input,
                                                      const lubancode::runtime::ToolHookDecision& pre) {
                     lubancode::runtime::PermissionContext context;
-                    context.mode = lubancode::ApprovalMode::DontAsk;
+                    context.mode = effective_background_mode;
+                    context.auto_confirm = effective_auto_confirm;
                     if (background_permissions != nullptr) {
                         context.always_allowed = &background_permissions->always_allowed;
                         context.allow_commands = &background_permissions->allow_commands;
                         context.deny_commands = &background_permissions->deny_commands;
                     }
-                    const auto verdict = lubancode::runtime::EvaluatePermission(context, pre, approval_class,
-                                                                                name, input);
+                    auto verdict = lubancode::runtime::EvaluatePermission(context, pre, approval_class,
+                                                                          name, input);
+                    if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Allow) {
+                        return verdict;
+                    }
+                    if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Ask &&
+                        !verdict.deny_hit) {
+                        if ((approval_class == ApprovalClass::Command || name == "run_command") &&
+                            background_permissions != nullptr) {
+                            std::string command;
+                            if (const auto it = input.find("command"); it != input.end() && it->is_string()) {
+                                command = it->get<std::string>();
+                            }
+                            const std::string shell = EffectiveRunCommandShell(input);
+                            const config::CommandPermission perm = config::ClassifyCommandByPermissions(
+                                command, background_permissions->allow_commands,
+                                background_permissions->deny_commands);
+                            if (perm == config::CommandPermission::Allow &&
+                                !CommandHasUnquotedScriptBlock(command, shell)) {
+                                verdict.action = lubancode::runtime::PermissionVerdict::Action::Allow;
+                                verdict.deny_hit = false;
+                                return verdict;
+                            }
+                        }
+                        if (has_permission_request_hooks) {
+                            return verdict;  // 留给 on_tool_confirm 问 PermissionRequest 钩子
+                        }
+                        verdict.action = lubancode::runtime::PermissionVerdict::Action::Deny;
+                        verdict.reason = lubancode::runtime::PermissionVerdict::Reason::NoPrompt;
+                    } else if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Ask &&
+                               verdict.deny_hit) {
+                        verdict.action = lubancode::runtime::PermissionVerdict::Action::Deny;
+                        verdict.reason = lubancode::runtime::PermissionVerdict::Reason::CommandDenied;
+                    }
                     if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Deny) {
                         last_denial_hook_reason.clear();
                         last_denial_by_deny_prefix = verdict.deny_hit;
@@ -3060,6 +3191,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                     return verdict;
                 };
             turn_wiring.on_tool_confirm = [state, task, hooks_session, background_permissions,
+                                           effective_background_mode, effective_auto_confirm,
                                            &last_denial_hook_reason, &last_denial_by_deny_prefix](
                                               const std::string& /*tool_use_id*/, const std::string& name,
                                               const nlohmann::json& input) {
@@ -3072,12 +3204,14 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                             command = it->get<std::string>();
                         }
                     }
+                    const std::string shell = EffectiveRunCommandShell(input);
                     const config::CommandPermission perm =
                         name == "run_command"
                             ? config::ClassifyCommandByPermissions(command, background_permissions->allow_commands,
                                                                    background_permissions->deny_commands)
                             : config::CommandPermission::None;
-                    if (perm == config::CommandPermission::Deny) {
+                    if (perm == config::CommandPermission::Deny && !effective_auto_confirm &&
+                        effective_background_mode != lubancode::ApprovalMode::Yolo) {
                         // deny 压过 allow/钩子:主路黑名单语义原样(不许借预放
                         // 行或钩子表态绕 deny 名单)。
                         last_denial_by_deny_prefix = true;
@@ -3087,8 +3221,9 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                         return false;
                     }
                     if (background_permissions->always_allowed.count(name) != 0 ||
-                        perm == config::CommandPermission::Allow) {
-                        return true;  // 预放行:后台免问的唯一正路
+                        (perm == config::CommandPermission::Allow &&
+                         !CommandHasUnquotedScriptBlock(command, shell))) {
+                        return true;
                     }
                 }
                 if (hooks_session != nullptr) {
@@ -3135,7 +3270,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                     }
                 }
                 text += "重试同一操作不会成功:请停止重试,向用户如实报告受阻(后台未预放行,并非用户拒绝),"
-                        "或改走只读产出;用户可用 /permissions 预放行后重派任务。";
+                        "或改走只读产出;用户可切换审批档位(如 accept_edits/auto/yolo)或用 /permissions 预放行后重派任务。";
                 return text;
             };
         }
