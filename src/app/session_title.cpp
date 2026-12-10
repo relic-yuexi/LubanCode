@@ -1,5 +1,6 @@
 #include "app/session_title.hpp"
 
+#include <cstddef>
 #include <string_view>
 #include <utility>
 #include <variant>
@@ -55,10 +56,62 @@ std::string LeadingPathStem(const std::string& line) {
     return name;
 }
 
+// 剥离 ANSI 转义序列(CSI/OSC/单字节 ESC,含截断残留)与非空白控制字符,
+// 防止上游响应/终端粘贴带入的控制序列污染会话标题或在截断时从中间腰斩。
+std::string StripAnsiAndControls(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size();) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if (ch == 0x1B) {  // ESC
+            ++i;
+            if (i >= raw.size()) {
+                break;
+            }
+            if (raw[i] == '[') {
+                // CSI: ESC [ <0x30-0x3F>* <0x20-0x2F>* <0x40-0x7E>
+                ++i;
+                while (i < raw.size()) {
+                    const unsigned char b = static_cast<unsigned char>(raw[i]);
+                    ++i;
+                    if (b >= 0x40 && b <= 0x7E) {
+                        break;
+                    }
+                }
+            } else if (raw[i] == ']') {
+                // OSC: ESC ] ... (BEL | ESC \)
+                ++i;
+                while (i < raw.size()) {
+                    if (raw[i] == '\x07') {
+                        ++i;
+                        break;
+                    }
+                    if (raw[i] == '\x1B' && i + 1 < raw.size() && raw[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                    ++i;
+                }
+            } else {
+                // 其余 2 字节 ESC 序列
+                ++i;
+            }
+            continue;
+        }
+        if ((ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n') || ch == 0x7F) {
+            ++i;
+            continue;
+        }
+        out.push_back(raw[i]);
+        ++i;
+    }
+    return out;
+}
+
 }  // namespace
 
 std::string SanitizeTitle(const std::string& raw, std::size_t max_chars) {
-    std::string text = raw;
+    std::string text = StripAnsiAndControls(raw);
     // 剥代码围栏:模型偶尔会把标题包进 ``` ```。
     if (text.size() > 6 && text.rfind("```", 0) == 0) {
         const std::size_t close = text.rfind("```");

@@ -1136,6 +1136,12 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
                                        active_provider, *current_model,
                                        launch_control.has_value() ? &*launch_control : nullptr,
                                        theme);
+            if (main_agent.has_value()) {
+                main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+            }
+            if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+                agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+            }
             // resume 的历史开新账(SessionStart source=resume)。
             EmitSessionHook(lubancode::hooks::HookEvent::SessionStart,
                             nlohmann::json{{"source", "resume"}}, "resume");
@@ -1401,8 +1407,11 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     // 批四·病十一其三:五层请求改写后端退役后,会话级请求策略(model/
     // effort/模型指令/魂/延迟索引)全在皮上;tool_search 的过滤谓词随重建
     // 重新灌——loaded 集合不清,已挂载的工具跨 /clear 仍然可用。
-    const lubancode::agent::AgentRuntimeProfile main_profile =
+    lubancode::agent::AgentRuntimeProfile main_profile =
         lubancode::app::BuildMainRuntimeProfile(config, &model_catalog, *current_model);
+    if (context_tracker.window_tokens() > 0) {
+        main_profile.context_window_tokens = context_tracker.window_tokens();
+    }
     lubancode::agent::AgentProfile main_agent_profile;
     main_agent_profile.provider = active_provider;
     main_agent_profile.request.model = *current_model;
@@ -1559,6 +1568,7 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
         subagent_profile.tool_turn_gate = nullptr;
         subagent_profile.tool_turn_gate_denial.clear();
         agent_tool->SetAgentProfile(std::move(subagent_profile));
+        agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
         // 子代理记忆召回(存储 v2 P0-3 §6.2):派工当刻检索一次,整段冻结
         // 下发,子代理不自动扫整库;快照经落账桥进本场 Journal,relations
         // .child_run_id 指向那只孩子。关着(use=false)就不注。
@@ -1642,6 +1652,10 @@ void TerminalSessionController::SyncAgentRequestPolicy() {
     }
     main_agent->SetRequestProfile(std::move(request));
     main_agent->SetModelInstructions(*current_model_instructions);
+    main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+    if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+        agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+    }
     if (!main_agent->soul_locked()) {
         main_agent->SetSoulName(soul_session->name);
         main_agent->SetSoul(soul_session->content);
@@ -1880,6 +1894,12 @@ void TerminalSessionController::AssembleDispatchContext() {
     materials.model.apply_context_window = [this](std::size_t tokens) {
         // 上下文预算单 §三:目录应用走配置来路。
         context_tracker.SetWindowBudget(tokens, lubancode::cli::ContextWindowSource::Config);
+        if (main_agent.has_value()) {
+            main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+        }
+        if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+            agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+        }
     };
     materials.model.fetch_models = [this]()
         -> std::expected<std::vector<std::pair<std::string, std::string>>, std::string> {

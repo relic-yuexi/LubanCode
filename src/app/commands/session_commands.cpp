@@ -3040,6 +3040,9 @@ CommandFlow HandleSlashContext(const SessionQueryContext& ctx,
         context_in.compact_partition_count = ctx.config->compact_partition_count;
     }
     RunContextCommand(parsed.args, context_in, *ctx.theme);
+    if (!parsed.args.empty() && ctx.sync_request_policy) {
+        ctx.sync_request_policy();
+    }
     return CommandFlow::Continue;
 }
 
@@ -3412,6 +3415,9 @@ CommandFlow HandleSlashResume(const SessionLifecycleContext& ctx,
         ApplyResumedContextWindow(*ctx.context_tracker, ctx.trajectory, ctx.model_catalog,
                                   *ctx.active_provider, *ctx.current_model, &summary.outcome.control,
                                   theme);
+        if (ctx.agent_tool != nullptr && ctx.context_tracker != nullptr) {
+            ctx.agent_tool->SetContextWindowTokens(ctx.context_tracker->window_tokens());
+        }
         // 文案按落点分派(2026-09-19 拍板):v3 源续接源场——同 id 续写,
         // 不提"新 session";v2 源 fork 迁移开新场,如实报"已迁移"。
         if (summary.outcome.source_is_v3) {

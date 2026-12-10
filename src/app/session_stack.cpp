@@ -532,6 +532,10 @@ std::unique_ptr<SessionStack> BuildSessionStack(const InteractiveSessionOptions&
     stack->tool_search_token_floor = config.tool_search_token_floor;
 
     if (stack->agent_tool() != nullptr) {
+        // ApplyModelCatalog 已更新 context_tracker 的有效窗口,而 ToolRuntime
+        // 构造时仍按 config.context_window_tokens(默认 256k)初始化;这里同步
+        // 一次,避免启动期主会话 1M 而子代理卡在 256k。
+        stack->agent_tool()->SetContextWindowTokens(stack->context_tracker.window_tokens());
         // execution_mode=auto 的缺省走向:交互会话里独立探索型任务默认后台
         // (结论稍后送达),模型非等结果不可时显式写 foreground。管道/单发
         // 不设这个,auto 等价前台。
