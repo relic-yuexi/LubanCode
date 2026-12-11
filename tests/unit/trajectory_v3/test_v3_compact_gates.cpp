@@ -713,7 +713,7 @@ TEST_CASE("Fork 缓存复用回归:同 provider+model 前缀压缩保留 tools/s
                 emit_unexpected_tool_use_once = false;
                 on_event(api::MessageStart{"msg-bad-tool", request.model});
                 on_event(api::ToolUseStart{0, "toolu_bad", "run_command"});
-                on_event(api::InputJsonDelta{0, "{\"command\":\"pwd\"}"});
+                on_event(api::ToolUseInputDelta{0, "{\"command\":\"pwd\"}"});
                 on_event(api::ContentBlockDone{0});
                 api::Usage usage;
                 usage.input_tokens = 10;

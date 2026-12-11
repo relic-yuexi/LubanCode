@@ -106,6 +106,7 @@ public:
         const std::string& instruction,
         const std::vector<nlohmann::json>& fallback_projected_messages) {
         (void)prefix_chain_messages;
+        (void)instruction;
         return Send(special_system, fallback_projected_messages);
     }
 };
