@@ -88,6 +88,16 @@ public:
         return false;
     }
 
+    // 不能 Fork 时的首条原因(空串=可 Fork 或客户端不支持);仅用于 compact notes 诊断。
+    virtual std::string ForkRejectReason(std::size_t prefix_chain_messages,
+                                         std::size_t total_chain_messages,
+                                         bool has_step_scope) const {
+        (void)prefix_chain_messages;
+        (void)total_chain_messages;
+        (void)has_step_scope;
+        return {};
+    }
+
     // Fork 缓存复用路径的完整请求估算快照(含 tools + 主会话 system + 原生消息前缀 +
     // 末尾压缩指令,剥离不计费防重放签名元数据以防 bytes/4 虚高)。返回 nullopt 时回退材料估算。
     virtual std::optional<nlohmann::json> BuildForkedEstimateSnapshot(

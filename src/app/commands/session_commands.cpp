@@ -859,34 +859,49 @@ public:
         return matched_prefix;
     }
 
-    bool CanFork(std::size_t prefix_chain_messages, std::size_t total_chain_messages,
-                 bool has_step_scope) const {
-        if (has_step_scope || main_agent_ == nullptr || normal_backend_ == nullptr ||
-            backend_ == nullptr || backend_ != normal_backend_) {
-            return false;
+    // 返回空串表示可 Fork;否则返回第一条不满足的原因(供 compact notes 诊断)。
+    std::string ForkRejectReason(std::size_t prefix_chain_messages,
+                                 std::size_t total_chain_messages, bool has_step_scope) const {
+        if (has_step_scope) {
+            return "step_scope_selected";
+        }
+        if (main_agent_ == nullptr) {
+            return "no_main_agent";
+        }
+        if (normal_backend_ == nullptr || backend_ == nullptr || backend_ != normal_backend_) {
+            return "compact_backend_differs_from_main_backend";
         }
         if (route_.model != main_agent_->request_profile().model) {
-            return false;
+            return "compact_model_differs_from_main_model";
         }
         if (!route_.provider.empty() && !main_agent_->provider().empty() &&
             route_.provider != main_agent_->provider()) {
-            return false;
+            return "compact_provider_differs_from_main_provider";
         }
         const std::string explicit_effort = ExplicitCheapRouteEffort(route_);
         if (!explicit_effort.empty() &&
             lubancode::api::LowerReasoningEffort(explicit_effort) !=
                 lubancode::api::LowerReasoningEffort(
                     main_agent_->request_profile().reasoning_effort)) {
-            return false;
+            return "compact_effort_differs_from_main_effort";
         }
         const auto durable_prefix =
             MapChainPrefixToDurableMessages(prefix_chain_messages, total_chain_messages);
         if (!durable_prefix.has_value()) {
-            return false;
+            return "chain_not_aligned_with_live_history";
         }
         const lubancode::api::Request base = main_agent_->BuildForkedPrefixRequest(
             *durable_prefix, /*preserve_committed_previews=*/true, tool_artifact_dir_);
-        return IsForkedPrefixWireSafe(base, wire_name_);
+        if (!IsForkedPrefixWireSafe(base, wire_name_)) {
+            return "prefix_not_wire_safe";
+        }
+        return {};
+    }
+
+    bool CanFork(std::size_t prefix_chain_messages, std::size_t total_chain_messages,
+                 bool has_step_scope) const {
+        return ForkRejectReason(prefix_chain_messages, total_chain_messages, has_step_scope)
+            .empty();
     }
 
     std::optional<lubancode::api::Request> BuildRequest(std::size_t prefix_chain_messages,
@@ -1004,6 +1019,13 @@ public:
                                        has_step_scope);
     }
 
+    std::string ForkRejectReason(std::size_t prefix_chain_messages,
+                                 std::size_t total_chain_messages,
+                                 bool has_step_scope) const override {
+        return fork_inspector_.ForkRejectReason(prefix_chain_messages, total_chain_messages,
+                                                has_step_scope);
+    }
+
     std::optional<nlohmann::json> BuildForkedEstimateSnapshot(
         std::size_t prefix_chain_messages, const std::string& special_system,
         const std::string& instruction) const override {
@@ -1111,6 +1133,15 @@ public:
                            bool has_step_scope) const override {
         return inspector_.has_value() &&
                inspector_->CanFork(prefix_chain_messages, total_chain_messages, has_step_scope);
+    }
+
+    std::string ForkRejectReason(std::size_t prefix_chain_messages,
+                                 std::size_t total_chain_messages,
+                                 bool has_step_scope) const override {
+        return inspector_.has_value()
+                   ? inspector_->ForkRejectReason(prefix_chain_messages, total_chain_messages,
+                                                  has_step_scope)
+                   : std::string("no_fork_inspector");
     }
 
     std::optional<nlohmann::json> BuildForkedEstimateSnapshot(

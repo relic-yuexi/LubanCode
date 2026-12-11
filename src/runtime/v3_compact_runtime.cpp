@@ -952,6 +952,25 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                                         /*has_step_scope=*/false);
     };
 
+    const auto fork_skip_reason_of = [&](const ScopePlan& current,
+                                         bool reference_included) -> std::string {
+        if (!current.step_scope.empty()) {
+            return "step_scope_selected";
+        }
+        const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (ids.empty() || ids.size() > chain_messages.size()) {
+            return "material_empty_or_longer_than_chain";
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (chain_messages[i]->message_id != ids[i]) {
+                return "material_not_contiguous_chain_head_prefix(protected_or_pinned_turn_in_middle)";
+            }
+        }
+        const std::string reason =
+            client.ForkRejectReason(ids.size(), chain_messages.size(), /*has_step_scope=*/false);
+        return reason.empty() ? std::string("client_does_not_support_fork") : reason;
+    };
+
     const auto estimate_input = [&](const ScopePlan& current, bool reference_included,
                                     const std::string& instruction) {
         const std::vector<std::string> ids = material_ids(current, reference_included);
@@ -1177,7 +1196,8 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     // 回放并如实标注(不报成已确认不兼容);Supported 放行记已证实。
     // 必须在回退定界之后调用:回退移动过块,retained 以最终计划为准。
     const auto decide_payload_replay = [&](bool forked_prefix_mode,
-                                           std::size_t forked_chain_count) -> bool {
+                                           std::size_t forked_chain_count,
+                                           const std::string& fork_skip_reason) -> bool {
         CanonicalThinkingPayload removed_payload;
         for (const auto& block : plan.removed) {
             for (const auto* message : block.messages) {
@@ -1197,7 +1217,13 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                 "compact.material.cache_fork_reused: 复用主会话请求前缀(tools + system + " +
                 std::to_string(forked_chain_count) +
                 " 条链上原生消息),末尾追加压缩指令以命中前缀缓存");
-        } else if (removed_payload.Any()) {
+        } else if (!fork_skip_reason.empty() &&
+                   fork_skip_reason != "client_does_not_support_fork") {
+            result.notes.push_back(
+                "compact.material.cache_fork_skipped: 未复用主会话前缀缓存,原因 " +
+                fork_skip_reason + ";改走材料投影,摘要请求将全量计费");
+        }
+        if (!forked_prefix_mode && removed_payload.Any()) {
             result.notes.push_back(
                 "compact.material.payload_projected: 可压范围含 " +
                 std::to_string(removed_payload.Total()) +
@@ -1249,7 +1275,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
             const bool dry_fork = is_forked_prefix(plan, gate.reference_included);
             const std::size_t dry_chain_count =
                 material_ids(plan, gate.reference_included).size();
-            if (decide_payload_replay(dry_fork, dry_chain_count)) {
+            if (decide_payload_replay(dry_fork, dry_chain_count,
+                                     dry_fork ? std::string()
+                                              : fork_skip_reason_of(plan, gate.reference_included))) {
                 result.terminal_kind = "dry_run";
             }
         }
@@ -1279,7 +1307,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     fixup_step_scope();
     const std::vector<std::string> chain_material_ids = material_ids(plan, reference_included);
     const bool use_forked_prefix = is_forked_prefix(plan, reference_included);
-    if (!decide_payload_replay(use_forked_prefix, chain_material_ids.size())) {
+    if (!decide_payload_replay(
+            use_forked_prefix, chain_material_ids.size(),
+            use_forked_prefix ? std::string() : fork_skip_reason_of(plan, reference_included))) {
         return result;  // B 阶段拒绝:compact.failed 已落账,链一字未动
     }
     const std::string instruction = build_instruction(plan, reference_included);
