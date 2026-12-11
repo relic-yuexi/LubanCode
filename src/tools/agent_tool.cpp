@@ -2477,6 +2477,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                 req.window_tokens = sub_window_tokens;
                 req.output_reserve_tokens = sub_output_reserve;
                 req.reason = is_send_overflow ? "context_overflow" : "pre_send_overflow";
+                req.reasoning = sub_agent.request_profile().reasoning;
                 const runtime::SubagentCompactOutcome v3_outcome = trajectory_raw->CompactV3(req);
                 if (v3_outcome.supported) {
                     if (v3_outcome.applied) {
