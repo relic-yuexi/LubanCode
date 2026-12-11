@@ -3,6 +3,14 @@
 
 #include "agent/agent.hpp"
 
+#include <algorithm>
+#include <cstddef>
+
+#include "agent/compact.hpp"
+#include "agent/prompts.hpp"
+#include "agent/resolved_prompt_builder.hpp"
+#include "agent/tool_result_images.hpp"
+
 namespace lubancode::agent {
 
 Agent::Agent(api::Backend& backend, tools::ToolRegistry& registry, AgentProfile profile)
@@ -59,6 +67,54 @@ std::expected<RunOutcome, std::string> Agent::Run(const std::string& user_input,
 std::expected<RunOutcome, std::string> Agent::Run(api::Message user_message, const TurnWiring& wiring,
                                                   const std::atomic<bool>* cancel) {
     return AgentLoop::Run(*this, std::move(user_message), wiring, cancel);
+}
+
+api::Request Agent::BuildForkedPrefixRequest(std::size_t prefix_durable_messages,
+                                             bool preserve_committed_previews,
+                                             const std::string& tool_artifact_dir) const {
+    api::Request request;
+    request.model = profile_.request.model;
+    const bool resolved_prompt_in_sync =
+        profile_.resolved_prompt_base.has_value() &&
+        profile_.resolved_prompt_base->text == system_prompt_;
+    if (resolved_prompt_in_sync) {
+        const std::string deferred_index_segment =
+            profile_.deferred_index_provider ? profile_.deferred_index_provider() : std::string();
+        AssembledPrompt assembled = ResolveFinalPrompt(
+            *profile_.resolved_prompt_base, deferred_index_segment, profile_.model_instructions,
+            profile_.soul, profile_.soul_name);
+        request.system = std::move(assembled.text);
+    } else {
+        request.system = system_prompt_;
+        if (profile_.deferred_index_provider) {
+            request.system =
+                WithDeferredToolsIndex(request.system, profile_.deferred_index_provider());
+        }
+        request.system = WithModelInstructions(request.system, profile_.model_instructions);
+        request.system = WithSoul(request.system, profile_.soul);
+    }
+    api::ApplyRequestProfile(request, profile_.request);
+    if (profile_.prompt_cache_key_provider) {
+        request.prompt_cache_key = profile_.prompt_cache_key_provider();
+    }
+    request.tools = BuildToolDefinitions();
+
+    const std::vector<api::Message> full_view =
+        preserve_committed_previews ? context_.request_history()
+                                    : context_.BuildPressureDryRunView();
+    const std::size_t count = (std::min)(prefix_durable_messages, full_view.size());
+    request.messages.assign(full_view.begin(),
+                            full_view.begin() + static_cast<std::ptrdiff_t>(count));
+    for (auto& message : request.messages) {
+        api::SanitizeMessage(message);
+    }
+    if (auto archive_head = TakeStandaloneArchiveHead(request.messages)) {
+        request.system += (request.system.empty() ? std::string() : "\n\n") + *archive_head;
+    }
+    if (!tool_artifact_dir.empty()) {
+        RehydrateToolResultImages(request, tool_artifact_dir);
+    }
+    return request;
 }
 
 }  // namespace lubancode::agent

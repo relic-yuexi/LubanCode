@@ -610,3 +610,404 @@ TEST_CASE("OCA4MM 回归:v3 compact 单条纯文本出网、剥离 extra_body th
     CHECK(body_dump.find("toolu_oca4mm") != std::string::npos);
     CHECK(ledger->CloseSession("exit").error_code.empty());
 }
+
+TEST_CASE("Fork 缓存复用回归:同 provider+model 前缀压缩保留 tools/system/原生签名消息与会话 effort,对齐缓存断点并支持 tool_use 降级") {
+    class StubRunCommandTool : public tools::Tool {
+    public:
+        std::string name() const override { return "run_command"; }
+        std::string description() const override { return "Run a shell command"; }
+        nlohmann::json input_schema() const override {
+            return nlohmann::json{
+                {"type", "object"},
+                {"properties", {{"command", {{"type", "string"}}}}},
+                {"required", nlohmann::json::array({"command"})}};
+        }
+        Result execute(const nlohmann::json&) override { return Result::Text("ok"); }
+    };
+
+    EnvGuard guard("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
+    const auto root = FreshRoot("fork-cache-compact");
+    auto ledger = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(ledger.has_value());
+
+    const std::string big_question(4000, 'q');
+    api::Message assistant_call;
+    assistant_call.role = api::Role::Assistant;
+    assistant_call.content.push_back(
+        api::ThinkingBlock{"第一拍思考", std::string(2048, 's'), nlohmann::json()});
+    assistant_call.content.push_back(api::TextBlock{"我先查日志"});
+    assistant_call.content.push_back(
+        api::ToolUseBlock{"toolu_fork_1", "run_command", nlohmann::json{{"command", "ls"}}});
+
+    api::Message results;
+    results.role = api::Role::User;
+    {
+        api::ToolResultBlock result;
+        result.tool_use_id = "toolu_fork_1";
+        result.content = std::string(6000, 'o');
+        results.content.push_back(result);
+    }
+
+    api::Message final_msg;
+    final_msg.role = api::Role::Assistant;
+    final_msg.content.push_back(
+        api::ThinkingBlock{"第二拍收尾思考", std::string(1024, 't'), nlohmann::json()});
+    final_msg.content.push_back(api::TextBlock{std::string(2000, 'a')});
+
+    {
+        auto bridge = ledger->NewTurnBridge({"kiro", "anthropic-messages", "terminal"});
+        REQUIRE(bridge != nullptr);
+        bridge->BeginTurn("turn-1", "external_user");
+        bridge->RecordInput(UserMessage(big_question));
+        const std::string req1 = bridge->OnRequestPrepared(
+            MakeRequest("SYSTEM", {UserMessage(big_question)}), PreparedContext());
+        REQUIRE_FALSE(req1.empty());
+        bridge->OnRequestSent(req1);
+        bridge->OnUsageRecorded(req1, SampleUsage(), true, "resp-1", 0, true, false);
+        REQUIRE(bridge->OnOutputCompleted(req1, assistant_call, "tool_calls", "resp-1"));
+
+        bridge->OnToolTrace(TraceEvent(agent::ToolTraceEventKind::Scheduled, "toolu_fork_1"));
+        auto started = TraceEvent(agent::ToolTraceEventKind::ExecutionStarted, "toolu_fork_1");
+        started.outcome = agent::ToolOutcome::Succeeded;
+        bridge->OnToolTrace(started);
+        auto finished = TraceEvent(agent::ToolTraceEventKind::ExecutionFinished, "toolu_fork_1");
+        finished.outcome = agent::ToolOutcome::Succeeded;
+        bridge->OnToolTrace(finished);
+
+        REQUIRE(bridge->RewriteToolResultsForHistory(results).status ==
+                lubancode::runtime::ToolResultsCommitReceipt::Status::Committed);
+        bridge->OnToolResultsCommitted("batch-fork-1", results);
+
+        const std::string req2 = bridge->OnRequestPrepared(
+            MakeRequest("SYSTEM", {UserMessage(big_question), assistant_call, results}),
+            PreparedContext());
+        REQUIRE_FALSE(req2.empty());
+        bridge->OnRequestSent(req2);
+        bridge->OnUsageRecorded(req2, SampleUsage(), true, "resp-2", 0, true, false);
+        REQUIRE(bridge->OnOutputCompleted(req2, final_msg, "end_turn", "resp-2"));
+        bridge->EndTurn(/*ok=*/true, /*cancelled=*/false, "");
+    }
+
+    class ForkCachingAnthropicBackend : public api::Backend {
+    public:
+        bool emit_unexpected_tool_use_once = false;
+        int calls = 0;
+        std::vector<nlohmann::json> wire_bodies;
+
+        std::string SerializeForDiagnostics(const api::Request& request) const override {
+            return api::anthropic::BuildRequestJson(
+                       request, /*native_web_search=*/false, nlohmann::json::object(),
+                       /*wire_map=*/nullptr, /*prompt_caching=*/true)
+                .dump();
+        }
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request,
+            const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            ++calls;
+            wire_bodies.push_back(api::anthropic::BuildRequestJson(
+                request, /*native_web_search=*/false, nlohmann::json::object(),
+                /*wire_map=*/nullptr, /*prompt_caching=*/true));
+            if (emit_unexpected_tool_use_once) {
+                emit_unexpected_tool_use_once = false;
+                on_event(api::MessageStart{"msg-bad-tool", request.model});
+                on_event(api::ToolUseStart{0, "toolu_bad", "run_command"});
+                on_event(api::InputJsonDelta{0, "{\"command\":\"pwd\"}"});
+                on_event(api::ContentBlockDone{0});
+                api::Usage usage;
+                usage.input_tokens = 10;
+                usage.output_tokens = 12;
+                on_event(api::MessageDone{"tool_use", usage});
+                return {};
+            }
+            const std::string summary =
+                "# 交接摘要\n已完成日志排查并复用主会话前缀缓存完成压缩。\n```json\n"
+                "{\"goal\":\"复用前缀缓存\",\"constraints\":[],\"open_items\":[],"
+                "\"next_action\":\"继续执行后续任务\"}\n```\n";
+            on_event(api::MessageStart{"msg-compact", request.model});
+            on_event(api::TextDelta{summary});
+            on_event(api::ContentBlockDone{0});
+            api::Usage usage;
+            usage.input_tokens = 50;
+            usage.cache_read_tokens = 3800;
+            usage.output_tokens = 64;
+            on_event(api::MessageDone{"end_turn", usage});
+            return {};
+        }
+    };
+
+    api::ReasoningConfig sonnet55_reasoning;
+    sonnet55_reasoning.supports_effort = true;
+    sonnet55_reasoning.supports_toggle = true;
+    sonnet55_reasoning.supported_efforts = {"low", "medium", "high", "xhigh", "max", "none"};
+    sonnet55_reasoning.wire_dialect = "effort";
+    sonnet55_reasoning.dialect.toggle = "thinking_type";
+    sonnet55_reasoning.dialect.toggle_on = "adaptive";
+    sonnet55_reasoning.dialect.toggle_off = "omit";
+    sonnet55_reasoning.dialect.effort_path = "output_config.effort";
+
+    ForkCachingAnthropicBackend backend;
+    tools::ToolRegistry registry;
+    registry.Register(std::make_unique<StubRunCommandTool>());
+    agent::AgentProfile agent_profile;
+    agent_profile.provider = "kiro";
+    agent_profile.request.model = "claude-sonnet-5.5";
+    agent_profile.request.reasoning_effort = "medium";
+    agent_profile.request.reasoning = sonnet55_reasoning;
+    agent_profile.system_prompt = "SYSTEM_MAIN_PROMPT";
+    agent_profile.runtime.context_window_tokens = 1000000;
+    agent_profile.runtime.max_output_tokens = 128000;
+    agent_profile.runtime.max_output_tokens_source = agent::OutputBudgetSource::ModelCatalog;
+    agent::Agent loop(backend, registry, agent_profile);
+
+    // 模拟真实在线会话:request_history_ 带首轮动态上下文块,工具使用真实 provider id。
+    api::Message durable_u1 = UserMessage(big_question);
+    api::Message request_u1 = durable_u1;
+    request_u1.content.push_back(api::TextBlock{"<dynamic_turn_context>memo</dynamic_turn_context>"});
+    loop.context().PushUserTurn(durable_u1, request_u1);
+    loop.context().PushMessage(assistant_call);
+    loop.context().PushMessage(results);
+    loop.context().PushMessage(final_msg);
+
+    // 构造上一拍(req2:发出 results 时的主请求)的真实 wire JSON 作前缀缓存基准对照。
+    const api::Request prev_main_req =
+        loop.BuildForkedPrefixRequest(/*prefix_durable_messages=*/3);
+    const nlohmann::json prev_main_body = api::anthropic::BuildRequestJson(
+        prev_main_req, /*native_web_search=*/false, nlohmann::json::object(),
+        /*wire_map=*/nullptr, /*prompt_caching=*/true);
+
+    cli::Theme theme;
+    lubancode::app::CompactHysteresis hysteresis;
+    int compact_epoch = 0;
+    std::string last_compact_line;
+    lubancode::app::CompactSessionInputs in = MakePressureInputs(theme, *ledger, loop);
+    in.hysteresis = &hysteresis;
+    in.session_compact_epoch = &compact_epoch;
+    in.last_compact_line = &last_compact_line;
+    in.trajectory_wire = "anthropic-messages";
+    in.normal_backend = &backend;
+    const std::string current_model = "claude-sonnet-5.5";
+    in.current_model = &current_model;
+    in.build_compact_options = []() {
+        agent::CompactOptions opts;
+        opts.budget.window_tokens = 1000000;
+        opts.budget.output_reserve_tokens = 4096;
+        opts.budget.protocol_headroom_tokens = 2048;
+        return opts;
+    };
+    in.route_compact = [&backend, &sonnet55_reasoning]() {
+        lubancode::app::ModelRouterService::Routed routed;
+        routed.backend = &backend;
+        routed.route.provider = "kiro";
+        routed.route.model = "claude-sonnet-5.5";
+        routed.route.fell_back_to_normal = true;
+        routed.route.source = "回落到 normal(当前会话)";
+        routed.reasoning = sonnet55_reasoning;
+        return routed;
+    };
+    agent::BackgroundCallAccounting recorded_accounting;
+    in.record_usage = [&recorded_accounting](agent::ModelRole, const agent::ModelRoute&,
+                                             const agent::BackgroundCallAccounting& acc) {
+        recorded_accounting = acc;
+    };
+
+    lubancode::app::RunCompactCommand("", in);
+    REQUIRE(backend.calls == 1);
+    REQUIRE(backend.wire_bodies.size() == 1);
+    const nlohmann::json& fork_body = backend.wire_bodies.front();
+
+    // 1. thinking 与 output_config.effort 与主会话完全一致(medium,绝不省略回落 high)。
+    REQUIRE(fork_body.contains("thinking"));
+    CHECK(fork_body["thinking"] == nlohmann::json{{"type", "adaptive"}});
+    REQUIRE(fork_body.contains("output_config"));
+    CHECK(fork_body["output_config"] == nlohmann::json{{"effort", "medium"}});
+    // 思考激活且大窗口时,compact 输出预算自动抬升至 16384 防思考挤爆摘要正文。
+    CHECK(fork_body.at("max_tokens") == 16384);
+
+    // 2. tools 与 system(含 cache_control 断点)与上一拍主请求逐字节一致。
+    REQUIRE(fork_body.contains("tools"));
+    CHECK(fork_body["tools"] == prev_main_body["tools"]);
+    CHECK(fork_body["system"] == prev_main_body["system"]);
+
+    // 3. messages 前缀保留原生签名思考块、动态上下文块与 tool_use/tool_result,
+    //    且 messages[2](上一拍尾部 tool_result)的 cache_control 断点精确对齐。
+    REQUIRE(fork_body.contains("messages"));
+    REQUIRE(fork_body["messages"].size() == 5);
+    CHECK(fork_body["messages"][2] == prev_main_body["messages"][2]);
+    CHECK(fork_body["messages"][2]["content"][0].contains("cache_control"));
+    CHECK(fork_body["messages"][1]["content"][0].at("type") == "thinking");
+    CHECK(fork_body["messages"][1]["content"][0].at("signature") == std::string(2048, 's'));
+    CHECK(fork_body["messages"][3]["content"][0].at("type") == "thinking");
+    CHECK(fork_body["messages"][3]["content"][0].at("signature") == std::string(1024, 't'));
+    CHECK(fork_body["messages"][4].at("role") == "user");
+    CHECK(fork_body["messages"][4]["content"][0].at("text").get<std::string>().find(
+              "<compact_handoff_request>") != std::string::npos);
+    CHECK(recorded_accounting.usage.cache_read_tokens == 3800);
+    CHECK(compact_epoch == 1);
+
+    // 4. 账本记录 Fork 视图名 compact-forked-live-prefix-v1。
+    const auto read_ledger = trajectory::v3::ReadV3Ledger(ledger->v3_main_writer()->path());
+    REQUIRE(read_ledger.has_value());
+    bool saw_fork_material_view = false;
+    for (const auto& ev : read_ledger->events) {
+        if (ev.kind == trajectory::v3::EventKindV3::ModelRequestPrepared && ev.compact_id) {
+            if (ev.payload.value("materialView", std::string()) ==
+                "compact-forked-live-prefix-v1") {
+                saw_fork_material_view = true;
+            }
+        }
+    }
+    CHECK(saw_fork_material_view);
+
+    // 5. 模型若违背纯文本禁令意外返回 tool_use,自动降级回无工具纯文本投影(且带 low 档)完成压缩。
+    {
+        auto bridge = ledger->NewTurnBridge({"kiro", "anthropic-messages", "terminal"});
+        REQUIRE(bridge != nullptr);
+        bridge->BeginTurn("turn-2", "external_user");
+        const std::string q2(4000, 'r');
+        api::Message u2 = UserMessage(q2);
+        bridge->RecordInput(u2);
+        const std::string req3 =
+            bridge->OnRequestPrepared(MakeRequest("SYSTEM", {u2}), PreparedContext());
+        REQUIRE_FALSE(req3.empty());
+        bridge->OnRequestSent(req3);
+        bridge->OnUsageRecorded(req3, SampleUsage(), true, "resp-3", 0, true, false);
+        api::Message a2;
+        a2.role = api::Role::Assistant;
+        a2.content.push_back(
+            api::ThinkingBlock{"续轮思考", std::string(512, 'u'), nlohmann::json()});
+        a2.content.push_back(api::TextBlock{std::string(3000, 'b')});
+        REQUIRE(bridge->OnOutputCompleted(req3, a2, "end_turn", "resp-3"));
+        bridge->EndTurn(/*ok=*/true, /*cancelled=*/false, "");
+        loop.context().PushUserTurn(u2, u2);
+        loop.context().PushMessage(a2);
+    }
+    backend.calls = 0;
+    backend.wire_bodies.clear();
+    backend.emit_unexpected_tool_use_once = true;
+    lubancode::app::RunCompactCommand("", in);
+    REQUIRE(backend.calls == 2);
+    REQUIRE(backend.wire_bodies.size() == 2);
+    CHECK(backend.wire_bodies[0].contains("tools"));
+    CHECK_FALSE(backend.wire_bodies[1].contains("tools"));
+    CHECK(backend.wire_bodies[1]["output_config"] == nlohmann::json{{"effort", "low"}});
+    CHECK(compact_epoch == 2);
+    CHECK(ledger->CloseSession("exit").error_code.empty());
+}
+
+TEST_CASE("纯文本投影思考档位回归:跨模型 adaptive-only 路由未配 effort 时显式发 low,不省略回落 high") {
+    EnvGuard guard("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
+    const auto root = FreshRoot("adaptive-low-compact");
+    auto ledger = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(ledger.has_value());
+
+    {
+        auto bridge = ledger->NewTurnBridge({"kiro", "anthropic-messages", "terminal"});
+        REQUIRE(bridge != nullptr);
+        bridge->BeginTurn("turn-1", "external_user");
+        const std::string q(4000, 'x');
+        bridge->RecordInput(UserMessage(q));
+        const std::string req1 =
+            bridge->OnRequestPrepared(MakeRequest("SYSTEM", {UserMessage(q)}), PreparedContext());
+        REQUIRE_FALSE(req1.empty());
+        bridge->OnRequestSent(req1);
+        bridge->OnUsageRecorded(req1, SampleUsage(), true, "resp-1", 0, true, false);
+        api::Message reply;
+        reply.role = api::Role::Assistant;
+        reply.content.push_back(api::TextBlock{std::string(3000, 'y')});
+        REQUIRE(bridge->OnOutputCompleted(req1, reply, "end_turn", "resp-1"));
+        bridge->EndTurn(/*ok=*/true, /*cancelled=*/false, "");
+    }
+
+    class CapturingAdaptiveCheapBackend : public api::Backend {
+    public:
+        std::vector<nlohmann::json> wire_bodies;
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request,
+            const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            wire_bodies.push_back(api::anthropic::BuildRequestJson(
+                request, /*native_web_search=*/false, nlohmann::json::object()));
+            const std::string summary =
+                "# 交接摘要\n跨模型 cheap 压缩完成。\n```json\n"
+                "{\"goal\":\"验证 low 档\",\"constraints\":[],\"open_items\":[],"
+                "\"next_action\":\"继续\"}\n```\n";
+            on_event(api::MessageStart{"msg-cheap", request.model});
+            on_event(api::TextDelta{summary});
+            on_event(api::ContentBlockDone{0});
+            api::Usage usage;
+            usage.input_tokens = 200;
+            usage.output_tokens = 40;
+            on_event(api::MessageDone{"end_turn", usage});
+            return {};
+        }
+    };
+
+    api::ReasoningConfig haiku55_reasoning;
+    haiku55_reasoning.supports_effort = true;
+    haiku55_reasoning.supports_toggle = true;
+    haiku55_reasoning.supported_efforts = {"low", "medium", "high", "max", "none"};
+    haiku55_reasoning.wire_dialect = "effort";
+    haiku55_reasoning.dialect.toggle = "thinking_type";
+    haiku55_reasoning.dialect.toggle_on = "adaptive";
+    haiku55_reasoning.dialect.toggle_off = "omit";
+    haiku55_reasoning.dialect.effort_path = "output_config.effort";
+
+    CapturingAdaptiveCheapBackend main_backend;
+    CapturingAdaptiveCheapBackend cheap_backend;
+    tools::ToolRegistry registry;
+    agent::AgentProfile agent_profile;
+    agent_profile.provider = "kiro";
+    agent_profile.request.model = "claude-sonnet-5.5";
+    agent_profile.system_prompt = "sys";
+    agent_profile.runtime.context_window_tokens = 1000000;
+    agent::Agent loop(main_backend, registry, agent_profile);
+    auto initial_history = ledger->ProjectV3ContextHistory();
+    REQUIRE(initial_history.has_value());
+    loop.ReplaceHistory(std::move(*initial_history));
+
+    cli::Theme theme;
+    lubancode::app::CompactHysteresis hysteresis;
+    int compact_epoch = 0;
+    std::string last_compact_line;
+    lubancode::app::CompactSessionInputs in = MakePressureInputs(theme, *ledger, loop);
+    in.hysteresis = &hysteresis;
+    in.session_compact_epoch = &compact_epoch;
+    in.last_compact_line = &last_compact_line;
+    in.trajectory_wire = "anthropic-messages";
+    in.normal_backend = &main_backend;
+    const std::string current_model = "claude-sonnet-5.5";
+    in.current_model = &current_model;
+    in.build_compact_options = []() {
+        agent::CompactOptions opts;
+        opts.budget.window_tokens = 1000000;
+        opts.budget.output_reserve_tokens = 4096;
+        opts.budget.protocol_headroom_tokens = 2048;
+        return opts;
+    };
+    in.route_compact = [&cheap_backend, &haiku55_reasoning]() {
+        lubancode::app::ModelRouterService::Routed routed;
+        routed.backend = &cheap_backend;
+        routed.route.provider = "kiro";
+        routed.route.model = "claude-haiku-5.5";
+        routed.route.source = "user_config";
+        routed.reasoning = haiku55_reasoning;
+        return routed;
+    };
+    in.record_usage = [](agent::ModelRole, const agent::ModelRoute&,
+                         const agent::BackgroundCallAccounting&) {};
+
+    lubancode::app::RunCompactCommand("", in);
+    REQUIRE(cheap_backend.wire_bodies.size() == 1);
+    const nlohmann::json& sent = cheap_backend.wire_bodies.front();
+    CHECK_FALSE(sent.contains("tools"));
+    REQUIRE(sent.contains("messages"));
+    CHECK(sent["messages"].size() == 1);
+    REQUIRE(sent.contains("thinking"));
+    CHECK(sent["thinking"] == nlohmann::json{{"type", "adaptive"}});
+    REQUIRE(sent.contains("output_config"));
+    CHECK(sent["output_config"] == nlohmann::json{{"effort", "low"}});
+    CHECK(compact_epoch == 1);
+    CHECK(ledger->CloseSession("exit").error_code.empty());
+}

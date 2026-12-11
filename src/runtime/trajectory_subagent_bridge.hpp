@@ -26,6 +26,7 @@ struct SubagentCompactRequest {
     std::size_t window_tokens = 0;
     std::size_t output_reserve_tokens = 0;
     std::string reason = "pre_send_overflow";
+    api::ReasoningConfig reasoning;
 };
 
 struct SubagentCompactOutcome {

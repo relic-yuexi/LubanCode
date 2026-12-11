@@ -10,14 +10,19 @@
 namespace lubancode::agent {
 
 SampleResult SampleModel(api::Backend& backend, const SampleRequest& request, const SampleOptions& options) {
-    api::Request wire;
-    wire.model = request.model;
-    wire.system = request.system;
-    wire.messages = request.messages;
+    api::Request wire = request.wire_base.value_or(api::Request{});
+    if (!request.wire_base.has_value()) {
+        wire.model = request.model;
+        wire.system = request.system;
+        wire.messages = request.messages;
+        wire.reasoning_effort = request.disable_thinking ? std::string() : request.reasoning_effort;
+        wire.reasoning = request.disable_thinking ? api::ReasoningConfig{} : request.reasoning;
+    } else if (request.disable_thinking) {
+        wire.reasoning_effort.clear();
+        wire.reasoning = api::ReasoningConfig{};
+    }
     wire.max_tokens = request.max_tokens;
     wire.disable_thinking = request.disable_thinking;
-    wire.reasoning_effort = request.disable_thinking ? std::string() : request.reasoning_effort;
-    wire.reasoning = request.disable_thinking ? api::ReasoningConfig{} : request.reasoning;
 
     if (request.enforce_output_limit && request.max_tokens) {
         backend.ForceMaxOutputTokensOverride(wire, *request.max_tokens);
@@ -276,6 +281,60 @@ void AddSampleAccounting(BackgroundCallAccounting* accounting, const SampleResul
     accounting->usage.output_reasoning_tokens += result.usage.output_reasoning_tokens;
     accounting->usage_reported =
         accounting->usage_reported || result.usage_reported;
+}
+
+bool IsAdaptiveOmitOffReasoning(const api::ReasoningConfig& reasoning) {
+    if (reasoning.declined) {
+        return false;
+    }
+    const bool uses_effort = reasoning.dialect.effort_path == "output_config.effort" ||
+                             reasoning.wire_dialect == "effort";
+    const bool omits_when_off =
+        reasoning.dialect.toggle_off == "omit" ||
+        (reasoning.dialect.toggle_on == "adaptive" &&
+         reasoning.dialect.toggle_off != "disabled");
+    return uses_effort && omits_when_off;
+}
+
+namespace {
+
+std::string LowestNonOffEffortForCompact(const api::ReasoningConfig& reasoning) {
+    for (const char* preferred : {"low", "minimal"}) {
+        for (const auto& candidate : reasoning.supported_efforts) {
+            if (api::LowerReasoningEffort(candidate) == preferred &&
+                !api::ReasoningEffortIsOff(candidate, reasoning)) {
+                return preferred;
+            }
+        }
+    }
+    for (const auto& candidate : reasoning.supported_efforts) {
+        if (!candidate.empty() && !api::ReasoningEffortIsOff(candidate, reasoning)) {
+            return api::LowerReasoningEffort(candidate);
+        }
+    }
+    return "low";
+}
+
+}  // namespace
+
+void ApplyCompactPlainTextReasoning(SampleRequest& sample,
+                                    const std::string& explicit_route_effort,
+                                    const api::ReasoningConfig& reasoning) {
+    if (!explicit_route_effort.empty() && !api::ReasoningEffortIsOff(explicit_route_effort, reasoning)) {
+        sample.disable_thinking = false;
+        sample.reasoning_effort = explicit_route_effort;
+        sample.reasoning = reasoning;
+        return;
+    }
+    if (IsAdaptiveOmitOffReasoning(reasoning)) {
+        sample.disable_thinking = false;
+        sample.reasoning_effort = LowestNonOffEffortForCompact(reasoning);
+        sample.reasoning = reasoning;
+        return;
+    }
+    sample.disable_thinking = true;
+    sample.reasoning_effort.clear();
+    sample.reasoning = api::ReasoningConfig{};
 }
 
 }  // namespace lubancode::agent

@@ -53,6 +53,11 @@ struct SampleRequest {
     std::string reasoning_effort;   // 空 = 请求不带(cheap 路由的 effort 档)
     api::ReasoningConfig reasoning; // 模型推理档案(经 wire 收口后的方言与能力;空走 legacy)
     bool disable_thinking = false;  // true = 显式剥离内置与 extra_body 的思考参数(compact/标题等)
+    // 可选预构建完整 wire 请求基座(同 provider+model 的 Fork 缓存复用 /compact 等):
+    // 置值时以它为 wire 底本(完整保留 tools / load_mode / server_tool_search /
+    // prompt_cache_key / reasoning_history / extra_body 等前缀缓存敏感字段),
+    // 再叠加 max_tokens 与 disable_thinking 规则。默认 nullopt,既有调用方零变化。
+    std::optional<api::Request> wire_base;
     // 可选 output_schema:设了以后采样成功时本地复检正文——解析成 JSON 再
     // 过一遍 schema(与工具入参同一只校验器)。注意这不上 wire:api 层的
     // 中立 Request 没有 output_schema 字段(四家协议各异,批六 API 合流再
@@ -119,5 +124,19 @@ SampleResult SampleModel(api::Backend& backend, const SampleRequest& request, co
 // 一份):usage 五项累加,usage_reported 只置不撤。duration_ms 不在此落——
 // 各处口径不一(map/reduce 不计时,其余首包覆盖),调用方按旧口径自己写。
 void AddSampleAccounting(BackgroundCallAccounting* accounting, const SampleResult& result);
+
+// 判断模型是否属于"省略 thinking/output_config 会回落服务端默认高档(如 high)、
+// 且不接受 thinking.type=disabled"的 adaptive-only 档位模型(如 Claude 5.5 系)。
+bool IsAdaptiveOmitOffReasoning(const api::ReasoningConfig& reasoning);
+
+// 为纯文本投影路径的 compact 采样决定思考配置:
+//   1. 路由显式配置了非 off 档位(如 model_roles.cheap.effort="low"/"medium")时照用;
+//   2. 未显式配置档位(或配置为 off)时:若目标模型是 adaptive-only 省略型
+//      (IsAdaptiveOmitOffReasoning),显式传最低非 off 档位(如 "low"),防止省略
+//      output_config.effort 后被上游默认回落到 "high";其余可真正关思考的模型维持
+//      disable_thinking=true。
+void ApplyCompactPlainTextReasoning(SampleRequest& sample,
+                                    const std::string& explicit_route_effort,
+                                    const api::ReasoningConfig& reasoning);
 
 }  // namespace lubancode::agent

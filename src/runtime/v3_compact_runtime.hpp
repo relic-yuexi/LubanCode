@@ -56,6 +56,8 @@ struct V3CompactModelReply {
     std::string text;          // assistant 正文(成功时;空正文按失败收)
     // finish_reason=length 一类:候选按 truncated 留档,不 applied(§4.39)。
     bool truncated = false;
+    // Fork 缓存复用因模型意外返回 tool_use 而降级回纯文本投影重试时置真(诊断对账用)。
+    bool fell_back_to_projected = false;
     // provider 实报 usage;缺失给 nullopt——usage 唯一 owner,缺实报不补 0
     // (§4.12/§5.1"provider usage 缺失不补 0")。
     std::optional<nlohmann::json> usage;
@@ -71,6 +73,41 @@ public:
     // 视图,不回写账本——原始消息一字不动。同步;永不抛。
     virtual V3CompactModelReply Send(const std::string& system,
                                      const std::vector<nlohmann::json>& messages) = 0;
+
+    // 同 provider+model 前缀压缩的 Fork 缓存复用能力探测:
+    // 当本次材料恰好是链头前 prefix_chain_messages 条连续消息(共 total_chain_messages 条,
+    // 且未做 step_scope 抽段)时,客户端若确认主会话请求基座(tools + system + 原生消息前缀)
+    // 协议完备、可直接追加压缩指令命中上游前缀缓存,返回 true。默认 false(所有桩客户端与
+    // 跨模型路由维持纯文本投影路径)。
+    virtual bool CanForkLivePrefix(std::size_t prefix_chain_messages,
+                                   std::size_t total_chain_messages,
+                                   bool has_step_scope) const {
+        (void)prefix_chain_messages;
+        (void)total_chain_messages;
+        (void)has_step_scope;
+        return false;
+    }
+
+    // Fork 缓存复用路径的完整请求估算快照(含 tools + 主会话 system + 原生消息前缀 +
+    // 末尾压缩指令,剥离不计费防重放签名元数据以防 bytes/4 虚高)。返回 nullopt 时回退材料估算。
+    virtual std::optional<nlohmann::json> BuildForkedEstimateSnapshot(
+        std::size_t prefix_chain_messages, const std::string& special_system,
+        const std::string& instruction) const {
+        (void)prefix_chain_messages;
+        (void)special_system;
+        (void)instruction;
+        return std::nullopt;
+    }
+
+    // 执行 Fork 缓存复用采样;若模型违背纯文本禁令意外返回 tool_use,实现可回退至
+    // Send(special_system, fallback_projected_messages) 并置 fell_back_to_projected=true。
+    virtual V3CompactModelReply SendForkedLivePrefix(
+        std::size_t prefix_chain_messages, const std::string& special_system,
+        const std::string& instruction,
+        const std::vector<nlohmann::json>& fallback_projected_messages) {
+        (void)prefix_chain_messages;
+        return Send(special_system, fallback_projected_messages);
+    }
 };
 
 // ---------------------------------------------------------------------------

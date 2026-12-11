@@ -935,10 +935,34 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         return BuildMaterialToolPairingIndex(ids, ledger);
     };
 
+    const auto is_forked_prefix = [&](const ScopePlan& current, bool reference_included) -> bool {
+        if (!current.step_scope.empty()) {
+            return false;
+        }
+        const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (ids.empty() || ids.size() > chain_messages.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (chain_messages[i]->message_id != ids[i]) {
+                return false;
+            }
+        }
+        return client.CanForkLivePrefix(ids.size(), chain_messages.size(),
+                                        /*has_step_scope=*/false);
+    };
+
     const auto estimate_input = [&](const ScopePlan& current, bool reference_included,
                                     const std::string& instruction) {
-        std::uint64_t tokens = system_tokens + EstimateUtf8Div4(instruction);
         const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (is_forked_prefix(current, reference_included)) {
+            if (const auto fork_snap =
+                    client.BuildForkedEstimateSnapshot(ids.size(), special_system, instruction);
+                fork_snap.has_value()) {
+                return EstimateJsonMessageTokens(*fork_snap);
+            }
+        }
+        std::uint64_t tokens = system_tokens + EstimateUtf8Div4(instruction);
         const MaterialToolPairingIndex pairing = material_pairing(ids);
         for (const auto& id : ids)
             tokens += EstimateJsonMessageTokens(material_view(id, pairing));
@@ -947,23 +971,33 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
     // P1-C(compact 旁路请求切槽):估算经宿主 PreRequest/estimate 槽位。
     // 快照口径与主线请求同一 scope(system + 有序材料 + 指令),材料按
-    // A 投影视图给;槽失败即压缩收口(fail closed),不回落内置公式假装
-    // 核过。input.estimate 为空 = 旧路(公式同吃投影),一字不差。
+    // A 投影视图给;Fork 缓存复用模式下直递包含 tools + 主会话 system +
+    // 原生消息前缀的预构建快照;槽失败即压缩收口(fail closed),不回落内置
+    // 公式假装核过。input.estimate 为空 = 旧路(公式同吃投影),一字不差。
     const auto estimate_input_via_slot = [&](const ScopePlan& current, bool reference_included,
                                              const std::string& instruction)
         -> std::expected<std::uint64_t, std::string> {
         if (!input.estimate) {
             return estimate_input(current, reference_included, instruction);
         }
-        nlohmann::json snapshot = nlohmann::json::object();
-        snapshot["system"] = special_system;
-        nlohmann::json messages = nlohmann::json::array();
         const std::vector<std::string> ids = material_ids(current, reference_included);
-        const MaterialToolPairingIndex pairing = material_pairing(ids);
-        for (const auto& id : ids)
-            messages.push_back(material_view(id, pairing));
-        snapshot["messages"] = std::move(messages);
-        snapshot["instruction"] = instruction;
+        nlohmann::json snapshot = nlohmann::json::object();
+        if (is_forked_prefix(current, reference_included)) {
+            if (auto fork_snap =
+                    client.BuildForkedEstimateSnapshot(ids.size(), special_system, instruction);
+                fork_snap.has_value()) {
+                snapshot = std::move(*fork_snap);
+            }
+        }
+        if (snapshot.empty()) {
+            snapshot["system"] = special_system;
+            nlohmann::json messages = nlohmann::json::array();
+            const MaterialToolPairingIndex pairing = material_pairing(ids);
+            for (const auto& id : ids)
+                messages.push_back(material_view(id, pairing));
+            snapshot["messages"] = std::move(messages);
+            snapshot["instruction"] = instruction;
+        }
         auto estimated = input.estimate(snapshot);
         if (!estimated.has_value()) {
             return std::unexpected(estimated.error());
@@ -1142,7 +1176,8 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     // 按适配层三态裁决:Unsupported 拒绝并报阶段/模型;Unknown 放行保真
     // 回放并如实标注(不报成已确认不兼容);Supported 放行记已证实。
     // 必须在回退定界之后调用:回退移动过块,retained 以最终计划为准。
-    const auto decide_payload_replay = [&]() -> bool {
+    const auto decide_payload_replay = [&](bool forked_prefix_mode,
+                                           std::size_t forked_chain_count) -> bool {
         CanonicalThinkingPayload removed_payload;
         for (const auto& block : plan.removed) {
             for (const auto* message : block.messages) {
@@ -1157,7 +1192,12 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         }
         result.retained_prefix_bound_payload = retained_payload.Any();
         result.replay_support = input.replay_support;
-        if (removed_payload.Any()) {
+        if (forked_prefix_mode) {
+            result.notes.push_back(
+                "compact.material.cache_fork_reused: 复用主会话请求前缀(tools + system + " +
+                std::to_string(forked_chain_count) +
+                " 条链上原生消息),末尾追加压缩指令以命中前缀缓存");
+        } else if (removed_payload.Any()) {
             result.notes.push_back(
                 "compact.material.payload_projected: 可压范围含 " +
                 std::to_string(removed_payload.Total()) +
@@ -1206,7 +1246,10 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         const auto gate = run_capacity_gate(/*write_events=*/false);
         if (gate.passed) {
             fixup_step_scope();
-            if (decide_payload_replay()) {
+            const bool dry_fork = is_forked_prefix(plan, gate.reference_included);
+            const std::size_t dry_chain_count =
+                material_ids(plan, gate.reference_included).size();
+            if (decide_payload_replay(dry_fork, dry_chain_count)) {
                 result.terminal_kind = "dry_run";
             }
         }
@@ -1234,7 +1277,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         return result;
     }
     fixup_step_scope();
-    if (!decide_payload_replay()) {
+    const std::vector<std::string> chain_material_ids = material_ids(plan, reference_included);
+    const bool use_forked_prefix = is_forked_prefix(plan, reference_included);
+    if (!decide_payload_replay(use_forked_prefix, chain_material_ids.size())) {
         return result;  // B 阶段拒绝:compact.failed 已落账,链一字未动
     }
     const std::string instruction = build_instruction(plan, reference_included);
@@ -1266,7 +1311,7 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         finish_failed("compact.prompt_write_failed: " + prompt_receipt.error_code);
         return result;
     }
-    std::vector<std::string> input_ids = material_ids(plan, reference_included);
+    std::vector<std::string> input_ids = chain_material_ids;
     input_ids.push_back(prompt_receipt.id);
     // 工具配对索引按最终材料集算一次:指纹与实发材料共用,两道口径不岔
     //(prompt 不在账上,索引里天然不进配对面)。
@@ -1289,9 +1334,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                                       : nlohmann::json(nullptr)},
          {"estimatedInputTokens", *prepared_tokens},
          // 材料视图与回放裁决入账:指纹吃投影、决策可追溯,dry-run/实跑/
-         // resume 对得上同一份口径。v2:工具结果配对投影(换号保真/孤儿
-         // 按文本兜底)并入同一视图口径。
-         {"materialView", "compact-material-projection-v2"},
+         // resume 对得上同一份口径。Fork 缓存复用与纯文本投影各记稳定名。
+         {"materialView",
+          use_forked_prefix ? "compact-forked-live-prefix-v1" : "compact-material-projection-v2"},
          {"replaySupport", V3CompactReplaySupportName(input.replay_support)},
          {"retainedPrefixBoundPayload", result.retained_prefix_bound_payload}});
     nlohmann::json fingerprint_messages = nlohmann::json::array();
@@ -1374,19 +1419,28 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         }
         material.push_back(BuildCompactMaterialView(line->message, pairing));
     }
-    if (orphan_tool_results > 0) {
-        result.notes.push_back(
-            "compact.material.orphan_tool_projected: " + std::to_string(orphan_tool_results) +
-            " 条工具结果的配对声明不在材料内,按普通文本投影(不出 role:tool/"
-            "tool_call_id 形态)");
-    }
-    if (bridged_tool_results > 0) {
-        result.notes.push_back("compact.material.tool_call_id_bridged: " +
-                               std::to_string(bridged_tool_results) +
-                               " 条工具结果按 action 桥换算回 provider 号出网");
-    }
     ++result.model_calls;
-    const V3CompactModelReply reply = client.Send(special_system, material);
+    const V3CompactModelReply reply =
+        use_forked_prefix
+            ? client.SendForkedLivePrefix(chain_material_ids.size(), special_system, instruction,
+                                          material)
+            : client.Send(special_system, material);
+    if (reply.fell_back_to_projected) {
+        ++result.model_calls;
+    }
+    if (!use_forked_prefix || reply.fell_back_to_projected) {
+        if (orphan_tool_results > 0) {
+            result.notes.push_back(
+                "compact.material.orphan_tool_projected: " + std::to_string(orphan_tool_results) +
+                " 条工具结果的配对声明不在材料内,按普通文本投影(不出 role:tool/"
+                "tool_call_id 形态)");
+        }
+        if (bridged_tool_results > 0) {
+            result.notes.push_back("compact.material.tool_call_id_bridged: " +
+                                   std::to_string(bridged_tool_results) +
+                                   " 条工具结果按 action 桥换算回 provider 号出网");
+        }
+    }
     if (!reply.ok) {
         if (reply.error_code == "cancelled") {
             session->Fail(writer, CompactSession::FailKind::Cancelled, "cancelled");

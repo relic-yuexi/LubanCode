@@ -303,6 +303,16 @@ public:
     // 老调用方对账用(名字沿用,签名不动)。
     const std::vector<api::Message>& History() const { return context_.durable_history(); }
 
+    // 构建与主轮实发请求前缀完全同形的只读请求基座(供同 provider+model 的 Fork
+    // 缓存复用 /compact 使用):完整对齐 system 叠层、tools(含 native_deferred_tools
+    // 的 Deferred 标记)、request profile(model / effort / reasoning /
+    // server_tool_search / extra_body / prompt_cache_key)与前 prefix_durable_messages
+    // 条请求视图消息(含 SanitizeMessage / TakeStandaloneArchiveHead / 工具图重灌),
+    // 不修改任何内部 memo 或 cache epoch。
+    api::Request BuildForkedPrefixRequest(std::size_t prefix_durable_messages,
+                                          bool preserve_committed_previews = true,
+                                          const std::string& tool_artifact_dir = {}) const;
+
     // M6.6:/compact 压缩完之后,把内部存的完整历史换成压缩后的那份(archive
     // 消息 + 最近一轮完整对话)。agent/compact.cpp 里的 Compact() 本身不碰
     // Agent,只管算出新历史,真正替换由调用方拿到新历史后调这个方法完成。

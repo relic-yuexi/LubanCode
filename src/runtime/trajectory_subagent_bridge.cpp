@@ -91,12 +91,16 @@ private:
     bool finished_ = false;
 };
 
-// 子代理 v3 compact 采样适配器:与主会话 SampleModelV3CompactClient 同口径——
-// 待压缩材料序列化进单条 user 纯文本消息,并显式禁思考/强制输出上限。
+// 子代理 v3 compact 采样适配器:与主会话纯文本投影路径同口径——待压缩材料序列化进
+// 单条 user 纯文本消息,adaptive-only 模型显式传 low 防止回落上游默认 high,其余禁思考。
 class SubagentV3CompactClient : public V3CompactModelClient {
 public:
-    SubagentV3CompactClient(api::Backend& backend, std::string model, int output_limit)
-        : backend_(backend), model_(std::move(model)), output_limit_(output_limit) {}
+    SubagentV3CompactClient(api::Backend& backend, std::string model, int output_limit,
+                            api::ReasoningConfig reasoning)
+        : backend_(backend),
+          model_(std::move(model)),
+          output_limit_(output_limit),
+          reasoning_(std::move(reasoning)) {}
 
     V3CompactModelReply Send(const std::string& system,
                              const std::vector<nlohmann::json>& messages) override {
@@ -104,7 +108,8 @@ public:
         sample.model = model_;
         sample.max_tokens = output_limit_;
         sample.enforce_output_limit = true;
-        sample.disable_thinking = true;
+        agent::ApplyCompactPlainTextReasoning(sample, /*explicit_route_effort=*/std::string(),
+                                              reasoning_);
         sample.system = system;
         api::Message user_message;
         user_message.role = api::Role::User;
@@ -141,6 +146,7 @@ private:
     api::Backend& backend_;
     std::string model_;
     int output_limit_;
+    api::ReasoningConfig reasoning_;
 };
 
 // 接线点 1 的 v3 子代理桥:持子账 V3Writer(sessions/<parent>/subagents/
@@ -175,8 +181,12 @@ public:
         }
 
         const std::uint64_t window = static_cast<std::uint64_t>(request.window_tokens);
-        const std::uint64_t compact_output =
+        const bool sub_thinking_active = agent::IsAdaptiveOmitOffReasoning(request.reasoning);
+        std::uint64_t compact_output =
             (window > 0 && window < 16384) ? std::max<std::uint64_t>(512, window / 4) : 4096;
+        if (sub_thinking_active && (window == 0 || window >= 65536) && compact_output < 16384) {
+            compact_output = 16384;
+        }
         const std::uint64_t compact_margin =
             (window > 0 && window < 16384) ? std::min<std::uint64_t>(512, window / 8) : 2048;
         const std::uint64_t min_retreat =
@@ -221,7 +231,8 @@ public:
             compact_output > static_cast<std::uint64_t>((std::numeric_limits<int>::max)())
                 ? (std::numeric_limits<int>::max)()
                 : static_cast<int>(compact_output);
-        SubagentV3CompactClient client(*request.backend, request.model, output_limit);
+        SubagentV3CompactClient client(*request.backend, request.model, output_limit,
+                                       request.reasoning);
         const V3CompactRunResult run = RunV3Compact(*writer_, client, profile, std::move(run_input));
         outcome.terminal_kind = run.terminal_kind;
         outcome.reason = run.reason;

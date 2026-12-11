@@ -21,7 +21,9 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "agent/compact.hpp"
@@ -40,6 +42,7 @@
 #include "agent/loop.hpp"
 #include "agent/prompt_assembler.hpp"  // ModuleTextByPath:压缩专用 system 的正文模块
 #include "agent/sample_model.hpp"      // SampleModel:v3 压缩采样的路(攒流/usage 一份)
+#include "api/model_input_snapshot.hpp"  // ModelInputSnapshotFromWire:Fork 缓存复用估算快照
 #include "runtime/hook_host_services.hpp"  // LuaHook P1-C:DefaultHookServiceCenter
 #include "runtime/middleware_runtime.hpp"   // LuaHook P1-C:EstimateBypassRequestTokens
 #include "runtime/middleware_v3_sink.hpp"   // LuaHook P1-C:BindMiddlewareSessionWriter
@@ -567,6 +570,11 @@ std::function<std::unique_ptr<lubancode::agent::LoopBoundaryRecorder>()> Compact
 namespace {
 
 nlohmann::json BuildSerializedCompactEstimateSnapshot(const nlohmann::json& snapshot) {
+    if (snapshot.is_object() && snapshot.value("forkedPrebuilt", false)) {
+        nlohmann::json prebuilt = snapshot;
+        prebuilt.erase("forkedPrebuilt");
+        return prebuilt;
+    }
     if (!snapshot.is_object() || !snapshot.contains("messages") || !snapshot["messages"].is_array()) {
         return snapshot;
     }
@@ -589,6 +597,364 @@ nlohmann::json BuildSerializedCompactEstimateSnapshot(const nlohmann::json& snap
     return out;
 }
 
+void StripSignatureMetadataForEstimate(nlohmann::json& value) {
+    if (value.is_array()) {
+        for (auto& item : value) {
+            StripSignatureMetadataForEstimate(item);
+        }
+        return;
+    }
+    if (!value.is_object()) {
+        return;
+    }
+    for (auto it = value.begin(); it != value.end(); ++it) {
+        if ((it.key() == "signature" || it.key() == "thoughtSignature" ||
+             it.key() == "thought_signature") &&
+            it.value().is_string()) {
+            it.value() = std::string();
+            continue;
+        }
+        StripSignatureMetadataForEstimate(it.value());
+    }
+}
+
+std::string ExplicitCheapRouteEffort(const lubancode::agent::ModelRoute& route) {
+    if (!route.fell_back_to_normal && route.source.rfind("model_roles.", 0) == 0) {
+        return route.effort;
+    }
+    return std::string();
+}
+
+lubancode::api::ReasoningConfig ResolveEffectiveCompactReasoning(
+    const lubancode::app::ModelRouterService::Routed& routed,
+    const lubancode::agent::Agent* main_agent) {
+    if (!routed.reasoning.empty()) {
+        return routed.reasoning;
+    }
+    if (main_agent != nullptr && routed.route.model == main_agent->request_profile().model &&
+        (routed.route.provider.empty() || main_agent->provider().empty() ||
+         routed.route.provider == main_agent->provider())) {
+        return main_agent->request_profile().reasoning;
+    }
+    return {};
+}
+
+std::size_t EffectiveCompactOutputReserveForV3(
+    const lubancode::agent::CompactOptions& options,
+    const lubancode::app::ModelRouterService::Routed& routed,
+    const lubancode::api::ReasoningConfig& effective_reasoning,
+    const lubancode::agent::Agent* main_agent) {
+    std::size_t reserve = options.budget.output_reserve_tokens;
+    const std::size_t window = options.budget.window_tokens.value_or(std::size_t{0});
+    const std::string explicit_effort = ExplicitCheapRouteEffort(routed.route);
+    const bool same_model_as_main =
+        main_agent != nullptr && routed.route.model == main_agent->request_profile().model &&
+        (routed.route.provider.empty() || main_agent->provider().empty() ||
+         routed.route.provider == main_agent->provider());
+    const bool main_thinking_active =
+        same_model_as_main && !main_agent->request_profile().reasoning_effort.empty() &&
+        !lubancode::api::ReasoningEffortIsOff(main_agent->request_profile().reasoning_effort,
+                                              main_agent->request_profile().reasoning);
+    const bool plain_thinking_active =
+        (!explicit_effort.empty() &&
+         !lubancode::api::ReasoningEffortIsOff(explicit_effort, effective_reasoning)) ||
+        lubancode::agent::IsAdaptiveOmitOffReasoning(effective_reasoning);
+    if ((main_thinking_active || plain_thinking_active) && (window == 0 || window >= 65536) &&
+        reserve < 16384) {
+        std::size_t target = 16384;
+        if (routed.route.max_output_tokens.has_value() && *routed.route.max_output_tokens > 0) {
+            target = (std::min)(target,
+                                static_cast<std::size_t>(*routed.route.max_output_tokens));
+        }
+        if (target > reserve) {
+            reserve = target;
+        }
+    }
+    return reserve;
+}
+
+std::string BuildV3CompactSpecialSystem(const std::string& prompts_dir) {
+    std::string special =
+        lubancode::agent::ModuleTextByPath(prompts_dir, "features/compact-handoff.md");
+    special +=
+        "\n\n交接摘要正文之后,另起一行输出一枚 JSON 代码块(```json 围栏),键名逐字照写:\n"
+        "```json\n"
+        "{\"goal\": \"当前任务目标一句话\", \"constraints\": [\"用户明示的约束或禁止\"], "
+        "\"open_items\": [\"未完成事项\"], \"next_action\": \"下一步该做的具体动作\"}\n"
+        "```\n"
+        "goal 与 open_items 不许为空数组/空串;constraints 没有就给空数组,元素必须是字符串;"
+        "next_action 不许缺席或为空串。JSON 必须能直接解析,不要加注释。";
+    return special;
+}
+
+std::string BuildForkedCompactPromptText(const std::string& special_system,
+                                         const std::string& instruction) {
+    std::string prompt = "<compact_handoff_request>\n";
+    prompt += "当前会话进入上下文压缩交接阶段。请基于以上完整对话上下文，严格遵循下列压缩规范生成交接摘要：\n\n";
+    prompt += special_system;
+    prompt += "\n\n";
+    prompt += instruction;
+    prompt += "\n\n【硬性执行禁令】本次请求仅执行上下文交接摘要生成：必须且只能直接输出纯文本（Markdown 摘要正文 + 末尾 ```json manifest 代码块），绝对禁止调用任何工具（Do NOT invoke any tool / tool_use）。";
+    prompt += "\n</compact_handoff_request>";
+    return prompt;
+}
+
+bool IsForkedPrefixWireSafe(const lubancode::api::Request& base_request,
+                            const std::string& wire_name) {
+    if (base_request.messages.empty()) {
+        return false;
+    }
+    std::set<std::string> declared_tools;
+    for (const auto& tool : base_request.tools) {
+        if (!tool.name.empty()) {
+            declared_tools.insert(tool.name);
+        }
+    }
+    const bool anthropic_wire =
+        wire_name == "anthropic" || wire_name == "anthropic-messages";
+    const bool replay_thinking = lubancode::api::ShouldReplayThinking(base_request);
+    std::set<std::string> pending_tool_use_ids;
+    for (const auto& message : base_request.messages) {
+        for (const auto& block : message.content) {
+            if (const auto* use = std::get_if<lubancode::api::ToolUseBlock>(&block)) {
+                if (message.role != lubancode::api::Role::Assistant || use->id.empty() ||
+                    declared_tools.count(use->name) == 0) {
+                    return false;
+                }
+                pending_tool_use_ids.insert(use->id);
+            } else if (const auto* res = std::get_if<lubancode::api::ToolResultBlock>(&block)) {
+                if (res->tool_use_id.empty() ||
+                    pending_tool_use_ids.erase(res->tool_use_id) == 0) {
+                    return false;
+                }
+            } else if (const auto* think = std::get_if<lubancode::api::ThinkingBlock>(&block)) {
+                if (message.role == lubancode::api::Role::Assistant && anthropic_wire &&
+                    replay_thinking && think->signature.empty()) {
+                    return false;
+                }
+            }
+        }
+    }
+    return pending_tool_use_ids.empty();
+}
+
+void AppendForkedCompactPrompt(lubancode::api::Request& request, const std::string& wire_name,
+                               const std::string& prompt_text) {
+    if (request.messages.empty() ||
+        request.messages.back().role == lubancode::api::Role::Assistant) {
+        lubancode::api::Message trailer;
+        trailer.role = lubancode::api::Role::User;
+        trailer.content.push_back(lubancode::api::TextBlock{prompt_text});
+        request.messages.push_back(std::move(trailer));
+        return;
+    }
+    bool has_tool_result = false;
+    for (const auto& block : request.messages.back().content) {
+        if (std::holds_alternative<lubancode::api::ToolResultBlock>(block)) {
+            has_tool_result = true;
+            break;
+        }
+    }
+    if (!has_tool_result) {
+        request.messages.back().content.push_back(
+            lubancode::api::TextBlock{"\n\n" + prompt_text});
+        return;
+    }
+    const bool separate_tool_wire =
+        wire_name == "chat" || wire_name == "openai-chat-completions" ||
+        wire_name == "responses" || wire_name == "openai-responses";
+    if (separate_tool_wire) {
+        lubancode::api::Message trailer;
+        trailer.role = lubancode::api::Role::User;
+        trailer.content.push_back(lubancode::api::TextBlock{prompt_text});
+        request.messages.push_back(std::move(trailer));
+        return;
+    }
+    request.messages.back().content.push_back(lubancode::api::TextBlock{prompt_text});
+}
+
+nlohmann::json FallbackSnapshotFromForkedRequest(const lubancode::api::Request& request) {
+    nlohmann::json out = nlohmann::json::object();
+    out["system"] = request.system;
+    nlohmann::json tools = nlohmann::json::array();
+    for (const auto& tool : request.tools) {
+        tools.push_back(nlohmann::json{{"name", tool.name},
+                                       {"description", tool.description},
+                                       {"input_schema", tool.input_schema}});
+    }
+    if (!tools.empty()) {
+        out["tools"] = std::move(tools);
+    }
+    nlohmann::json messages = nlohmann::json::array();
+    for (const auto& msg : request.messages) {
+        nlohmann::json content = nlohmann::json::array();
+        for (const auto& block : msg.content) {
+            std::visit(
+                [&content](const auto& b) {
+                    using T = std::decay_t<decltype(b)>;
+                    if constexpr (std::is_same_v<T, lubancode::api::TextBlock>) {
+                        content.push_back(nlohmann::json{{"type", "text"}, {"text", b.text}});
+                    } else if constexpr (std::is_same_v<T, lubancode::api::ThinkingBlock>) {
+                        content.push_back(nlohmann::json{{"type", "thinking"}, {"text", b.text}});
+                    } else if constexpr (std::is_same_v<T, lubancode::api::ToolUseBlock>) {
+                        content.push_back(nlohmann::json{
+                            {"type", "tool_use"}, {"id", b.id}, {"name", b.name}, {"input", b.input}});
+                    } else if constexpr (std::is_same_v<T, lubancode::api::ToolResultBlock>) {
+                        content.push_back(nlohmann::json{
+                            {"type", "tool_result"}, {"tool_use_id", b.tool_use_id}, {"content", b.content}});
+                    }
+                },
+                block);
+        }
+        messages.push_back(nlohmann::json{
+            {"role", msg.role == lubancode::api::Role::Assistant ? "assistant" : "user"},
+            {"content", std::move(content)}});
+    }
+    out["messages"] = std::move(messages);
+    return out;
+}
+
+class ForkedLivePrefixInspector {
+public:
+    ForkedLivePrefixInspector(const lubancode::api::Backend* backend,
+                              lubancode::agent::ModelRoute route,
+                              const lubancode::agent::Agent* main_agent,
+                              const lubancode::api::Backend* normal_backend,
+                              std::string wire_name, std::string tool_artifact_dir)
+        : backend_(backend),
+          route_(std::move(route)),
+          main_agent_(main_agent),
+          normal_backend_(normal_backend),
+          wire_name_(std::move(wire_name)),
+          tool_artifact_dir_(std::move(tool_artifact_dir)) {}
+
+    std::optional<std::size_t> MapChainPrefixToDurableMessages(
+        std::size_t prefix_chain_messages, std::size_t total_chain_messages) const {
+        if (main_agent_ == nullptr || prefix_chain_messages == 0 ||
+            prefix_chain_messages > total_chain_messages) {
+            return std::nullopt;
+        }
+        const auto& durable = main_agent_->History();
+        const auto& req_hist = main_agent_->context().request_history();
+        if (durable.empty() || durable.size() != req_hist.size()) {
+            return std::nullopt;
+        }
+        std::size_t chain_cursor = 0;
+        std::optional<std::size_t> matched_prefix;
+        for (std::size_t i = 0; i < durable.size(); ++i) {
+            std::size_t tool_results = 0;
+            for (const auto& block : durable[i].content) {
+                if (std::holds_alternative<lubancode::api::ToolResultBlock>(block)) {
+                    ++tool_results;
+                }
+            }
+            chain_cursor += (tool_results > 0 ? tool_results : std::size_t{1});
+            if (chain_cursor == prefix_chain_messages) {
+                matched_prefix = i + 1;
+            }
+        }
+        if (chain_cursor != total_chain_messages) {
+            return std::nullopt;
+        }
+        return matched_prefix;
+    }
+
+    bool CanFork(std::size_t prefix_chain_messages, std::size_t total_chain_messages,
+                 bool has_step_scope) const {
+        if (has_step_scope || main_agent_ == nullptr || normal_backend_ == nullptr ||
+            backend_ == nullptr || backend_ != normal_backend_) {
+            return false;
+        }
+        if (route_.model != main_agent_->request_profile().model) {
+            return false;
+        }
+        if (!route_.provider.empty() && !main_agent_->provider().empty() &&
+            route_.provider != main_agent_->provider()) {
+            return false;
+        }
+        const std::string explicit_effort = ExplicitCheapRouteEffort(route_);
+        if (!explicit_effort.empty() &&
+            lubancode::api::LowerReasoningEffort(explicit_effort) !=
+                lubancode::api::LowerReasoningEffort(
+                    main_agent_->request_profile().reasoning_effort)) {
+            return false;
+        }
+        const auto durable_prefix =
+            MapChainPrefixToDurableMessages(prefix_chain_messages, total_chain_messages);
+        if (!durable_prefix.has_value()) {
+            return false;
+        }
+        const lubancode::api::Request base = main_agent_->BuildForkedPrefixRequest(
+            *durable_prefix, /*preserve_committed_previews=*/true, tool_artifact_dir_);
+        return IsForkedPrefixWireSafe(base, wire_name_);
+    }
+
+    std::optional<lubancode::api::Request> BuildRequest(std::size_t prefix_chain_messages,
+                                                        const std::string& special_system,
+                                                        const std::string& instruction) const {
+        if (main_agent_ == nullptr) {
+            return std::nullopt;
+        }
+        const auto& durable = main_agent_->History();
+        std::size_t total_chain = 0;
+        for (const auto& msg : durable) {
+            std::size_t tr_count = 0;
+            for (const auto& block : msg.content) {
+                if (std::holds_alternative<lubancode::api::ToolResultBlock>(block)) {
+                    ++tr_count;
+                }
+            }
+            total_chain += (tr_count > 0 ? tr_count : std::size_t{1});
+        }
+        const auto durable_prefix =
+            MapChainPrefixToDurableMessages(prefix_chain_messages, total_chain);
+        if (!durable_prefix.has_value()) {
+            return std::nullopt;
+        }
+        lubancode::api::Request req = main_agent_->BuildForkedPrefixRequest(
+            *durable_prefix, /*preserve_committed_previews=*/true, tool_artifact_dir_);
+        if (!IsForkedPrefixWireSafe(req, wire_name_)) {
+            return std::nullopt;
+        }
+        AppendForkedCompactPrompt(
+            req, wire_name_, BuildForkedCompactPromptText(special_system, instruction));
+        return req;
+    }
+
+    std::optional<nlohmann::json> BuildEstimateSnapshot(std::size_t prefix_chain_messages,
+                                                        const std::string& special_system,
+                                                        const std::string& instruction) const {
+        const auto req = BuildRequest(prefix_chain_messages, special_system, instruction);
+        if (!req.has_value()) {
+            return std::nullopt;
+        }
+        nlohmann::json snap;
+        if (backend_ != nullptr) {
+            const std::string wire = backend_->SerializeForDiagnostics(*req);
+            if (!wire.empty()) {
+                if (auto parsed = lubancode::api::ModelInputSnapshotFromWire(wire);
+                    parsed.has_value()) {
+                    snap = std::move(*parsed);
+                }
+            }
+        }
+        if (snap.empty()) {
+            snap = FallbackSnapshotFromForkedRequest(*req);
+        }
+        StripSignatureMetadataForEstimate(snap);
+        snap["forkedPrebuilt"] = true;
+        return snap;
+    }
+
+private:
+    const lubancode::api::Backend* backend_;
+    lubancode::agent::ModelRoute route_;
+    const lubancode::agent::Agent* main_agent_;
+    const lubancode::api::Backend* normal_backend_;
+    std::string wire_name_;
+    std::string tool_artifact_dir_;
+};
+
 std::uint64_t EffectiveMainOutputReserveForCompact(
     const lubancode::agent::AgentRuntimeProfile& runtime_profile) {
     if (!runtime_profile.max_output_tokens.has_value() || *runtime_profile.max_output_tokens <= 0) {
@@ -606,15 +972,71 @@ std::uint64_t EffectiveMainOutputReserveForCompact(
 }
 
 // v3 压缩模型客户端:SampleModel 原语(攒流/usage/兜错的路只有一份)。
-// 待压缩材料序列化进单条 user 纯文本消息,且显式禁用 thinking(剥离内置与
-// provider extra_body 的思考参数),避免无 tools 声明携带 tool_use/tool_result、
-// 相邻同角色消息或签名投影后开 adaptive thinking 触发上游协议拒绝/空响应。
+// 双路径:
+//   1. 同 provider+model 且主会话请求基座协议完备的前缀压缩:走 Fork 缓存复用
+//     (保留主会话 tools + system + 原生签名消息前缀与当前会话 effort,末尾追加
+//      压缩指令命中前缀缓存);
+//   2. 跨模型/跨 provider/step 抽段或工具表不覆盖:走单条 user 纯文本投影消息;
+//      adaptive-only 模型显式传 low(或 cheap 配置的 effort)避免省略后回落上游默认 high。
 class SampleModelV3CompactClient : public lubancode::runtime::V3CompactModelClient {
 public:
     SampleModelV3CompactClient(lubancode::api::Backend& backend,
                                const lubancode::agent::ModelRoute& route,
-                               lubancode::agent::BackgroundCallAccounting* accounting, int output_limit)
-        : backend_(backend), route_(route), accounting_(accounting), output_limit_(output_limit) {}
+                               lubancode::api::ReasoningConfig reasoning,
+                               lubancode::agent::BackgroundCallAccounting* accounting,
+                               int output_limit,
+                               const lubancode::agent::Agent* main_agent = nullptr,
+                               const lubancode::api::Backend* normal_backend = nullptr,
+                               std::string wire_name = {},
+                               std::string tool_artifact_dir = {})
+        : backend_(backend),
+          route_(route),
+          reasoning_(std::move(reasoning)),
+          accounting_(accounting),
+          output_limit_(output_limit),
+          fork_inspector_(&backend, route, main_agent, normal_backend, std::move(wire_name),
+                          std::move(tool_artifact_dir)) {}
+
+    bool CanForkLivePrefix(std::size_t prefix_chain_messages,
+                           std::size_t total_chain_messages,
+                           bool has_step_scope) const override {
+        return fork_inspector_.CanFork(prefix_chain_messages, total_chain_messages,
+                                       has_step_scope);
+    }
+
+    std::optional<nlohmann::json> BuildForkedEstimateSnapshot(
+        std::size_t prefix_chain_messages, const std::string& special_system,
+        const std::string& instruction) const override {
+        return fork_inspector_.BuildEstimateSnapshot(prefix_chain_messages, special_system,
+                                                     instruction);
+    }
+
+    lubancode::runtime::V3CompactModelReply SendForkedLivePrefix(
+        std::size_t prefix_chain_messages, const std::string& special_system,
+        const std::string& instruction,
+        const std::vector<nlohmann::json>& fallback_projected_messages) override {
+        auto forked_req =
+            fork_inspector_.BuildRequest(prefix_chain_messages, special_system, instruction);
+        if (!forked_req.has_value()) {
+            return Send(special_system, fallback_projected_messages);
+        }
+        lubancode::agent::SampleRequest sample;
+        sample.model = forked_req->model;
+        sample.max_tokens = output_limit_;
+        sample.enforce_output_limit = true;
+        sample.disable_thinking = forked_req->disable_thinking;
+        sample.wire_base = std::move(*forked_req);
+        const lubancode::agent::SampleResult result =
+            lubancode::agent::SampleModel(backend_, sample);
+        lubancode::agent::AddSampleAccounting(accounting_, result);
+        if (result.ok &&
+            (result.stop_reason == "tool_use" || result.stop_reason == "tool_calls")) {
+            auto fallback = Send(special_system, fallback_projected_messages);
+            fallback.fell_back_to_projected = true;
+            return fallback;
+        }
+        return ToCompactReply(result);
+    }
 
     lubancode::runtime::V3CompactModelReply Send(
         const std::string& system, const std::vector<nlohmann::json>& messages) override {
@@ -622,7 +1044,8 @@ public:
         sample.model = route_.model;
         sample.max_tokens = output_limit_;
         sample.enforce_output_limit = true;
-        sample.disable_thinking = true;
+        lubancode::agent::ApplyCompactPlainTextReasoning(
+            sample, ExplicitCheapRouteEffort(route_), reasoning_);
         sample.system = system;
         lubancode::api::Message user_message;
         user_message.role = lubancode::api::Role::User;
@@ -632,6 +1055,12 @@ public:
         const lubancode::agent::SampleResult result =
             lubancode::agent::SampleModel(backend_, sample);
         lubancode::agent::AddSampleAccounting(accounting_, result);
+        return ToCompactReply(result);
+    }
+
+private:
+    static lubancode::runtime::V3CompactModelReply ToCompactReply(
+        const lubancode::agent::SampleResult& result) {
         lubancode::runtime::V3CompactModelReply reply;
         reply.ok = result.ok;
         if (!result.ok) {
@@ -659,18 +1088,41 @@ public:
         return reply;
     }
 
-private:
     lubancode::api::Backend& backend_;
     const lubancode::agent::ModelRoute& route_;
+    lubancode::api::ReasoningConfig reasoning_;
     lubancode::agent::BackgroundCallAccounting* accounting_;
     int output_limit_;
+    ForkedLivePrefixInspector fork_inspector_;
 };
 
 // T12-B:干跑的哑客户端——干跑路不发模型,RunV3Compact 的入参要一枚
-// 客户端引用,给它一枚永远不该被调的(被调即返回 provider_error,测试可钉)。
+// 客户端引用,给它一枚永远不该被调的(被调即返回 provider_error,测试可钉);
+// Fork 前缀判定与估算快照同用 ForkedLivePrefixInspector,保证干跑与实跑同尺。
 class NullV3CompactClient : public lubancode::runtime::V3CompactModelClient {
 public:
+    explicit NullV3CompactClient(std::optional<ForkedLivePrefixInspector> inspector = std::nullopt)
+        : inspector_(std::move(inspector)) {}
+
     int calls = 0;
+
+    bool CanForkLivePrefix(std::size_t prefix_chain_messages,
+                           std::size_t total_chain_messages,
+                           bool has_step_scope) const override {
+        return inspector_.has_value() &&
+               inspector_->CanFork(prefix_chain_messages, total_chain_messages, has_step_scope);
+    }
+
+    std::optional<nlohmann::json> BuildForkedEstimateSnapshot(
+        std::size_t prefix_chain_messages, const std::string& special_system,
+        const std::string& instruction) const override {
+        if (!inspector_.has_value()) {
+            return std::nullopt;
+        }
+        return inspector_->BuildEstimateSnapshot(prefix_chain_messages, special_system,
+                                                 instruction);
+    }
+
     lubancode::runtime::V3CompactModelReply Send(
         const std::string& system, const std::vector<nlohmann::json>& messages) override {
         (void)system;
@@ -681,6 +1133,9 @@ public:
         reply.error_detail = "dry-run must not call the model";
         return reply;
     }
+
+private:
+    std::optional<ForkedLivePrefixInspector> inspector_;
 };
 
 // T12-B:干跑数字的打印(只报结构可回收量,不编造摘要实际 token)。
@@ -997,9 +1452,17 @@ V3CompactBranchOutcome RunV3CompactBranch(const std::string& args, const Compact
             << "\",本次 compact 未执行" << theme.reset << "\n";
         return {};
     }
-    const lubancode::agent::CompactOptions options = in.build_compact_options();
+    lubancode::agent::CompactOptions options = in.build_compact_options();
+    const lubancode::api::ReasoningConfig effective_reasoning =
+        ResolveEffectiveCompactReasoning(routed, in.agent);
+    options.budget.output_reserve_tokens =
+        EffectiveCompactOutputReserveForV3(options, routed, effective_reasoning, in.agent);
+    const std::string tool_artifact_dir =
+        (writer->path().parent_path() / "artifacts" / "sha256").generic_string();
     if (dry_run) {
-        NullV3CompactClient null_client;
+        NullV3CompactClient null_client(
+            ForkedLivePrefixInspector(routed.backend, routed.route, in.agent, in.normal_backend,
+                                      in.trajectory_wire, tool_artifact_dir));
         lubancode::runtime::V3CompactProfile profile;
         profile.provider = routed.route.provider;
         profile.wire = in.trajectory_wire;
@@ -1018,6 +1481,7 @@ V3CompactBranchOutcome RunV3CompactBranch(const std::string& args, const Compact
         run_input.reason = reason;
         run_input.dry_run = true;
         run_input.focus = focus;
+        run_input.special_system = BuildV3CompactSpecialSystem(options.prompts_dir);
         run_input.requirements_snapshot = nlohmann::json::object(
             {{"requiredOpenItems", options.required_open_items}});
         // 估算槽是容量规划器本体(纯函数合同),干跑同用——用户同名替换的
@@ -1096,19 +1560,7 @@ V3CompactBranchOutcome RunV3CompactBranch(const std::string& args, const Compact
     // 压缩专用 system:compact-handoff 模块正文 + 机器合同(与 v2 指令同源,
     // 用户可在 ~/.lubancode/prompts/features/ 覆盖);守恒待办/重点/范围
     // 由运行时拼进末尾指令(P2)。
-    {
-        std::string special =
-            lubancode::agent::ModuleTextByPath(options.prompts_dir, "features/compact-handoff.md");
-        special +=
-            "\n\n交接摘要正文之后,另起一行输出一枚 JSON 代码块(```json 围栏),键名逐字照写:\n"
-            "```json\n"
-            "{\"goal\": \"当前任务目标一句话\", \"constraints\": [\"用户明示的约束或禁止\"], "
-            "\"open_items\": [\"未完成事项\"], \"next_action\": \"下一步该做的具体动作\"}\n"
-            "```\n"
-            "goal 与 open_items 不许为空数组/空串;constraints 没有就给空数组,元素必须是字符串;"
-            "next_action 不许缺席或为空串。JSON 必须能直接解析,不要加注释。";
-        run_input.special_system = std::move(special);
-    }
+    run_input.special_system = BuildV3CompactSpecialSystem(options.prompts_dir);
 
     lubancode::agent::BackgroundCallAccounting accounting;
     if (profile.compact_output_reserve_tokens == 0 ||
@@ -1116,8 +1568,9 @@ V3CompactBranchOutcome RunV3CompactBranch(const std::string& args, const Compact
         out << theme.error << "压缩输出预算无效，本次未发模型。" << theme.reset << "\n";
         return {};
     }
-    SampleModelV3CompactClient client(*routed.backend, routed.route, &accounting,
-        static_cast<int>(profile.compact_output_reserve_tokens));
+    SampleModelV3CompactClient client(*routed.backend, routed.route, effective_reasoning,
+        &accounting, static_cast<int>(profile.compact_output_reserve_tokens),
+        in.agent, in.normal_backend, in.trajectory_wire, tool_artifact_dir);
     // LuaHook P0-B 遗留①(P1-C 补):compact 现场先把中间件事件账/子执行账
     // 绑到本场 v3 主写者(空闲压缩不在轮内,轮起的那次绑定可能已过期);
     // 遗留②:压缩请求的输入估算切到 PreRequest/estimate 槽位(§4.36
