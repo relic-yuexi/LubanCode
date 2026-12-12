@@ -1436,6 +1436,34 @@ void TerminalSessionController::Run() {
                 notice.command = t.command;
                 notice_sink().Emit(notice);
             }
+            // 同时把完成事实作为用户侧消息送给模型,否则 agent 感知不到后台
+            // 命令已结束,只能干等或反复轮询。附退出状态与日志尾部,免得
+            // 模型再多调一次 background_output。走回流同款来源(检索整轮跳过)。
+            std::string message = "后台命令已完成(系统通知,非用户键入):\n";
+            for (const auto& t : finished) {
+                message += "- 任务 " + t.task_id + " [" +
+                           lubancode::tools::BackgroundTaskStatusLabel(t.status) + "]";
+                if (t.exit.exit_code) {
+                    message += " 退出码 " + std::to_string(*t.exit.exit_code);
+                } else if (t.exit.signal) {
+                    message += " 信号 " + std::to_string(*t.exit.signal);
+                }
+                message += "\n  命令: " + t.command + "\n";
+                std::string tail =
+                    lubancode::tools::BackgroundTaskRegistry::Instance().ReadOutput(t.task_id, 20);
+                constexpr std::size_t kMaxTail = 2000;
+                if (tail.size() > kMaxTail) {
+                    tail = "...(前部省略)\n" + tail.substr(tail.size() - kMaxTail);
+                }
+                if (!tail.empty()) {
+                    message += "  输出尾部:\n" + tail + "\n";
+                }
+            }
+            message += "请据此继续推进手头任务;如需完整日志可调用 background_output。";
+            RunSessionTurn(message, TurnSource::Incoming, /*autosend_failed=*/nullptr,
+                           /*silent=*/lubancode::cli::CurrentAgentViewedTaskId() != 0,
+                           memory::QueryOrigin::BackgroundCompletion);
+            continue;
         }
 
         // 记忆提交回执收账(记忆误报修复单 §五 C):"已入库"只认
