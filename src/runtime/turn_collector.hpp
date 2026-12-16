@@ -68,6 +68,7 @@ public:
     // step 边界(接 on_model_step_started):新起一枚 ModelStepView;此后
     // 的 thinking/text/tool 条目都归它,直到下一枚 step。
     void OnModelStepStarted(int step_index) {
+        CloseTextItems();
         current_step_id_ = "step-" + std::to_string(step_index);
         ModelStepView step;
         step.step_id = current_step_id_;
@@ -80,6 +81,7 @@ public:
     // 要求:一批多枚时先全登记,再逐枚 Running -> 终态,用户一眼能看出
     // "模型这拍打算跑三件"。batch_id 复用发号局。
     void OnToolBatchStarted(int step_index, int batch_index, const std::vector<std::string>& ordered_tool_use_ids) {
+        CloseTextItems();
         const std::string batch_id = "batch-" + std::to_string(batch_index);
         current_batch_id_ = batch_id;
         ToolBatchView batch;
@@ -138,6 +140,7 @@ public:
     // 的 Pending 条目点亮成 Running,补 tool_name/input。迟到的 start(id
     // 没在批次里,比如子代理内层工具)现场立条目。
     void OnToolStarted(const std::string& tool_use_id, const std::string& name, const nlohmann::json& input) {
+        CloseTextItems();
         TurnItemView* item = FindByToolUse(tool_use_id);
         if (item == nullptr) {
             TurnItemView fresh;
@@ -200,12 +203,11 @@ public:
         }
     }
 
-    // 正文/思考增量:Text/Thinking 条目按 step 归账;一次响应先思考后正文
-    // 再工具,原序靠 seq 保住。is_new_block 为真时另起一枚条目(调用方在
-    // 思考->正文的切换点判断),否则续灌当前那枚。
+    // 只合并同一步骤内连续的同类增量，切换思考和正文时结束上一段。
     void OnTextDelta(const std::string& text, bool thinking) {
         std::string& current_id = thinking ? thinking_item_id_ : text_item_id_;
         if (current_id.empty()) {
+            CloseTextItems();
             TurnItemView item;
             item.item_id = ids_.NextItemId();
             item.step_id = current_step_id_;
@@ -236,6 +238,9 @@ public:
     // 正文/思考块收口(下一枚 item 开始时收上一枚,与 TurnEventAdapter
     // 同规矩):"顺利说完"算 Succeeded。
     void CloseTextItems() {
+        if (text_item_id_.empty() && thinking_item_id_.empty()) {
+            return;
+        }
         for (TurnItemView& item : view_.items) {
             if ((item.kind == TurnItemViewKind::Text || item.kind == TurnItemViewKind::Thinking) &&
                 item.status == TurnItemViewState::Running) {
