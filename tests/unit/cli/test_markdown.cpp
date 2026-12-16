@@ -516,3 +516,27 @@ TEST_CASE("MarkdownToPlainText:剥标记留正文,围栏内一字不动") {
     CHECK(plain.find("- 列表项") != std::string::npos);
 }
 
+
+TEST_CASE("RenderMarkdown: table line breaks preserve inline code") {
+    const auto lines = RenderMarkdown("| A | B |\n| --- | --- |\n| **引擎**<br>core | `<br>` |",
+                                      BuiltinTheme("plain"), 80);
+    REQUIRE(lines.size() == 6);
+    CHECK(lines[3].find("引擎") != std::string::npos);
+    CHECK(lines[3].find("<br>") == lines[3].rfind("<br>"));
+    CHECK(lines[3].find("<br>") != std::string::npos);
+    CHECK(lines[4].find("core") != std::string::npos);
+}
+
+TEST_CASE("RenderMarkdown: align multiline headings and cells") {
+    const auto lines = RenderMarkdown("| A<br/>B | C |\n| --- | --- |\n| one | two<br />three<br>four |",
+                                      BuiltinTheme("plain"), 80);
+    REQUIRE(lines.size() == 8);
+    CHECK(lines[2].find("B") != std::string::npos);
+    CHECK(lines[3].find("├") != std::string::npos);
+    CHECK(lines[4].find("one") != std::string::npos);
+    CHECK(lines[5].find("three") != std::string::npos);
+    CHECK(lines[6].find("four") != std::string::npos);
+    for (const auto& line : lines) {
+        CHECK(DisplayWidthUtf8(line) == DisplayWidthUtf8(lines.front()));
+    }
+}

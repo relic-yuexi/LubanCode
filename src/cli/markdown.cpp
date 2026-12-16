@@ -465,6 +465,42 @@ std::vector<std::string> SplitTableCells(const std::string& trimmed) {
     return cells;
 }
 
+// 表格内的 <br> 拆为同列的续行。行内代码保留字面标签。
+void AppendMultilineRow(std::vector<std::vector<std::string>>& rows, const std::vector<std::string>& cells) {
+    const auto first = rows.size();
+    rows.emplace_back(cells.size());
+    for (std::size_t c = 0; c < cells.size(); ++c) {
+        const auto& cell = cells[c];
+        std::size_t row = first;
+        std::size_t start = 0;
+        for (std::size_t pos = 0; pos < cell.size(); ++pos) {
+            if (cell[pos] == '`') {
+                const auto end = cell.find('`', pos + 1);
+                if (end != std::string::npos) {
+                    pos = end;
+                    continue;
+                }
+            }
+            if (cell[pos] != '<') {
+                continue;
+            }
+            const auto len = cell.compare(pos, 4, "<br>") == 0 ? 4 :
+                             cell.compare(pos, 5, "<br/>") == 0 ? 5 :
+                             cell.compare(pos, 6, "<br />") == 0 ? 6 : 0;
+            if (len == 0) {
+                continue;
+            }
+            rows[row][c] = Trim(cell.substr(start, pos - start));
+            if (++row == rows.size()) {
+                rows.emplace_back(cells.size());
+            }
+            start = pos + len;
+            pos = start - 1;
+        }
+        rows[row][c] = Trim(cell.substr(start));
+    }
+}
+
 bool IsSeparatorRow(const std::vector<std::string>& cells) {
     if (cells.empty()) {
         return false;
@@ -509,16 +545,20 @@ void FlushTable(std::vector<std::string>& table_buf, std::vector<std::string>& o
     }
 
     std::vector<std::vector<std::string>> rows;
-    bool header_present = false;
+    std::size_t header_rows = 0;
     for (std::size_t i = 0; i < table_buf.size(); ++i) {
         std::vector<std::string> cells = SplitTableCells(Trim(table_buf[i]));
         if (IsSeparatorRow(cells)) {
             if (i == 1) {
-                header_present = true;  // 首行之后紧跟分隔行 = 首行是表头
+                header_rows = rows.size();  // 首行之后紧跟分隔行 = 首行是表头
             }
             continue;  // 分隔行本身不渲染
         }
-        rows.push_back(std::move(cells));
+        if (table_buf[i].find("<br") == std::string::npos) {
+            rows.push_back(std::move(cells));
+        } else {
+            AppendMultilineRow(rows, cells);
+        }
     }
     if (rows.empty()) {
         for (const std::string& raw : table_buf) {
@@ -583,14 +623,14 @@ void FlushTable(std::vector<std::string>& table_buf, std::vector<std::string>& o
         for (std::size_t c = 0; c < ncols; ++c) {
             Assembled cell = AssembleRuns(parsed[r][c], widths[c]);
             std::string cell_text = std::move(cell.text);
-            if (!plain && header_present && r == 0 && !cell_text.empty()) {
+            if (!plain && r < header_rows && !cell_text.empty()) {
                 cell_text = "\x1b[1m" + cell_text + "\x1b[22m";  // 表头 bold
             }
             line += " " + cell_text + std::string(static_cast<std::size_t>((std::max)(0, widths[c] - cell.width)), ' ') +
                     " " + theme.stats + "\xE2\x94\x82" + theme.reset;
         }
         out.push_back(std::move(line));
-        if (header_present && r == 0 && rows.size() > 1) {
+        if (r + 1 == header_rows && rows.size() > header_rows) {
             out.push_back(BorderLine(widths, "\xE2\x94\x9C", "\xE2\x94\xBC", "\xE2\x94\xA4", theme));  // ├ ┼ ┤
         }
     }
