@@ -201,7 +201,13 @@ EXE="$TARGET/libexec/$OUTPUT"
 case "$FORMAT" in
   zip)
     # Single member to stdout; no traversal surface.
-    unzip -p "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -p "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    else
+      # windows-latest 镜像可能不带 unzip:退到 python 的 zipfile,同样只取单个成员。
+      PY="$(command -v python3 || command -v python)" || fail "need unzip or python to extract zip"
+      "$PY" -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    fi
     ;;
   tar.gz)
     tar -xzOf "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
