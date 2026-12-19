@@ -220,8 +220,6 @@ private:
 // <childSessionId>/<childSessionId>.jsonl),Finish 落 session.ended 并回
 // 末行 hash(父侧对账用,与 v2 桥同一只口)。子轮桥是 v3 模式桥,绑子
 // 账自己的共享账(system 继承父场当前版,结果仓开在子目录)。
-class SubagentBridgeV3Impl : public TrajectorySubagentBridge {
-
 class SubagentBridgeV3Impl final : public TrajectorySubagentBridge {
 public:
     SubagentBridgeV3Impl(std::unique_ptr<v3::V3Writer> writer,
@@ -403,8 +401,6 @@ public:
         }
         outcome.applied = true;
         return outcome;
-    }
-
     }
 private:
     std::unique_ptr<v3::V3Writer> writer_;

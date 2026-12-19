@@ -30,6 +30,10 @@ add_library(lubancore_sdk SHARED
   src/sdk/action_dispatch.cpp
   src/sdk/results.cpp
   src/sdk/result_projection.cpp
+  src/sdk/storage.cpp
+  src/sdk/managed.cpp
+  src/sdk/workflow.cpp
+  src/sdk/dynamic_extensions.cpp
   src/sdk/adapters.cpp)
 if(LUBANCORE_WITH_LUA)
   target_sources(lubancore_sdk PRIVATE src/sdk/lua_load.cpp)

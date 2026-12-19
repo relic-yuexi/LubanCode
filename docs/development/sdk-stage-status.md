@@ -1,5 +1,14 @@
 # SDK 阶段进度与验收边界
 
+2026-12-19 收口更新（PR #234 集成波次 Wave 0–2）：已完成 `origin/main` 同步合入与六路并行补齐（待本轮远程 GitHub Actions CI 全矩阵实跑验收）：
+- **SDK 公开接口与存储/托管/工作流面**（`lubancore_sdk`，纯 C++23 标准库头）：新增 [storage.hpp](../../include/lubancore/storage.hpp)（完整 `JournalStore` / `BlobStore` SPI）、[managed.hpp](../../include/lubancore/managed.hpp)（同 ID 托管会话开场/提交/恢复 API）、[workflow.hpp](../../include/lubancore/workflow.hpp)（公开 workflow 门面）、[dynamic_extensions.hpp](../../include/lubancore/dynamic_extensions.hpp)（动态扩展描述符与生命周期钩子），以及对应实现与单元测试。
+- **沙箱适配器**（`lubancode_engine`）：新增 `src/platform/sandbox_adapter.{hpp,cpp}`、`sandbox_boxed.{hpp,cpp}`（Docker 驱动）、`sandbox_nvx.{hpp,cpp}`（Linux/Windows 宿主，macOS 明拒）及单测 `tests/unit/platform/test_sandbox_adapters.cpp`。
+- **远端 Control/Node 协议与界面消息流**（`lubancode_runtime`）：新增 `src/remote/node_config.{hpp,cpp}`（严格 TOML/JSON 解析）、`control_protocol.{hpp,cpp}`（主动登记、健康态分离、SSE 与 HMAC/Bearer 鉴权）、`outbox.{hpp,cpp}`（幂等 `command_id` 与断线恢复对账）、`ui_stream.{hpp,cpp}`（独立 `uiStreamId`/`uiSeq` 游标账）、`result_chunker.{hpp,cpp}`（双层许可与全文脱敏分块传输）、`approval_policy.{hpp,cpp}`（按工具类最小决策材料与本地回退）及对应单测。
+- **ChatGPT 风格本地 Web 应用**：升级 `web/assistant/`（保持原 4 份 manifest 资产不变，零外部 CDN），新增侧边栏搜索、暗/亮主题、流式安全 Markdown/代码复制、思考折叠、工具卡预览切换、内联审批卡及右侧后台任务/节点健康抽屉；`web/assistant/run_e2e.js --unit-only` 15/15 通过。
+- **用量溢出稳健性与 CLI 对齐**：迁移剩余 `api::TotalInputTokens` 活跃调用点与未检查 token 累计到 `int64_t` 溢出安全实现（显式未知/fail-closed），新增 `src/app/usage_summary.hpp` 与 `tests/unit/app/test_usage_summary_overflow.cpp`。
+
+本地仅运行非编译检查（`scripts/ci/tests` 702/702、`web/assistant` 15/15、公开头与空白检查）；原生编译与全套测试依赖远程 CI。
+
 自动 Memory 学习 owner 现按 [自动 Memory 学习 owner 合同](sdk-memory-learning-owner.md) 完成 Slice 1–4 代码落地（分别位于 `codex/sdk-memory-learning-slice1` PR #365、`codex/sdk-memory-learning-slice2` PR #366、`codex/sdk-memory-learning-slice3` PR #367 及当前 Slice 4 堆叠分支 `codex/sdk-memory-learning-slice4`，待远端 CI 与 ASan 全矩阵验证后并入 `#234`）：
 - Slice 1（#365）：公开头拆分 [usage.hpp](../../include/lubancore/usage.hpp)，`SessionOptions` 接入 `memory_learning`、`memory_learning_backend` 与 `memory_learning_connection`，`Session` 增加 `DescribeMemoryLearning()` 与 `GetMemoryLearning(operation_id)`；`SessionMemoryLearning` 在主 `RecordTurnFinal` 持久化之后按单飞后台线程运行 `Review` 提取，旁路 V3 轨迹单独记录 `ModelRequestPrepared` 与 `ModelUsageObserved`（不混入主 `Operation::usage`），并在 `Session::Close` 前协作汇合线程与释放后端。
 - Slice 2（#366）：接入候选治理控制面（候选查询、编辑、拒绝、接受与相关生命周期事件）。

@@ -552,6 +552,10 @@ add_library(lubancode_engine STATIC
   # 统一 Package 封装单阶段 4:目录内容指纹的共用底座(Plugin 与 Package
   # 同一把尺,两把 v1 材料各自冻结)。
   src/platform/dir_fingerprint.cpp
+  # 沙箱适配器(PR #234):公共接口 + Boxed Docker 驱动 + NVX(macOS 明拒)。
+  src/platform/sandbox_adapter.cpp
+  src/platform/sandbox_boxed.cpp
+  src/platform/sandbox_nvx.cpp
   # FD-06(架构审查 2026-09-21):共享密钥扫描自 insights/redaction 下沉
   # 的中立纯算法件(零业务依赖)——insights/telemetry/trajectory 三家
   # 共用,trajectory 借此不再反向 include insights(拆模块环)。
@@ -1126,6 +1130,13 @@ add_library(lubancode_runtime STATIC
   src/runtime/session_work_scheduler.cpp
   # 远端首批组件：节点本地结果同步策略与稳定预览，尚未接远端服务。
   src/remote/result_sync.cpp
+  # 远端 Control/Node 协议、配置、持久 outbox、UI 消息流、结果分块与审批材料策略(PR #234)。
+  src/remote/node_config.cpp
+  src/remote/control_protocol.cpp
+  src/remote/outbox.cpp
+  src/remote/ui_stream.cpp
+  src/remote/result_chunker.cpp
+  src/remote/approval_policy.cpp
   # LuaHook 单 P0-B:中间件核装配(lua_factory 碰 runtime 侧 Lua 适配器,
   # 归本库;engine 不反向引 runtime 的链接纪律见 turn_runtime.cpp 头注)。
   # Host/service drain coordination belongs above the engine's V3 event sink.
