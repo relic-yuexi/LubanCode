@@ -69,6 +69,11 @@ std::expected<RunOutcome, std::string> Agent::Run(api::Message user_message, con
     return AgentLoop::Run(*this, std::move(user_message), wiring, cancel);
 }
 
+std::expected<RunOutcome, std::string> Agent::RunAdmittedHistory(const TurnWiring& wiring,
+                                                              const std::atomic<bool>* cancel) {
+    return AgentLoop::Run(*this, {}, wiring, cancel, true);
+}
+
 api::Request Agent::BuildForkedPrefixRequest(std::size_t prefix_durable_messages,
                                              bool preserve_committed_previews,
                                              const std::string& tool_artifact_dir) const {

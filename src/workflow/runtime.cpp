@@ -19,6 +19,7 @@
 #include <thread>
 #include <utility>
 
+#include "api/usage_observation.hpp"
 #include "hooks/hash.hpp"  // Sha256Hex:编排事实的 input/output 内容寻址
 #include "platform/paths.hpp"
 #include "platform/wall_clock.hpp"
@@ -325,6 +326,9 @@ bool WorkflowRuntime::WithinBudget(const WorkflowLimits& limits, const WorkflowR
         .count = static_cast<std::int64_t>(limits.tool_calls),
         .tokens = limits.tokens,
     });
+    if (account.tokens_overflow) {
+        return false;
+    }
     return !gate.OverrunCount(account.tool_calls) && !gate.OverrunTokens(account.tokens_used);
 }
 
@@ -804,14 +808,26 @@ std::string WorkflowRuntime::RunNode(const ExecutionContext& ctx, const Workflow
             node_session_ref.terminal_hash = node_terminal_hash;
         }
         local.ended_ms = options_.clock ? options_.clock->NowMs() : JournalClock().NowMs();
-        local.tokens_used += result.tokens_used;
+        if (result.tokens_overflow) {
+            local.tokens_overflow = true;
+        } else if (!local.tokens_overflow) {
+            const auto next = api::usage_observation::CheckedAdd(local.tokens_used, result.tokens_used);
+            if (next) local.tokens_used = *next;
+            else local.tokens_overflow = true;
+        }
         // 收账口(run 级共账,持锁):tokens 在此累计实际用量,节点投影
         // 一并整笔提交。AR-04 起 tool_calls 不在这记——旧账"失败的任意
         // 节点都冒充一次工具调用"删了;工具计数改由预算准入口按 Tool
         // 节点 attempt 预留(成功/失败/重试都计),与 tokens 的读改写
         // 同走这把锁。
         with_nodes_lock([&] {
-            account.tokens_used += result.tokens_used;
+            if (result.tokens_overflow) {
+                account.tokens_overflow = true;
+            } else if (!account.tokens_overflow) {
+                const auto next = api::usage_observation::CheckedAdd(account.tokens_used, result.tokens_used);
+                if (next) account.tokens_used = *next;
+                else account.tokens_overflow = true;
+            }
             account.nodes[node.id] = local;
         });
 
@@ -2031,6 +2047,7 @@ std::expected<WorkflowRunSummary, std::string> WorkflowRuntime::ResumeAccount(
     }
     account_ctx.account = &account;
     account_ctx.seed_tokens = recovery.tokens_used;
+    account_ctx.seed_tokens_overflow = recovery.tokens_overflow;
     account_ctx.seed_steps = recovery.dispatch_count;
     return RunWithStore(definition, recovery.inputs, std::move(store), precompleted, cancel_token,
                         /*resuming=*/true, &account_ctx, run_id);
@@ -2052,6 +2069,7 @@ WorkflowRunSummary WorkflowRuntime::RunWithStore(const WorkflowDefinition& defin
     // 预算恢复底数(计数不归零,§十):账路 resume 递进来。
     if (account_ctx != nullptr) {
         account.tokens_used = account_ctx->seed_tokens;
+        account.tokens_overflow = account_ctx->seed_tokens_overflow;
     }
     for (const auto& [id, record] : precompleted) {
         account.nodes.emplace(id, record);

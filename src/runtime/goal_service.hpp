@@ -557,6 +557,7 @@ public:
         std::string reason;             // 哪把尺拦的(人话)
         std::int64_t used_tokens = 0;
         std::int64_t reserved_tokens = 0;
+        bool tokens_overflow = false;
     };
     GoalBudgetView EvaluateBudget(std::int64_t next_tokens = 0) const;
     // 预留一笔;撞帽/重复 requestId 拒(goal.reservation_rejected)。
