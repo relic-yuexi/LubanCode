@@ -209,6 +209,7 @@ public:
     std::optional<NodeSessionState> GetSession(std::string_view session_id) const;
     std::vector<CommandReceipt> ListOutboxByState(CommandState state) const;
     std::optional<CommandReceipt> GetOutboxCommand(std::string_view command_id) const;
+    std::optional<ApprovalReply> GetApprovalDecision(std::string_view request_id) const;
 
 private:
     struct SavedToolResultRecord {
@@ -223,6 +224,7 @@ private:
     struct LocalApprovalRecord {
         ApprovalDecisionMaterial material;
         bool resolved = false;
+        std::optional<ApprovalReply> reply;
     };
 
     NodeRuntime(NodeRuntimeOptions options,

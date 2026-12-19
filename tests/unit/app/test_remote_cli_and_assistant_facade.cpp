@@ -6,8 +6,10 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -20,6 +22,7 @@
 #include "remote/control_coordinator.hpp"
 #include "remote/experiment_bridge.hpp"
 #include "remote/http_wire.hpp"
+#include "remote/node_runtime.hpp"
 #include "remote/result_chunker.hpp"
 #include "remote/result_sync.hpp"
 #include "runtime/secret_resolver.hpp"
@@ -561,4 +564,268 @@ TEST_CASE("assistant_remote_facade: node lifecycle, two-tier result/read_full, a
         CHECK(saw_exp_event);
         CHECK(saw_job_event);
     }
+}
+
+TEST_CASE("assistant_remote_facade: live TCP loopback HTTP server, turn/start, stream, approvals, and result/read_full") {
+    TempDir tmp("live_http");
+    const std::int64_t t0 = 1700050000000LL;
+    const std::string secret_text = "LIVE_FULL_SECRET_99";
+
+    std::mutex events_mutex;
+    std::vector<std::pair<std::string, nlohmann::json>> events;
+    std::mutex secret_mutex;
+    std::string live_node_secret;
+
+    AssistantRemoteFacade::Options opts;
+    opts.state_dir = tmp.path / "ctrl";
+    opts.default_project_path = platform::PathToUtf8(tmp.path / "default_proj");
+    opts.known_secrets = {secret_text};
+    opts.now_ms = [t0]() { return t0; };
+    opts.node_secret_lookup = [&](std::string_view node_id) -> std::optional<std::string> {
+        std::lock_guard<std::mutex> lock(secret_mutex);
+        if (node_id == "node-live" && !live_node_secret.empty()) {
+            return live_node_secret;
+        }
+        return std::nullopt;
+    };
+    opts.event_sink = [&](const std::string& method, const nlohmann::json& params) {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        events.emplace_back(method, params);
+    };
+
+    auto created = AssistantRemoteFacade::Create(opts);
+    REQUIRE(created.has_value());
+    auto facade = *created;
+
+    auto port = facade->StartControlHttpServer("127.0.0.1:0");
+    REQUIRE(port.has_value());
+    CHECK(*port > 0);
+    const std::string listen_url = facade->control_listen_url();
+    CHECK(listen_url == "http://127.0.0.1:" + std::to_string(*port));
+
+    nlohmann::json status = nlohmann::json::object();
+    facade->AugmentStatus(status);
+    CHECK(status.at("controlListenUrl") == listen_url);
+    CHECK(status.at("defaultProjectPath") == opts.default_project_path);
+
+    AssistantRemoteFacade::RpcError err;
+    const auto tok = facade->HandleNodeEnrollToken(
+        nlohmann::json{{"ttlMs", 60000}, {"maxUses", 1}}, err);
+    REQUIRE(err.code == 0);
+    const std::string raw_token = tok.at("token").get<std::string>();
+    {
+        std::lock_guard<std::mutex> lock(secret_mutex);
+        live_node_secret = raw_token;
+    }
+
+    runtime::SecretRedactor secrets;
+    runtime::SecretValue secret_val{std::string(secret_text)};
+    secrets.Register(secret_val);
+
+    remote::NodeRuntimeOptions node_opts;
+    node_opts.config.control_url = listen_url;
+    node_opts.config.state_dir = platform::PathToUtf8(tmp.path / "node");
+    node_opts.config.worker_concurrency_limit = 2;
+    node_opts.config.allow_full_tool_results = true;
+    node_opts.config.preview_max_bytes = 64;
+    node_opts.config.node_label = "live-worker";
+    node_opts.config.policy_version = "node-policy-1";
+    node_opts.node_id = "node-live";
+    node_opts.auth_secret = raw_token;
+    node_opts.allowed_projects = {"proj-live"};
+    node_opts.project_paths["proj-live"] = platform::PathToUtf8(tmp.path / "repo");
+    const std::string long_padding(200, 'X');
+    node_opts.turn_executor = [secret_text, long_padding](const remote::TurnExecutionRequest& req)
+        -> std::expected<remote::TurnExecutionResult, std::string> {
+        remote::TurnExecutionResult out;
+        out.assistant_text = "live-reply:" + req.prompt;
+        remote::ExecutedToolOutput tool;
+        tool.tool_call_id = "tc-live-1";
+        tool.result_id = "res-live-1";
+        tool.persisted_event_id = "ev-live-1";
+        tool.text = "head-" + secret_text + "-" + long_padding;
+        tool.original_bytes = tool.text.size();
+        out.tool_outputs.push_back(std::move(tool));
+        return out;
+    };
+
+    auto node_res = remote::NodeRuntime::Create(std::move(node_opts));
+    REQUIRE(node_res.has_value());
+    auto node = std::move(*node_res);
+    REQUIRE(node->Recover(t0, secrets).has_value());
+
+    remote::HttpControlClient http_client(listen_url);
+    REQUIRE(node->ConnectAndRegister(http_client, t0).has_value());
+    REQUIRE(node->SendHeartbeat(http_client, t0).has_value());
+
+    // Authorize full tool result sync on node before opening a full session.
+    REQUIRE(facade->coordinator().SetNodeResultSyncPolicy(
+        "node-live", true, "node-policy-1").has_value());
+
+    // Start a turn via RPC; auto-opens session and queues session.open + turn.submit.
+    const auto turn_res = facade->HandleRemoteTurnStart(
+        nlohmann::json{
+            {"nodeId", "node-live"},
+            {"sessionId", "sess-live"},
+            {"projectId", "proj-live"},
+            {"resultSyncMode", "full"},
+            {"prompt", "inspect-gpu"},
+        },
+        err);
+    REQUIRE(err.code == 0);
+    CHECK(turn_res.at("sessionId") == "sess-live");
+    CHECK(turn_res.at("resultSyncMode") == "full");
+    CHECK(turn_res.contains("commandId"));
+    CHECK(turn_res.contains("turnId"));
+
+    // Reading the stream before the node flushes returns an empty page instead of failing.
+    const auto empty_stream = facade->HandleRemoteStreamRead(
+        nlohmann::json{{"nodeId", "node-live"}, {"sessionId", "sess-live"}}, err);
+    REQUIRE(err.code == 0);
+    CHECK(empty_stream.at("records").empty());
+
+    const auto sessions_res = facade->HandleRemoteSessionList(
+        nlohmann::json{{"nodeId", "node-live"}}, err);
+    REQUIRE(err.code == 0);
+    REQUIRE(sessions_res.at("sessions").size() == 1);
+    CHECK(sessions_res.at("sessions")[0].at("sessionId") == "sess-live");
+
+    // Node polls commands and flushes UI stream over live HTTP.
+    auto polled = node->PollAndProcessCommands(http_client, t0, secrets);
+    REQUIRE(polled.has_value());
+    CHECK(polled->receipts.size() == 2);
+    auto flushed = node->FlushUiStreams(http_client, t0);
+    REQUIRE(flushed.has_value());
+    CHECK(*flushed >= 3);
+
+    const auto stream_res = facade->HandleRemoteStreamRead(
+        nlohmann::json{{"nodeId", "node-live"}, {"sessionId", "sess-live"}}, err);
+    REQUIRE(err.code == 0);
+    bool saw_assistant_msg = false;
+    bool saw_preview_truncated = false;
+    for (const auto& rec : stream_res.at("records")) {
+        const std::string rtype = rec.value("recordType", "");
+        if (rtype == "assistant_message" &&
+            rec.at("payload").value("text", "") == "live-reply:inspect-gpu") {
+            saw_assistant_msg = true;
+        }
+        if (rtype == "tool_result_preview") {
+            CHECK(rec.dump().find(secret_text) == std::string::npos);
+            saw_preview_truncated = rec.at("payload").value("truncated", false);
+        }
+    }
+    CHECK(saw_assistant_msg);
+    CHECK(saw_preview_truncated);
+
+    // Minimal-material approval round-trip over HTTP.
+    const auto appr_policy = remote::ApprovalMaterialPolicy::DefaultConservative("approval-policy-1");
+    remote::ApprovalRequestInput appr_in;
+    appr_in.request_id = "req-live-1";
+    appr_in.session_id = "sess-live";
+    appr_in.tool_name = "run_shell";
+    appr_in.tool_class = remote::ToolApprovalClass::Command;
+    appr_in.raw_arguments_json = R"({"cmd":"echo ok","token":")" + secret_text + R"("})";
+    appr_in.created_at_ms = t0;
+    appr_in.summary_fields = {
+        {"executable", "/bin/echo"},
+        {"command_summary", "echo token=" + secret_text},
+        {"cwd", "/tmp"},
+        {"apiKey", "drop-me"},
+    };
+    REQUIRE(node->SubmitApprovalMaterial(
+        http_client, appr_policy, appr_in, secrets, t0).has_value());
+
+    const auto appr_list = facade->HandleRemoteApprovalList(
+        nlohmann::json{{"nodeId", "node-live"}}, err);
+    REQUIRE(err.code == 0);
+    REQUIRE(appr_list.at("approvals").size() == 1);
+    CHECK(appr_list.at("approvals")[0].at("resolved") == false);
+    CHECK(appr_list.dump().find(secret_text) == std::string::npos);
+    CHECK_FALSE(appr_list.at("approvals")[0].at("material").at("summaryFields").contains("apiKey"));
+
+    const auto appr_resp = facade->HandleRemoteApprovalRespond(
+        nlohmann::json{
+            {"nodeId", "node-live"},
+            {"requestId", "req-live-1"},
+            {"decision", "approve"},
+            {"decidedBy", "unit-tester"},
+        },
+        err);
+    REQUIRE(err.code == 0);
+    CHECK(appr_resp.at("ok") == true);
+    CHECK(appr_resp.at("decision") == "approve");
+
+    const auto appr_list_after = facade->HandleRemoteApprovalList(
+        nlohmann::json{{"nodeId", "node-live"}}, err);
+    REQUIRE(err.code == 0);
+    CHECK(appr_list_after.at("approvals").empty());
+
+    auto appr_poll = node->PollAndProcessCommands(http_client, t0, secrets);
+    REQUIRE(appr_poll.has_value());
+    CHECK(appr_poll->receipts.size() == 1);
+    CHECK(appr_poll->receipts[0].op_type == "approval.decision");
+
+    // Full tool result demand-fetch via requestIfMissing + waitMs with background pump.
+    std::atomic<bool> stop_pump{false};
+    std::thread pump([&]() {
+        while (!stop_pump.load(std::memory_order_acquire)) {
+            (void)node->PollAndProcessCommands(http_client, t0, secrets);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    });
+
+    const auto full_res = facade->HandleResultReadFull(
+        nlohmann::json{
+            {"nodeId", "node-live"},
+            {"sessionId", "sess-live"},
+            {"toolCallId", "tc-live-1"},
+            {"resultId", "res-live-1"},
+            {"requestIfMissing", true},
+            {"waitMs", 2000},
+        },
+        err);
+    stop_pump.store(true, std::memory_order_release);
+    pump.join();
+
+    REQUIRE(err.code == 0);
+    CHECK(full_res.at("mode") == "full");
+    CHECK(full_res.at("truncated") == false);
+    CHECK(full_res.at("redacted") == true);
+    const std::string full_text = full_res.at("text").get<std::string>();
+    CHECK(full_text.find(secret_text) == std::string::npos);
+    CHECK(full_text.find(long_padding) != std::string::npos);
+
+    // Check pushed events emitted over embedded HTTP server & approval response.
+    bool saw_node_status_asst = false;
+    bool saw_ui_event = false;
+    bool saw_appr_requested = false;
+    bool saw_appr_resolved = false;
+    bool saw_result_ready = false;
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        for (const auto& [m, p] : events) {
+            if (m == "assistant/node/status") saw_node_status_asst = true;
+            if (m == "remote/ui_event" && p.value("sessionId", "") == "sess-live") {
+                saw_ui_event = true;
+            }
+            if (m == "remote/approval_requested" && p.value("nodeId", "") == "node-live") {
+                saw_appr_requested = true;
+            }
+            if (m == "remote/approval_resolved" && p.value("nodeId", "") == "node-live") {
+                saw_appr_resolved = true;
+            }
+            if (m == "remote/result_ready" && p.value("resultId", "") == "res-live-1") {
+                saw_result_ready = true;
+            }
+        }
+    }
+    CHECK(saw_node_status_asst);
+    CHECK(saw_ui_event);
+    CHECK(saw_appr_requested);
+    CHECK(saw_appr_resolved);
+    CHECK(saw_result_ready);
+
+    facade->StopControlHttpServer();
+    CHECK(facade->control_listen_url().empty());
+    CHECK(facade->actual_control_port() == 0);
 }

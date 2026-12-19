@@ -694,6 +694,7 @@ std::expected<std::string, NodeRuntimeError> NodeRuntime::ExecuteCommandPayload(
             return std::string(ApprovalPolicyErrorCode(verified.error()));
         }
         ait->second.resolved = true;
+        ait->second.reply = *reply;
         if (const auto lit = ui_ledgers_.find(reply->session_id); lit != ui_ledgers_.end()) {
             (void)lit->second.Append(
                 UiStreamAppendInput{
@@ -792,7 +793,7 @@ std::expected<ApprovalDecisionMaterial, NodeRuntimeError> NodeRuntime::SubmitApp
     if (!material) {
         return std::unexpected(NodeRuntimeError::ApprovalPolicyFailed);
     }
-    approvals_[material->request_id] = LocalApprovalRecord{*material, false};
+    approvals_[material->request_id] = LocalApprovalRecord{*material, false, std::nullopt};
     if (const auto lit = ui_ledgers_.find(material->session_id); lit != ui_ledgers_.end()) {
         auto appended = lit->second.Append(
             UiStreamAppendInput{
@@ -934,6 +935,14 @@ std::optional<CommandReceipt> NodeRuntime::GetOutboxCommand(std::string_view com
     return outbox_->Get(command_id);
 }
 
+std::optional<ApprovalReply> NodeRuntime::GetApprovalDecision(std::string_view request_id) const {
+    const auto it = approvals_.find(request_id);
+    if (it == approvals_.end()) {
+        return std::nullopt;
+    }
+    return it->second.reply;
+}
+
 void NodeRuntime::RefreshReadiness(std::int64_t now_ms, std::string_view reason_override) {
     const auto active = static_cast<std::uint32_t>(CountActiveSessionsLocked());
     const auto limit = static_cast<std::uint32_t>(options_.config.worker_concurrency_limit);
@@ -1003,10 +1012,14 @@ std::expected<void, NodeRuntimeError> NodeRuntime::SaveStateLocked() const {
     nlohmann::json approvals_arr = nlohmann::json::array();
     for (const auto& [k, a] : approvals_) {
         (void)k;
-        approvals_arr.push_back({
+        nlohmann::json entry{
             {"material", a.material.ToJson()},
             {"resolved", a.resolved},
-        });
+        };
+        if (a.reply.has_value()) {
+            entry["reply"] = ApprovalReplyToJson(*a.reply);
+        }
+        approvals_arr.push_back(std::move(entry));
     }
 
     nlohmann::json results_arr = nlohmann::json::array();
@@ -1119,8 +1132,16 @@ std::expected<void, NodeRuntimeError> NodeRuntime::LoadStateLocked(
             if (!m) {
                 return std::unexpected(NodeRuntimeError::ApprovalPolicyFailed);
             }
+            std::optional<ApprovalReply> reply;
+            if (j.contains("reply") && !j["reply"].is_null()) {
+                auto parsed_reply = ParseApprovalReplyJson(j["reply"]);
+                if (!parsed_reply) {
+                    return std::unexpected(NodeRuntimeError::ApprovalPolicyFailed);
+                }
+                reply = std::move(*parsed_reply);
+            }
             approvals_[m->request_id] = LocalApprovalRecord{
-                std::move(*m), j.value("resolved", false)};
+                std::move(*m), j.value("resolved", false), std::move(reply)};
         }
     }
 

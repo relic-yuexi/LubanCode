@@ -1662,6 +1662,7 @@ add_library(lubancode_app STATIC
   # 配对控制命令转发)与 gateway 服务安装只读投影。
   src/app/assistant_channels.cpp
   # 分布式 Control/Node CLI 子命令入口与助理远端 RPC 门面(PR #234)。
+  src/app/node_turn_executor.cpp
   src/app/remote_command.cpp
   src/app/assistant_remote_facade.cpp
   src/app/commands/prompt_commands.cpp

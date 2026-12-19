@@ -114,6 +114,16 @@
   let uiSeq = 0;
   let taskRefreshTimer = null;
   let connDetailText = '等待连接';
+  let remoteNodeSessions = {}; // nodeId -> { sessionId, projectId, projectPath, resultSyncMode, activeTurnId, streamState, historyGapShown }
+  let remoteApprovals = []; // [{ nodeId, material, recordedAtMs, resolved, decision }]
+  let remoteStreamPollTimer = null;
+  let remoteApprovalPollTimer = null;
+  let remoteStreamPollInFlight = false;
+  let remoteApprovalPollInFlight = false;
+  let remoteActivePollNodeId = '';
+  let remoteToolCardMap = {}; // key -> remote tool card record
+  let remoteApprovalCardMap = new Map(); // nodeId|requestId -> { li, entry }
+  let remoteFullWaiters = new Map(); // nodeId|sessionId|toolCallId|resultId -> trigger fn
 
   // ---- UI 偏好:仅存主题与侧栏折叠状态(不存任何业务账或凭据) ----
   function safeStorageGet(key) {
@@ -463,6 +473,8 @@
     itemRows = new Map();
     historyToolCards = new Map();
     streamApprovalCards = new Map();
+    remoteToolCardMap = {};
+    remoteApprovalCardMap = new Map();
     dirtyMarkdownRows.clear();
   }
 
@@ -1382,10 +1394,10 @@
       externalNodes = (reply.result && reply.result.replace === true)
         ? core.mergeNodeList([], incoming)
         : core.mergeNodeList(externalNodes, incoming);
-      if (externalNodes.length > 0 && !externalNodes.some(function (n) {
+      if (selectedNodeId !== 'local' && !externalNodes.some(function (n) {
         return String(n.nodeId || n.node_id || n.id || '') === selectedNodeId;
       })) {
-        selectedNodeId = String(externalNodes[0].nodeId || externalNodes[0].node_id || externalNodes[0].id || 'local');
+        selectedNodeId = 'local';
       }
       updateNodeHealthUI();
     }).catch(function () { /* 节点列表失败不掀主界面 */ });
@@ -1559,6 +1571,808 @@
     }
   }
 
+  // ---- 远端节点会话、流合并、工具全文拉取与远端审批 ----
+  function getRemoteNodeSession(nodeId) {
+    const id = String(nodeId || '').trim();
+    if (!id || id === 'local') return null;
+    if (!remoteNodeSessions[id]) {
+      remoteNodeSessions[id] = {
+        sessionId: '',
+        projectId: '',
+        projectPath: '',
+        resultSyncMode: 'preview',
+        activeTurnId: '',
+        streamState: core.createRemoteStreamState(),
+        historyGapShown: false,
+      };
+    }
+    return remoteNodeSessions[id];
+  }
+
+  function findRemoteNode(nodeId) {
+    const id = String(nodeId || '').trim();
+    for (let i = 0; i < externalNodes.length; ++i) {
+      const normalized = core.normalizeNodeEntry(externalNodes[i], 0);
+      if (normalized.nodeId === id) {
+        return normalized;
+      }
+    }
+    return null;
+  }
+
+  function effectiveRemoteResultSyncMode(nodeId) {
+    const node = findRemoteNode(nodeId);
+    const rs = getRemoteNodeSession(nodeId);
+    if (rs && rs.resultSyncMode === 'full' && node && node.allowFullToolResults === true) {
+      return 'full';
+    }
+    return 'preview';
+  }
+
+  function makeRemoteToolKey(nodeId, sessionId, toolCallId, resultId, fallback) {
+    if (toolCallId || resultId) {
+      return [nodeId || '', sessionId || '', toolCallId || '', resultId || ''].join('|');
+    }
+    return [nodeId || '', sessionId || '', fallback || ''].join('|');
+  }
+
+  function makeRemoteApprovalKey(nodeId, requestId) {
+    return String(nodeId || '') + '|' + String(requestId || '');
+  }
+
+  function countPendingRemoteApprovals() {
+    let n = 0;
+    for (let i = 0; i < remoteApprovals.length; ++i) {
+      if (!remoteApprovals[i].resolved) ++n;
+    }
+    return n;
+  }
+
+  function stopRemotePollers() {
+    if (remoteStreamPollTimer) {
+      clearInterval(remoteStreamPollTimer);
+      remoteStreamPollTimer = null;
+    }
+    if (remoteApprovalPollTimer) {
+      clearInterval(remoteApprovalPollTimer);
+      remoteApprovalPollTimer = null;
+    }
+    remoteActivePollNodeId = '';
+  }
+
+  function pollRemoteStreamOnce(nodeId) {
+    if (!channel || !hasCapabilityMethod('remote/stream/read') || remoteStreamPollInFlight) return;
+    const rs = getRemoteNodeSession(nodeId);
+    if (!rs || !rs.sessionId) return;
+    remoteStreamPollInFlight = true;
+    const req = {
+      nodeId: nodeId,
+      sessionId: rs.sessionId,
+      afterUiSeq: rs.streamState.lastUiSeq,
+      maxRecords: 100,
+    };
+    if (rs.streamState.uiStreamId) req.uiStreamId = rs.streamState.uiStreamId;
+    channel.request('remote/stream/read', req).then(function (reply) {
+      if (reply && !reply.error && reply.result) {
+        applyRemoteStreamBatch(Object.assign({ nodeId: nodeId, sessionId: rs.sessionId }, reply.result));
+      }
+    }).catch(function () { /* 轮询失败留待下拍重试 */ }).finally(function () {
+      remoteStreamPollInFlight = false;
+    });
+  }
+
+  function pollRemoteApprovalsOnce(nodeId) {
+    if (!channel || !hasCapabilityMethod('remote/approval/list') || remoteApprovalPollInFlight) return;
+    remoteApprovalPollInFlight = true;
+    const req = (nodeId && nodeId !== 'local') ? { nodeId: nodeId } : {};
+    channel.request('remote/approval/list', req).then(function (reply) {
+      if (reply && !reply.error && reply.result && Array.isArray(reply.result.approvals)) {
+        syncRemoteApprovalsList(reply.result.approvals);
+      }
+    }).catch(function () { /* 轮询失败留待下拍重试 */ }).finally(function () {
+      remoteApprovalPollInFlight = false;
+    });
+  }
+
+  function startRemotePollers(nodeId) {
+    if (!nodeId || nodeId === 'local') return;
+    stopRemotePollers();
+    remoteActivePollNodeId = nodeId;
+    pollRemoteStreamOnce(nodeId);
+    pollRemoteApprovalsOnce(nodeId);
+    remoteStreamPollTimer = setInterval(function () {
+      const rs = getRemoteNodeSession(nodeId);
+      if (!channel || !rs || !rs.sessionId || !rs.activeTurnId) {
+        stopRemotePollers();
+        return;
+      }
+      pollRemoteStreamOnce(nodeId);
+    }, 250);
+    remoteApprovalPollTimer = setInterval(function () {
+      const rs = getRemoteNodeSession(nodeId);
+      if (!channel || !rs || !rs.activeTurnId) {
+        if (remoteApprovalPollTimer) {
+          clearInterval(remoteApprovalPollTimer);
+          remoteApprovalPollTimer = null;
+        }
+        return;
+      }
+      pollRemoteApprovalsOnce(nodeId);
+    }, 250);
+  }
+
+  function renderOrUpdateRemoteToolCard(nodeId, sessionId, rec) {
+    welcome.hidden = true;
+    const p = (rec && rec.payload && typeof rec.payload === 'object') ? rec.payload : {};
+    const toolCallId = String(p.toolCallId || p.tool_call_id || '');
+    const resultId = String(p.resultId || p.result_id || '');
+    const operationId = String(p.operationId || p.operation_id || '');
+    const turnId = String(p.turnId || p.turn_id || '');
+    const persistedEventId = String(p.persistedEventId || p.persisted_event_id || '');
+    const effectiveSessionId = String(p.sessionId || p.session_id || sessionId || '');
+    const key = makeRemoteToolKey(
+      nodeId,
+      effectiveSessionId,
+      toolCallId,
+      resultId,
+      String(rec.uiStreamId || '') + ':' + String(rec.uiSeq || 0)
+    );
+
+    let entry = remoteToolCardMap[key];
+    if (!entry) {
+      const li = document.createElement('li');
+      li.className = 'msg';
+      const card = document.createElement('div');
+      card.className = 'tool-card';
+      card.dataset.remoteToolKey = key;
+
+      const head = document.createElement('div');
+      head.className = 'tool-card-head';
+      const nameEl = document.createElement('span');
+      nameEl.className = 'tool-card-name';
+      const remoteBadge = document.createElement('span');
+      remoteBadge.className = 'remote-node-badge';
+      remoteBadge.textContent = '远端 · ' + nodeId;
+      const flagsWrap = document.createElement('span');
+      flagsWrap.className = 'tool-card-meta';
+      head.appendChild(nameEl);
+      head.appendChild(remoteBadge);
+      head.appendChild(flagsWrap);
+
+      const bodyWrap = document.createElement('div');
+      card.appendChild(head);
+      card.appendChild(bodyWrap);
+      li.appendChild(card);
+
+      entry = {
+        key: key,
+        nodeId: nodeId,
+        sessionId: effectiveSessionId,
+        toolCallId: toolCallId,
+        resultId: resultId,
+        operationId: operationId,
+        turnId: turnId,
+        persistedEventId: persistedEventId,
+        toolName: String(p.toolName || p.tool_name || p.tool || toolCallId || '远端工具'),
+        previewText: '',
+        status: String(p.status || ''),
+        truncated: Boolean(p.truncated),
+        redacted: Boolean(p.redacted),
+        showingFull: false,
+        fullText: null,
+        fullRedacted: false,
+        loading: false,
+        notice: '',
+        li: li,
+        nameEl: nameEl,
+        flagsWrap: flagsWrap,
+        bodyWrap: bodyWrap,
+        render: null,
+        requestFull: null,
+      };
+      remoteToolCardMap[key] = entry;
+      transcript.appendChild(li);
+    }
+
+    if (p.toolName || p.tool_name || p.tool) {
+      entry.toolName = String(p.toolName || p.tool_name || p.tool);
+    }
+    if (effectiveSessionId) entry.sessionId = effectiveSessionId;
+    if (toolCallId) entry.toolCallId = toolCallId;
+    if (resultId) entry.resultId = resultId;
+    if (operationId) entry.operationId = operationId;
+    if (turnId) entry.turnId = turnId;
+    if (persistedEventId) entry.persistedEventId = persistedEventId;
+    if (typeof p.text === 'string') entry.previewText = p.text;
+    else if (typeof p.preview === 'string') entry.previewText = p.preview;
+    if (p.status !== undefined) entry.status = String(p.status || '');
+    if (typeof p.truncated === 'boolean') entry.truncated = p.truncated;
+    if (typeof p.redacted === 'boolean') entry.redacted = p.redacted;
+
+    const waiterKey = [entry.nodeId, entry.sessionId, entry.toolCallId, entry.resultId].join('|');
+
+    entry.requestFull = function (forceRead) {
+      if (!forceRead && entry.fullText !== null) {
+        entry.showingFull = true;
+        entry.notice = '';
+        entry.render();
+        return;
+      }
+      if (!channel || !hasCapabilityMethod('result/read_full')) {
+        entry.notice = '当前服务未开启 result/read_full，继续显示 preview';
+        entry.render();
+        return;
+      }
+      entry.loading = true;
+      entry.notice = '';
+      entry.render();
+      const reqPayload = {
+        nodeId: entry.nodeId,
+        sessionId: entry.sessionId,
+        toolCallId: entry.toolCallId,
+        resultId: entry.resultId,
+        requestIfMissing: true,
+        waitMs: 3000,
+      };
+      if (entry.operationId) reqPayload.operationId = entry.operationId;
+      if (entry.turnId) reqPayload.turnId = entry.turnId;
+      if (entry.persistedEventId) reqPayload.persistedEventId = entry.persistedEventId;
+
+      channel.request('result/read_full', reqPayload).then(function (reply) {
+        entry.loading = false;
+        const normalized = core.normalizeToolResultPayload(
+          reply && reply.error ? reply : (reply && reply.result)
+        );
+        if (normalized.fullDisabled) {
+          remoteFullWaiters.delete(waiterKey);
+          entry.showingFull = false;
+          entry.notice = '节点或当前会话未开启全文同步 (full_result_sync_disabled)，继续显示 preview';
+        } else if (reply && reply.result && reply.result.status === 'pending') {
+          entry.showingFull = false;
+          const cmdLabel = reply.result.commandId ? (' (' + reply.result.commandId + ')') : '';
+          entry.notice = '正在向远端节点请求完整结果' + cmdLabel + '，等待回传…';
+          remoteFullWaiters.set(waiterKey, function () {
+            entry.requestFull(true);
+          });
+        } else if (reply && reply.result && Array.isArray(reply.result.chunks)) {
+          remoteFullWaiters.delete(waiterKey);
+          const assembled = core.assembleResultChunks(reply.result.chunks);
+          if (!assembled.ok) {
+            entry.showingFull = false;
+            entry.notice = '分块校验失败 (' + assembled.error + ')，继续显示 preview';
+          } else {
+            entry.fullText = assembled.text;
+            entry.fullRedacted = Boolean(assembled.redacted);
+            entry.showingFull = true;
+            entry.notice = '';
+          }
+        } else if (normalized.errorCode) {
+          remoteFullWaiters.delete(waiterKey);
+          entry.showingFull = false;
+          entry.notice = '读取完整结果失败 (' + normalized.errorCode + ')，继续显示 preview';
+        } else if (normalized.mode === 'full') {
+          remoteFullWaiters.delete(waiterKey);
+          entry.fullText = normalized.text;
+          entry.fullRedacted = Boolean(normalized.redacted);
+          entry.showingFull = true;
+          entry.notice = '';
+        } else {
+          remoteFullWaiters.delete(waiterKey);
+          entry.showingFull = false;
+          entry.notice = '服务端未返回 full 模式结果，继续显示 preview';
+        }
+        entry.render();
+      }).catch(function () {
+        entry.loading = false;
+        entry.showingFull = false;
+        entry.notice = '读取完整结果请求失败，继续显示 preview';
+        entry.render();
+      });
+    };
+
+    entry.render = function () {
+      entry.nameEl.textContent = entry.toolName;
+      entry.flagsWrap.textContent = '';
+
+      const activeRedacted = entry.showingFull ? (entry.fullRedacted || entry.redacted) : entry.redacted;
+      if (activeRedacted) {
+        const redBadge = document.createElement('span');
+        redBadge.className = 'tool-flag-badge';
+        redBadge.textContent = '已脱敏';
+        entry.flagsWrap.appendChild(redBadge);
+      }
+      if (!entry.showingFull && entry.truncated) {
+        const truncBadge = document.createElement('span');
+        truncBadge.className = 'tool-flag-badge';
+        truncBadge.textContent = '已截断';
+        entry.flagsWrap.appendChild(truncBadge);
+      }
+
+      entry.bodyWrap.textContent = '';
+      const sec = document.createElement('div');
+      sec.className = 'tool-card-section';
+      const headLabel = document.createElement('div');
+      headLabel.className = 'tool-section-label';
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = entry.showingFull ? '完整结果' : '结果预览';
+      headLabel.appendChild(titleSpan);
+
+      const actionWrap = document.createElement('span');
+      actionWrap.className = 'tool-section-actions';
+      const modeBadge = document.createElement('span');
+      modeBadge.className = 'tool-mode-badge ' + (entry.showingFull ? 'full' : 'preview');
+      modeBadge.textContent = entry.showingFull ? 'full' : 'preview';
+      actionWrap.appendChild(modeBadge);
+
+      if (entry.toolCallId && entry.resultId) {
+        const fullBtn = document.createElement('button');
+        fullBtn.type = 'button';
+        fullBtn.className = 'tool-toggle-btn tool-full-btn';
+        fullBtn.disabled = entry.loading;
+        fullBtn.textContent = entry.loading
+          ? '读取中…'
+          : (entry.showingFull ? '切回 preview' : '查看完整结果');
+        fullBtn.addEventListener('click', function () {
+          if (entry.showingFull) {
+            entry.showingFull = false;
+            entry.render();
+          } else {
+            entry.requestFull(false);
+          }
+        });
+        actionWrap.appendChild(fullBtn);
+      }
+
+      headLabel.appendChild(actionWrap);
+      sec.appendChild(headLabel);
+
+      const pre = document.createElement('pre');
+      pre.className = 'tool-pre';
+      if (entry.showingFull && entry.fullText !== null) {
+        pre.textContent = entry.fullText;
+      } else if (entry.previewText) {
+        pre.textContent = entry.previewText;
+      } else if (entry.status === 'metadata_only') {
+        pre.textContent = '(二进制或仅元数据结果)';
+      } else if (entry.status === 'capture_incomplete') {
+        pre.textContent = '(本地捕获不完整，未发布预览正文)';
+      } else {
+        pre.textContent = '';
+      }
+      sec.appendChild(pre);
+
+      if (entry.notice) {
+        const noticeEl = document.createElement('div');
+        noticeEl.className = 'tool-result-notice';
+        noticeEl.textContent = entry.notice;
+        sec.appendChild(noticeEl);
+      }
+      entry.bodyWrap.appendChild(sec);
+    };
+
+    entry.render();
+    scrollToBottom(false);
+  }
+
+  function handleRemoteResultReady(params) {
+    if (!params) return;
+    const key = [
+      String(params.nodeId || ''),
+      String(params.sessionId || ''),
+      String(params.toolCallId || ''),
+      String(params.resultId || ''),
+    ].join('|');
+    const waiter = remoteFullWaiters.get(key);
+    if (waiter) {
+      remoteFullWaiters.delete(key);
+      waiter();
+    }
+  }
+
+  function applyRemoteStreamBatch(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    const nodeId = String(payload.nodeId || payload.node_id || selectedNodeId || '');
+    if (!nodeId || nodeId === 'local') return;
+    const rs = getRemoteNodeSession(nodeId);
+    if (!rs) return;
+    if (payload.sessionId && !rs.sessionId) {
+      rs.sessionId = String(payload.sessionId);
+    }
+
+    const ingested = core.ingestRemoteStreamBatch(rs.streamState, payload);
+    rs.streamState = ingested.state;
+
+    if (rs.streamState.historyGap && !rs.historyGapShown) {
+      rs.historyGapShown = true;
+      appendBubble('tool', '远端流 · ' + nodeId, '较早的远端流事件已被裁剪 (historyGap)，当前显示保留范围内的记录。');
+    }
+
+    for (let i = 0; i < ingested.added.length; ++i) {
+      const rec = ingested.added[i];
+      const kind = rec.kind;
+      const p = (rec.payload && typeof rec.payload === 'object') ? rec.payload : {};
+      const recSessionId = rec.sessionId || rs.sessionId || '';
+
+      if (kind === 'tool_result_preview') {
+        renderOrUpdateRemoteToolCard(nodeId, recSessionId, rec);
+      } else if (kind === 'assistant_message') {
+        const text = String(p.text || p.content || '');
+        appendBubble('assistant', '远端 · ' + nodeId, text);
+        const msgTurnId = String(p.turnId || p.turn_id || '');
+        const isTurnDone = p.streaming !== true && p.partial !== true && (
+          p.status === 'completed' ||
+          p.status === 'done' ||
+          p.turnCompleted === true ||
+          (msgTurnId && rs.activeTurnId && msgTurnId === rs.activeTurnId) ||
+          (!msgTurnId && rs.activeTurnId && p.status === undefined)
+        );
+        if (isTurnDone) {
+          rs.activeTurnId = '';
+          if (selectedNodeId === nodeId || remoteActivePollNodeId === nodeId) {
+            setTurnRunning(false, '');
+            stopRemotePollers();
+          }
+        }
+      } else if (kind === 'session_status') {
+        const st = String(p.status || p.state || '').toLowerCase();
+        if (st === 'cancelled' || st === 'canceled') {
+          rs.activeTurnId = '';
+          appendBubble('tool', '远端 · ' + nodeId, '远端回合已取消');
+          if (selectedNodeId === nodeId || remoteActivePollNodeId === nodeId) {
+            setTurnRunning(false, 'cancelled');
+            stopRemotePollers();
+          }
+        } else if (st === 'completed' || st === 'failed') {
+          rs.activeTurnId = '';
+          if (selectedNodeId === nodeId || remoteActivePollNodeId === nodeId) {
+            setTurnRunning(false, st);
+            stopRemotePollers();
+          }
+        }
+      } else if (kind === 'approval_decision') {
+        markRemoteApprovalResolved({
+          nodeId: nodeId,
+          requestId: String(p.requestId || p.request_id || ''),
+          sessionId: String(p.sessionId || p.session_id || recSessionId),
+          decision: String(p.decision || p.outcome || ''),
+        });
+      } else if (kind === 'error') {
+        appendBubble('error', '远端错误 · ' + nodeId, String(p.message || p.error || p.code || '未知远端错误'));
+        if (rs.activeTurnId && (p.fatal === true || (p.turnId && String(p.turnId) === rs.activeTurnId))) {
+          rs.activeTurnId = '';
+          if (selectedNodeId === nodeId || remoteActivePollNodeId === nodeId) {
+            setTurnRunning(false, 'failed');
+            stopRemotePollers();
+          }
+        }
+      }
+    }
+  }
+
+  function buildRemoteApprovalCard(entry, options) {
+    const opts = options || {};
+    const nowMs = Date.now();
+    const material = core.normalizeApprovalMaterial(entry.material || {});
+    const isExpired = material.isExpired(nowMs);
+    const resolved = Boolean(entry.resolved);
+    const blockApproveForBlind = material.hasMaterial && material.blindApproval && !material.requiresLocalFallback;
+    const cannotApprove = material.requiresLocalFallback || isExpired || blockApproveForBlind;
+    const summaryKeys = Object.keys(material.summaryFields);
+
+    const card = document.createElement(opts.asListItem ? 'li' : 'div');
+    card.className = 'approval-card risk-medium' + (resolved ? ' resolved' : '');
+    card.dataset.remoteNodeId = entry.nodeId || '';
+    card.dataset.requestId = material.requestId || '';
+
+    const head = document.createElement('div');
+    head.className = 'approval-card-head';
+    const tool = document.createElement('span');
+    tool.className = 'approval-tool';
+    tool.textContent = material.toolName;
+    head.appendChild(tool);
+
+    const remoteBadge = document.createElement('span');
+    remoteBadge.className = 'remote-node-badge';
+    remoteBadge.textContent = '远端审批 · ' + (entry.nodeId || '-');
+    head.appendChild(remoteBadge);
+
+    if (material.toolClass && material.toolClass !== 'unknown') {
+      const clsBadge = document.createElement('span');
+      clsBadge.className = 'tool-class-badge';
+      clsBadge.textContent = material.toolClass;
+      head.appendChild(clsBadge);
+    }
+
+    if (material.requiresLocalFallback) {
+      const fb = document.createElement('span');
+      fb.className = 'fallback-badge';
+      fb.textContent = 'requires_local_fallback';
+      head.appendChild(fb);
+    }
+
+    if (resolved) {
+      const dec = String(entry.decision || '');
+      const outcomeEl = document.createElement('span');
+      const isApprove = dec === 'approve' || dec === 'accepted';
+      outcomeEl.className = 'approval-outcome ' + (isApprove ? 'accepted' : 'declined');
+      outcomeEl.textContent = isApprove ? '已批准' : ((dec === 'deny' || dec === 'declined') ? '已拒绝' : (dec || '已收口'));
+      head.appendChild(outcomeEl);
+    } else if (isExpired) {
+      const expChip = document.createElement('span');
+      expChip.className = 'status-pill failed';
+      expChip.textContent = '已过期';
+      head.appendChild(expChip);
+    } else {
+      const waitChip = document.createElement('span');
+      waitChip.className = 'status-pill warn';
+      waitChip.textContent = '等待审批';
+      head.appendChild(waitChip);
+    }
+    card.appendChild(head);
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'approval-meta-row';
+    if (material.argumentsSha256Prefix) {
+      const digestWrap = document.createElement('span');
+      const digestCode = document.createElement('code');
+      digestCode.textContent = material.argumentsSha256Prefix;
+      if (material.argumentsSha256) digestCode.title = material.argumentsSha256;
+      digestWrap.appendChild(digestCode);
+      metaRow.appendChild(digestWrap);
+    }
+    if (material.policyVersion) {
+      const policyWrap = document.createElement('span');
+      policyWrap.textContent = 'policy ';
+      const policyCode = document.createElement('code');
+      policyCode.textContent = material.policyVersion;
+      policyWrap.appendChild(policyCode);
+      metaRow.appendChild(policyWrap);
+    }
+    if (material.expiresAtMs > 0 && !resolved) {
+      const exp = document.createElement('span');
+      exp.className = 'approval-expiry';
+      exp.dataset.expiresAtMs = String(material.expiresAtMs);
+      if (isExpired) {
+        exp.textContent = '已过期';
+        exp.classList.add('expired', 'urgent');
+      } else {
+        const secLeft = Math.max(0, Math.ceil((material.expiresAtMs - nowMs) / 1000));
+        exp.textContent = '剩余 ' + secLeft + ' 秒';
+        if (secLeft <= 10) exp.classList.add('urgent');
+      }
+      metaRow.appendChild(exp);
+    }
+    if (metaRow.childNodes.length > 0) card.appendChild(metaRow);
+
+    if (summaryKeys.length > 0) {
+      const dl = document.createElement('dl');
+      dl.className = 'approval-material-fields';
+      for (let i = 0; i < summaryKeys.length; ++i) {
+        const k = summaryKeys[i];
+        const dt = document.createElement('dt');
+        dt.textContent = k;
+        const dd = document.createElement('dd');
+        dd.textContent = material.summaryFields[k];
+        dl.appendChild(dt);
+        dl.appendChild(dd);
+      }
+      card.appendChild(dl);
+    }
+
+    if (material.requiresLocalFallback) {
+      const fbBanner = document.createElement('div');
+      fbBanner.className = 'approval-fallback-banner';
+      fbBanner.textContent = '需在执行节点本地审批 (requires_local_fallback)' +
+        (material.fallbackReason ? ' · ' + material.fallbackReason : '');
+      card.appendChild(fbBanner);
+    } else if (blockApproveForBlind) {
+      const blindBanner = document.createElement('div');
+      blindBanner.className = 'approval-blind-banner';
+      blindBanner.textContent = '缺少必要审批摘要 (summaryFields 为空)，已禁用远程批准以防盲批。';
+      card.appendChild(blindBanner);
+    }
+
+    if (!resolved) {
+      const noticeEl = document.createElement('div');
+      noticeEl.className = 'tool-result-notice';
+      noticeEl.hidden = true;
+      card.appendChild(noticeEl);
+
+      const ops = document.createElement('div');
+      ops.className = 'approval-actions';
+      let approveBtn = null;
+      if (!material.requiresLocalFallback) {
+        approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'primary';
+        approveBtn.dataset.approvalAccept = '1';
+        approveBtn.textContent = isExpired ? '已过期' : '批准';
+        approveBtn.disabled = cannotApprove;
+      }
+      const denyBtn = document.createElement('button');
+      denyBtn.type = 'button';
+      denyBtn.className = 'danger-btn';
+      denyBtn.textContent = '拒绝';
+
+      const submitRemoteDecision = function (decision) {
+        if (!channel || !hasCapabilityMethod('remote/approval/respond')) {
+          noticeEl.textContent = '当前服务未开启 remote/approval/respond';
+          noticeEl.hidden = false;
+          return;
+        }
+        if (decision === 'approve' && (material.requiresLocalFallback || blockApproveForBlind || material.isExpired(Date.now()))) {
+          if (approveBtn) {
+            approveBtn.disabled = true;
+            if (material.isExpired(Date.now())) approveBtn.textContent = '已过期';
+          }
+          return;
+        }
+        let req;
+        try {
+          req = core.buildRemoteApprovalRespondRequest({
+            nodeId: entry.nodeId,
+            requestId: material.requestId,
+            sessionId: material.sessionId,
+            decision: decision,
+            argumentsSha256: material.argumentsSha256,
+            decidedBy: 'assistant-web',
+          });
+        } catch (err) {
+          noticeEl.textContent = String((err && err.message) || err);
+          noticeEl.hidden = false;
+          return;
+        }
+        if (approveBtn) approveBtn.disabled = true;
+        denyBtn.disabled = true;
+        noticeEl.hidden = true;
+        channel.request('remote/approval/respond', req).then(function (reply) {
+          if (!reply || reply.error || (reply.result && reply.result.ok === false)) {
+            const errMsg = (reply && reply.error && (reply.error.message || (reply.error.data && reply.error.data.code))) || '远端审批提交失败';
+            noticeEl.textContent = String(errMsg);
+            noticeEl.hidden = false;
+            if (approveBtn) {
+              const expNow = material.isExpired(Date.now());
+              approveBtn.disabled = Boolean(cannotApprove || expNow);
+              if (expNow) approveBtn.textContent = '已过期';
+            }
+            denyBtn.disabled = false;
+            return;
+          }
+          markRemoteApprovalResolved({
+            nodeId: entry.nodeId,
+            requestId: material.requestId,
+            sessionId: material.sessionId,
+            decision: (reply.result && reply.result.decision) || decision,
+          });
+        }).catch(function () {
+          noticeEl.textContent = '远端审批请求出错';
+          noticeEl.hidden = false;
+          if (approveBtn) approveBtn.disabled = Boolean(cannotApprove || material.isExpired(Date.now()));
+          denyBtn.disabled = false;
+        });
+      };
+
+      if (approveBtn) {
+        approveBtn.addEventListener('click', function () { submitRemoteDecision('approve'); });
+        ops.appendChild(approveBtn);
+      }
+      denyBtn.addEventListener('click', function () { submitRemoteDecision('deny'); });
+      ops.appendChild(denyBtn);
+      card.appendChild(ops);
+    }
+
+    return card;
+  }
+
+  function renderRemoteApprovalInTranscript(entry) {
+    const material = entry && entry.material ? entry.material : {};
+    const requestId = String(material.requestId || material.request_id || '');
+    if (!entry || !entry.nodeId || !requestId) return;
+    const key = makeRemoteApprovalKey(entry.nodeId, requestId);
+    const existingDom = remoteApprovalCardMap.get(key);
+    if (existingDom) {
+      existingDom.entry = entry;
+      existingDom.li.textContent = '';
+      existingDom.li.appendChild(buildRemoteApprovalCard(entry, { asListItem: false }));
+      return;
+    }
+    if (entry.resolved) return;
+    welcome.hidden = true;
+    const li = document.createElement('li');
+    li.className = 'msg';
+    li.appendChild(buildRemoteApprovalCard(entry, { asListItem: false }));
+    transcript.appendChild(li);
+    remoteApprovalCardMap.set(key, { li: li, entry: entry });
+    scrollToBottom(true);
+  }
+
+  function upsertRemoteApproval(rawEntry) {
+    if (!rawEntry || typeof rawEntry !== 'object') return;
+    const nodeId = String(rawEntry.nodeId || '');
+    const material = (rawEntry.material && typeof rawEntry.material === 'object') ? rawEntry.material : {};
+    const requestId = String(material.requestId || material.request_id || '');
+    if (!nodeId || !requestId) return;
+    const key = makeRemoteApprovalKey(nodeId, requestId);
+
+    let entry = null;
+    for (let i = 0; i < remoteApprovals.length; ++i) {
+      const cur = remoteApprovals[i];
+      const curReqId = String((cur.material && (cur.material.requestId || cur.material.request_id)) || '');
+      if (makeRemoteApprovalKey(cur.nodeId, curReqId) === key) {
+        entry = cur;
+        break;
+      }
+    }
+    if (entry) {
+      entry.material = Object.assign({}, entry.material, material);
+      if (rawEntry.recordedAtMs) entry.recordedAtMs = rawEntry.recordedAtMs;
+      if (rawEntry.resolved === true) {
+        entry.resolved = true;
+        if (rawEntry.decision) entry.decision = String(rawEntry.decision);
+      }
+    } else {
+      entry = {
+        nodeId: nodeId,
+        material: material,
+        recordedAtMs: rawEntry.recordedAtMs || Date.now(),
+        resolved: Boolean(rawEntry.resolved),
+        decision: String(rawEntry.decision || ''),
+      };
+      remoteApprovals.unshift(entry);
+      if (remoteApprovals.length > 50) remoteApprovals.length = 50;
+    }
+
+    renderRemoteApprovalInTranscript(entry);
+    renderApprovals();
+    updateNodeHealthUI();
+  }
+
+  function markRemoteApprovalResolved(params) {
+    if (!params) return;
+    const nodeId = String(params.nodeId || '');
+    const requestId = String(params.requestId || params.request_id || '');
+    if (!requestId) return;
+    const decision = String(params.decision || '');
+
+    let matched = null;
+    for (let i = 0; i < remoteApprovals.length; ++i) {
+      const cur = remoteApprovals[i];
+      const curReqId = String((cur.material && (cur.material.requestId || cur.material.request_id)) || '');
+      if (curReqId === requestId && (!nodeId || cur.nodeId === nodeId)) {
+        cur.resolved = true;
+        if (decision) cur.decision = decision;
+        matched = cur;
+        break;
+      }
+    }
+    if (!matched && nodeId) {
+      matched = {
+        nodeId: nodeId,
+        material: {
+          requestId: requestId,
+          sessionId: String(params.sessionId || ''),
+        },
+        recordedAtMs: Date.now(),
+        resolved: true,
+        decision: decision,
+      };
+      remoteApprovals.unshift(matched);
+      if (remoteApprovals.length > 50) remoteApprovals.length = 50;
+    }
+    if (matched) {
+      renderRemoteApprovalInTranscript(matched);
+    }
+    renderApprovals();
+    updateNodeHealthUI();
+  }
+
+  function syncRemoteApprovalsList(approvals) {
+    if (!Array.isArray(approvals)) return;
+    for (let i = 0; i < approvals.length; ++i) {
+      upsertRemoteApproval(approvals[i]);
+    }
+  }
+
   function updateNodeHealthUI() {
     const activeJobs = jobsState.filter(function (j) { return j.status === 'running'; }).length;
     const health = core.normalizeNodeHealth({
@@ -1588,12 +2402,55 @@
     if (inspectorSelectedNode) inspectorSelectedNode.textContent = selectedNodeId || 'local';
 
     if (inspectorBadge) {
-      const needsAttention = pendingApprovals.length > 0 || activeJobs > 0 || health.state === 'Degraded';
+      const needsAttention = pendingApprovals.length > 0 || countPendingRemoteApprovals() > 0 || activeJobs > 0 || health.state === 'Degraded';
       inspectorBadge.hidden = !needsAttention;
     }
 
     if (inspectorNodeList) {
       inspectorNodeList.textContent = '';
+      const hasLocalInList = health.nodes.some(function (n) { return n.nodeId === 'local'; });
+      if (health.nodes.length > 0 && !hasLocalInList) {
+        const isLocalSelected = selectedNodeId === 'local';
+        const localLi = document.createElement('li');
+        localLi.className = 'inspector-node-item' + (isLocalSelected ? ' selected' : '');
+        localLi.dataset.nodeId = 'local';
+
+        const lHead = document.createElement('div');
+        lHead.className = 'inspector-job-head';
+        const lName = document.createElement('span');
+        lName.className = 'inspector-job-title';
+        lName.textContent = 'local · 本地节点';
+        const lBadge = document.createElement('span');
+        lBadge.className = 'health-pill ' + health.tone;
+        lBadge.textContent = health.displayState;
+        lHead.appendChild(lName);
+        lHead.appendChild(lBadge);
+        localLi.appendChild(lHead);
+
+        const lActions = document.createElement('div');
+        lActions.className = 'inspector-node-actions';
+        const lHint = document.createElement('span');
+        lHint.textContent = '本机会话';
+        const lBtn = document.createElement('button');
+        lBtn.type = 'button';
+        lBtn.className = 'mini-button';
+        lBtn.textContent = isLocalSelected ? '当前目标' : '设为目标';
+        lBtn.setAttribute('aria-pressed', isLocalSelected ? 'true' : 'false');
+        lBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          selectedNodeId = 'local';
+          updateNodeHealthUI();
+        });
+        lActions.appendChild(lHint);
+        lActions.appendChild(lBtn);
+        localLi.appendChild(lActions);
+        localLi.addEventListener('click', function () {
+          selectedNodeId = 'local';
+          updateNodeHealthUI();
+        });
+        inspectorNodeList.appendChild(localLi);
+      }
+
       for (const node of health.nodes) {
         const isSelected = node.nodeId === selectedNodeId;
         const li = document.createElement('li');
@@ -1640,6 +2497,72 @@
           d.className = 'hint';
           d.textContent = [node.reasonCode, node.detail].filter(Boolean).join(' · ');
           li.appendChild(d);
+        }
+
+        if (node.nodeId !== 'local') {
+          const rs = getRemoteNodeSession(node.nodeId);
+          if (node.allowFullToolResults !== true && rs && rs.resultSyncMode === 'full') {
+            rs.resultSyncMode = 'preview';
+          }
+          const remoteRow = document.createElement('div');
+          remoteRow.className = 'inspector-node-remote-row';
+          const remoteMeta = document.createElement('span');
+          remoteMeta.className = 'inspector-node-remote-meta';
+          const parts = [];
+          if (rs && rs.sessionId) parts.push('session ' + rs.sessionId.slice(0, 14));
+          if (rs && rs.projectId) parts.push('project ' + rs.projectId.slice(0, 14));
+          remoteMeta.textContent = parts.length > 0 ? parts.join(' · ') : '未绑定远端会话';
+          remoteMeta.title = rs && (rs.sessionId || rs.projectId)
+            ? [rs.sessionId ? ('session: ' + rs.sessionId) : '', rs.projectId ? ('project: ' + rs.projectId) : ''].filter(Boolean).join('\n')
+            : '发送消息时将自动打开远端会话';
+
+          const fullLabel = document.createElement('label');
+          fullLabel.className = 'remote-full-toggle';
+          fullLabel.title = node.allowFullToolResults === true
+            ? '显式允许本节点远端会话拉取完整工具结果 (full)'
+            : '节点未启用全文同步 (allowFullToolResults=false)';
+          const fullCheckbox = document.createElement('input');
+          fullCheckbox.type = 'checkbox';
+          fullCheckbox.checked = Boolean(node.allowFullToolResults === true && rs && rs.resultSyncMode === 'full');
+          fullCheckbox.disabled = node.allowFullToolResults !== true;
+          const fullText = document.createElement('span');
+          fullText.textContent = 'Full 全文';
+          fullLabel.addEventListener('click', function (ev) { ev.stopPropagation(); });
+          fullCheckbox.addEventListener('click', function (ev) { ev.stopPropagation(); });
+          fullCheckbox.addEventListener('change', function () {
+            const sessionState = getRemoteNodeSession(node.nodeId);
+            if (!sessionState) return;
+            const wantFull = Boolean(fullCheckbox.checked && node.allowFullToolResults === true);
+            sessionState.resultSyncMode = wantFull ? 'full' : 'preview';
+            if (channel && hasCapabilityMethod('remote/session/open') && sessionState.sessionId) {
+              const openReq = {
+                nodeId: node.nodeId,
+                sessionId: sessionState.sessionId,
+                resultSyncMode: sessionState.resultSyncMode,
+              };
+              if (sessionState.projectId) openReq.projectId = sessionState.projectId;
+              if (sessionState.projectPath) openReq.projectPath = sessionState.projectPath;
+              channel.request('remote/session/open', openReq).then(function (reply) {
+                if (!reply || reply.error) {
+                  sessionState.resultSyncMode = 'preview';
+                } else if (reply.result && reply.result.resultSyncMode) {
+                  sessionState.resultSyncMode = (reply.result.resultSyncMode === 'full' && node.allowFullToolResults === true)
+                    ? 'full' : 'preview';
+                }
+                updateNodeHealthUI();
+              }).catch(function () {
+                sessionState.resultSyncMode = 'preview';
+                updateNodeHealthUI();
+              });
+            } else {
+              updateNodeHealthUI();
+            }
+          });
+          fullLabel.appendChild(fullCheckbox);
+          fullLabel.appendChild(fullText);
+          remoteRow.appendChild(remoteMeta);
+          remoteRow.appendChild(fullLabel);
+          li.appendChild(remoteRow);
         }
 
         const actions = document.createElement('div');
@@ -1896,6 +2819,29 @@
       resolvePendingApproval(params);
       updateStreamApprovalResolved(params);
     });
+    channel.onEvent('remote/ui_event', function (params) {
+      noteUiSeq(params);
+      applyRemoteStreamBatch(params);
+    });
+    channel.onEvent('remote/approval_requested', function (params) {
+      noteUiSeq(params);
+      if (params && params.nodeId && params.material) {
+        upsertRemoteApproval({
+          nodeId: params.nodeId,
+          material: params.material,
+          recordedAtMs: Date.now(),
+          resolved: false,
+        });
+      }
+    });
+    channel.onEvent('remote/approval_resolved', function (params) {
+      noteUiSeq(params);
+      markRemoteApprovalResolved(params);
+    });
+    channel.onEvent('remote/result_ready', function (params) {
+      noteUiSeq(params);
+      handleRemoteResultReady(params);
+    });
   }
 
   function connectChannel() {
@@ -1903,6 +2849,7 @@
       port: Number(window.location.port) || 80,
       path: takeoverArmed ? '/ws?takeover=1' : '/ws',
       onDisconnect: function () {
+        stopRemotePollers();
         setConn('已断线(任务仍在跑,重连后补账)', false, true);
         setTurnRunning(false, '');
         scheduleReconnect();
@@ -1976,6 +2923,9 @@
       refreshApprovals();
       refreshNodes();
       refreshExperiments();
+      if (hasCapabilityMethod('remote/approval/list')) {
+        pollRemoteApprovalsOnce('');
+      }
     }).catch(function (error) {
       setConn('连不上', false, false);
       showNotice('连接失败',
@@ -2173,6 +3123,59 @@
     event.preventDefault();
     const text = sayInput.value.trim();
     if (!text || !channel || submitting || turnRunning) return;
+    if (selectedNodeId !== 'local' && hasCapabilityMethod('remote/turn/start')) {
+      const targetNodeId = selectedNodeId;
+      const rs = getRemoteNodeSession(targetNodeId);
+      const mode = effectiveRemoteResultSyncMode(targetNodeId);
+      let req;
+      try {
+        req = core.buildRemoteTurnStartRequest({
+          nodeId: targetNodeId,
+          prompt: text,
+          sessionId: rs && rs.sessionId ? rs.sessionId : '',
+          projectId: rs && rs.projectId ? rs.projectId : '',
+          projectPath: rs && rs.projectPath ? rs.projectPath : '',
+          resultSyncMode: mode,
+          commandId: newOperationId(),
+          autoOpen: true,
+        });
+      } catch (err) {
+        appendBubble('error', '远端发送失败', String((err && err.message) || err));
+        return;
+      }
+      sayInput.value = '';
+      sayInput.style.height = '';
+      appendBubble('user', '你', text);
+      setTurnRunning(true, '');
+      channel.request('remote/turn/start', req).then(function (reply) {
+        if (!reply || reply.error) {
+          setTurnRunning(false, '');
+          const errMsg = (reply && reply.error && (reply.error.message || (reply.error.data && reply.error.data.code))) || '未知错误';
+          appendBubble('error', '远端发送失败', String(errMsg));
+          return;
+        }
+        const result = reply.result || {};
+        const effectiveNodeId = result.nodeId || targetNodeId;
+        const sessionState = getRemoteNodeSession(effectiveNodeId);
+        if (sessionState) {
+          if (result.sessionId) sessionState.sessionId = String(result.sessionId);
+          if (result.projectId) sessionState.projectId = String(result.projectId);
+          if (result.projectPath) sessionState.projectPath = String(result.projectPath);
+          if (result.turnId) sessionState.activeTurnId = String(result.turnId);
+          if (result.resultSyncMode) {
+            const nodeObj = findRemoteNode(effectiveNodeId);
+            sessionState.resultSyncMode = (result.resultSyncMode === 'full' && nodeObj && nodeObj.allowFullToolResults === true)
+              ? 'full' : 'preview';
+          }
+        }
+        updateNodeHealthUI();
+        startRemotePollers(effectiveNodeId);
+      }).catch(function (error) {
+        setTurnRunning(false, '');
+        appendBubble('error', '远端发送出错', String((error && error.message) || error));
+      });
+      return;
+    }
     submitting = true;
     if (!currentThreadId) {
       const created = await startNewThread();
@@ -2200,7 +3203,19 @@
   });
 
   interruptButton.addEventListener('click', function () {
-    if (!channel || !currentThreadId) return;
+    if (!channel) return;
+    if (selectedNodeId !== 'local') {
+      const rs = getRemoteNodeSession(selectedNodeId);
+      if (rs && rs.sessionId && rs.activeTurnId && hasCapabilityMethod('remote/turn/interrupt')) {
+        channel.request('remote/turn/interrupt', {
+          nodeId: selectedNodeId,
+          sessionId: rs.sessionId,
+          turnId: rs.activeTurnId,
+        }).catch(function () { /* 断线时按钮自然失效 */ });
+        return;
+      }
+    }
+    if (!currentThreadId) return;
     channel.request('turn/interrupt', { threadId: currentThreadId }).catch(function () { /* 断线时按钮自然失效 */ });
   });
 
@@ -2581,9 +3596,15 @@
   function renderApprovals() {
     approvalListEl.textContent = '';
     const pending = pendingApprovals;
-    approvalEmptyHint.hidden = pending.length > 0;
-    approvalBadge.hidden = pending.length === 0;
-    approvalBadge.textContent = pending.length > 0 ? String(pending.length) : '';
+    const pendingRemote = remoteApprovals.filter(function (item) { return !item.resolved; });
+    const resolvedRemote = remoteApprovals.filter(function (item) { return Boolean(item.resolved); });
+    const totalPending = pending.length + pendingRemote.length;
+    approvalEmptyHint.hidden = totalPending > 0;
+    approvalBadge.hidden = totalPending === 0;
+    approvalBadge.textContent = totalPending > 0 ? String(totalPending) : '';
+    for (const item of pendingRemote) {
+      approvalListEl.appendChild(buildRemoteApprovalCard(item, { asListItem: true }));
+    }
     for (const item of pending) {
       approvalListEl.appendChild(buildApprovalCard(item, {
         actionable: true,
@@ -2602,6 +3623,9 @@
           }, controls.material);
         },
       }));
+    }
+    for (const item of resolvedRemote) {
+      approvalListEl.appendChild(buildRemoteApprovalCard(item, { asListItem: true }));
     }
     for (const item of resolvedApprovals) {
       approvalListEl.appendChild(buildApprovalCard(item, { actionable: false, asListItem: true }));
@@ -2923,7 +3947,12 @@
         refreshServiceStatus();
       }
       if (name === 'tasks' || name === 'results') refreshTasks();
-      if (name === 'approvals') refreshApprovals();
+      if (name === 'approvals') {
+        refreshApprovals();
+        if (hasCapabilityMethod('remote/approval/list')) {
+          pollRemoteApprovalsOnce('');
+        }
+      }
     });
   });
 

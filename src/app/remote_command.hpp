@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
@@ -18,6 +19,7 @@ namespace lubancode::app {
 
 inline constexpr std::size_t kMaxControlHttpHeaderBytes = 16 * 1024;
 inline constexpr std::size_t kMaxControlHttpBodyBytes = 4 * 1024 * 1024;
+inline constexpr std::int64_t kDefaultNodeApprovalTimeoutMs = 120000;
 
 struct ListenEndpoint {
     std::string host;

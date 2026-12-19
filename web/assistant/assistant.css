@@ -1441,6 +1441,64 @@ body.sidebar-collapsed #sidebar-expand-button { display: inline-flex; }
   color: var(--danger);
 }
 .approval-expiry.expired { color: var(--danger); font-weight: 650; }
+.inspector-node-remote-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+.inspector-node-remote-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 120px;
+}
+.remote-full-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.remote-full-toggle input[type=checkbox] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+}
+.remote-full-toggle input[type=checkbox]:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.remote-node-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--busy-soft);
+  color: var(--busy);
+  border: 1px solid transparent;
+}
+.tool-flag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
 
 /* ------------------------------------------------------------------------- */
 /* 次级页面(任务 / 结果 / 审批 / 设置)                                      */

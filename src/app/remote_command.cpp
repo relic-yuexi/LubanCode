@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -21,17 +22,23 @@
 
 #include <nlohmann/json.hpp>
 
+#include "app/node_turn_executor.hpp"
 #include "app/version.hpp"
 #include "app_server/ws_sockets.hpp"
 #include "platform/bounded_read.hpp"
 #include "platform/paths.hpp"
 #include "platform/sandbox_executor.hpp"
 #include "platform/secure_file.hpp"
+#include "platform/sha256.hpp"
+#include "platform/text_encoding.hpp"
+#include "privacy/secret_scan.hpp"
+#include "remote/approval_policy.hpp"
 #include "remote/control_coordinator.hpp"
 #include "remote/control_protocol.hpp"
 #include "remote/experiment_bridge.hpp"
 #include "remote/node_runtime.hpp"
 #include "runtime/secret_resolver.hpp"
+#include "trajectory/canonical_json.hpp"
 
 namespace lubancode::app {
 namespace {
@@ -376,14 +383,157 @@ std::string ControlUsageText() {
            "  lubancode control status --config <toml-or-json>\n";
 }
 
+bool ParseProjectMapping(std::string_view raw,
+                         std::string& out_id,
+                         std::string& out_abs_path) {
+    const std::size_t eq = raw.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= raw.size()) {
+        return false;
+    }
+    const std::string_view id = raw.substr(0, eq);
+    const std::string_view path_sv = raw.substr(eq + 1);
+    if (HasControlChars(id) || HasControlChars(path_sv)) {
+        return false;
+    }
+    const std::string path_str(path_sv);
+    if (!platform::Utf8ToPath(path_str).is_absolute()) {
+        return false;
+    }
+    out_id = std::string(id);
+    out_abs_path = path_str;
+    return true;
+}
+
+remote::ToolApprovalClass MapToolApprovalClass(tools::ApprovalClass approval_class) noexcept {
+    switch (approval_class) {
+        case tools::ApprovalClass::FileEdit:
+        case tools::ApprovalClass::FileDestructive:
+            return remote::ToolApprovalClass::FileEdit;
+        case tools::ApprovalClass::Command:
+            return remote::ToolApprovalClass::Command;
+        case tools::ApprovalClass::External:
+            return remote::ToolApprovalClass::ExternalAction;
+        case tools::ApprovalClass::None:
+            return remote::ToolApprovalClass::Custom;
+    }
+    return remote::ToolApprovalClass::Custom;
+}
+
+std::string SanitizeApprovalSummaryValue(std::string_view raw,
+                                         const runtime::SecretRedactor& secrets) {
+    std::string cleaned = platform::SanitizeExternalText(std::string(raw));
+    for (char& ch : cleaned) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if ((uch < 0x20 && ch != '\n' && ch != '\r' && ch != '\t') || uch == 0x7f) {
+            ch = ' ';
+        }
+    }
+    std::string redacted = secrets.Redact(cleaned);
+    redacted = privacy::RedactSecrets(redacted);
+    return platform::TruncateUtf8Prefix(redacted, remote::kDefaultApprovalFieldBytes);
+}
+
+std::string ExtractCommandExecutable(std::string_view command) {
+    std::size_t start = 0;
+    while (start < command.size() &&
+           std::isspace(static_cast<unsigned char>(command[start]))) {
+        ++start;
+    }
+    std::size_t end = start;
+    while (end < command.size() &&
+           !std::isspace(static_cast<unsigned char>(command[end]))) {
+        ++end;
+    }
+    if (end <= start) {
+        return "shell";
+    }
+    return std::string(command.substr(start, end - start));
+}
+
+std::map<std::string, std::string> BuildApprovalSummaryFields(
+    const std::string& tool_name,
+    remote::ToolApprovalClass mapped_class,
+    const nlohmann::json& input,
+    const runtime::SecretRedactor& secrets) {
+    std::map<std::string, std::string> fields;
+    if (mapped_class == remote::ToolApprovalClass::FileEdit) {
+        fields["operation"] = SanitizeApprovalSummaryValue(tool_name, secrets);
+        if (input.is_object() && input.contains("path") && input["path"].is_string()) {
+            fields["path"] = SanitizeApprovalSummaryValue(
+                input["path"].get<std::string>(), secrets);
+        }
+        return fields;
+    }
+    if (mapped_class == remote::ToolApprovalClass::Command) {
+        std::string raw_cmd;
+        if (input.is_object() && input.contains("command") && input["command"].is_string()) {
+            raw_cmd = input["command"].get<std::string>();
+        }
+        fields["executable"] = SanitizeApprovalSummaryValue(
+            ExtractCommandExecutable(raw_cmd), secrets);
+        if (!raw_cmd.empty()) {
+            fields["command_summary"] = SanitizeApprovalSummaryValue(raw_cmd, secrets);
+        }
+        if (input.is_object() && input.contains("cwd") && input["cwd"].is_string()) {
+            fields["cwd"] = SanitizeApprovalSummaryValue(
+                input["cwd"].get<std::string>(), secrets);
+        }
+        return fields;
+    }
+    if (mapped_class == remote::ToolApprovalClass::ExternalAction) {
+        fields["action"] = SanitizeApprovalSummaryValue(tool_name, secrets);
+        fields["target"] = "remote_tool";
+    }
+    return fields;
+}
+
 std::string NodeUsageText() {
     return "Usage:\n"
-           "  lubancode node serve --config <toml-or-json> [--runner-state-root DIR --runner-id ID] [--sandbox host|boxed|nvx]\n"
+           "  lubancode node serve --config <toml-or-json> [--project <id>=<abs_path>]... "
+           "[--allow-unattended-tools] [--approval-timeout-ms <ms>] "
+           "[--runner-state-root DIR --runner-id ID] [--sandbox host|boxed|nvx]\n"
            "  lubancode node status --config <toml-or-json> [--sandbox host|boxed|nvx]\n";
 }
 
-void ServeSingleHttpConnection(app_server::net::Socket socket,
-                               const remote::ControlHttpRouter& router) {
+std::optional<std::string> ExtractBearerTokenHeader(
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+    for (const auto& [k, v] : headers) {
+        if (k.size() != 13) {
+            continue;
+        }
+        bool match = true;
+        constexpr std::string_view kAuth = "authorization";
+        for (std::size_t i = 0; i < 13; ++i) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(k[i]))) != kAuth[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
+        }
+        if (v.size() <= 7) {
+            return std::nullopt;
+        }
+        constexpr std::string_view kPrefix = "bearer ";
+        for (std::size_t i = 0; i < 7; ++i) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(v[i]))) != kPrefix[i]) {
+                return std::nullopt;
+            }
+        }
+        std::string token = v.substr(7);
+        if (token.empty() || token.find(' ') != std::string::npos) {
+            return std::nullopt;
+        }
+        return token;
+    }
+    return std::nullopt;
+}
+
+void ServeSingleHttpConnection(
+    app_server::net::Socket socket,
+    const remote::ControlHttpRouter& router,
+    std::map<std::string, std::string, std::less<>>* enrolled_secrets = nullptr) {
     socket.SetRecvTimeoutMs(kSocketRecvTimeoutMs);
     std::string raw;
     raw.reserve(4096);
@@ -403,6 +553,20 @@ void ServeSingleHttpConnection(app_server::net::Socket socket,
         remote::HttpWireResponse resp;
         if (parsed.status == HttpParseStatus::Ok) {
             resp = router.Handle(parsed.request);
+            if (enrolled_secrets != nullptr && resp.status == 200 &&
+                StripHttpQuery(parsed.request.path) == remote::kRouteHello) {
+                if (const auto bearer = ExtractBearerTokenHeader(parsed.request.headers);
+                    bearer.has_value() && !bearer->empty()) {
+                    const auto resp_json = nlohmann::json::parse(resp.body, nullptr, false);
+                    if (!resp_json.is_discarded() && resp_json.is_object() &&
+                        resp_json.contains("nodeId") && resp_json["nodeId"].is_string()) {
+                        const std::string node_id = resp_json["nodeId"].get<std::string>();
+                        if (!node_id.empty()) {
+                            (*enrolled_secrets)[node_id] = *bearer;
+                        }
+                    }
+                }
+            }
         } else {
             resp.status = parsed.status == HttpParseStatus::HeaderTooLarge ? 431
                           : parsed.status == HttpParseStatus::BodyTooLarge ? 413
@@ -794,12 +958,21 @@ CliCommandResult ExecuteControlCliSubcommand(const std::vector<std::string>& arg
 
     const std::optional<std::string> shared_secret =
         ResolveCredentialSecret(cfg->credential_env, cfg->credential_file);
+    std::map<std::string, std::string, std::less<>> enrolled_secrets;
     remote::ControlHttpRouterOptions router_opts;
-    if (shared_secret.has_value()) {
-        router_opts.node_secret_lookup = [secret = *shared_secret](std::string_view) {
-            return std::optional<std::string>(secret);
-        };
-    }
+    router_opts.node_secret_lookup =
+        [&enrolled_secrets, &coord, shared_secret](
+            std::string_view node_id) -> std::optional<std::string> {
+        if (const auto it = enrolled_secrets.find(node_id);
+            it != enrolled_secrets.end() && !it->second.empty()) {
+            return it->second;
+        }
+        if (shared_secret.has_value() && !shared_secret->empty() &&
+            coord->GetNode(node_id).has_value()) {
+            return *shared_secret;
+        }
+        return std::nullopt;
+    };
     remote::ControlHttpRouter router(*coord, std::move(router_opts));
 
     app_server::net::Listener listener;
@@ -818,7 +991,7 @@ CliCommandResult ExecuteControlCliSubcommand(const std::vector<std::string>& arg
     while (!RemoteStopFlag().load(std::memory_order_acquire)) {
         auto sock = listener.Accept(kAcceptPollMs);
         if (sock.has_value()) {
-            ServeSingleHttpConnection(std::move(*sock), router);
+            ServeSingleHttpConnection(std::move(*sock), router, &enrolled_secrets);
             continue;
         }
         if (listener.stopped()) {
@@ -847,6 +1020,10 @@ CliCommandResult ExecuteNodeCliSubcommand(const std::vector<std::string>& args) 
     std::string runner_state_root;
     std::string runner_id;
     std::optional<platform::SandboxDriverKind> sandbox_kind;
+    std::vector<std::string> allowed_projects;
+    std::map<std::string, std::string> project_paths;
+    bool allow_unattended_tools = false;
+    std::int64_t approval_timeout_ms = kDefaultNodeApprovalTimeoutMs;
 
     for (std::size_t i = 1; i < args.size(); ++i) {
         if (args[i] == "--help" || args[i] == "-h") {
@@ -857,6 +1034,34 @@ CliCommandResult ExecuteNodeCliSubcommand(const std::vector<std::string>& args) 
                 return ErrorResult("missing_config_value");
             }
             config_path = args[++i];
+            continue;
+        }
+        if (sub == "serve" && args[i] == "--project") {
+            if (i + 1 >= args.size()) {
+                return ErrorResult("missing_project_value");
+            }
+            std::string project_id;
+            std::string abs_path;
+            if (!ParseProjectMapping(args[++i], project_id, abs_path)) {
+                return ErrorResult("invalid_project_mapping");
+            }
+            if (std::find(allowed_projects.begin(), allowed_projects.end(), project_id) ==
+                allowed_projects.end()) {
+                allowed_projects.push_back(project_id);
+            }
+            project_paths[project_id] = abs_path;
+            continue;
+        }
+        if (sub == "serve" && args[i] == "--allow-unattended-tools") {
+            allow_unattended_tools = true;
+            continue;
+        }
+        if (sub == "serve" && args[i] == "--approval-timeout-ms") {
+            if (i + 1 >= args.size() ||
+                !ParseInt64Strict(args[++i], approval_timeout_ms) ||
+                approval_timeout_ms <= 0) {
+                return ErrorResult("invalid_approval_timeout_ms");
+            }
             continue;
         }
         if (sub == "serve" && args[i] == "--runner-state-root") {
@@ -983,12 +1188,125 @@ CliCommandResult ExecuteNodeCliSubcommand(const std::vector<std::string>& args) 
         exp_bridge = std::make_shared<remote::ExperimentJobBridge>(std::move(*opened));
     }
 
+    runtime::SecretRedactor secrets;
+    {
+        std::string secret_copy = *auth_secret;
+        runtime::SecretValue secret_val(std::move(secret_copy));
+        secrets.Register(secret_val);
+    }
+
+    RemoteStopFlag().store(false, std::memory_order_release);
+    remote::HttpControlClient client(cfg->control_url, {}, &RemoteStopFlag());
+
+    auto runtime_slot = std::make_shared<remote::NodeRuntime*>(nullptr);
+
+    NodeAgentTurnExecutor::Options exec_opts;
+    exec_opts.state_dir = state_dir;
+    exec_opts.allow_unattended_tools = allow_unattended_tools;
+    exec_opts.lubancode_version = std::string(kVersion);
+    if (!allow_unattended_tools) {
+        const std::string policy_version = cfg->policy_version;
+        const std::string auth_secret_copy = *auth_secret;
+        exec_opts.approval_handler =
+            [runtime_slot, &client, &secrets, policy_version, auth_secret_copy,
+             approval_timeout_ms](
+                const std::string& session_id,
+                const std::string& tool_use_id,
+                const std::string& tool_name,
+                tools::ApprovalClass approval_class,
+                const nlohmann::json& input,
+                std::string& out_denial_text) -> bool {
+            remote::NodeRuntime* rt = runtime_slot ? *runtime_slot : nullptr;
+            if (rt == nullptr || !rt->is_online()) {
+                out_denial_text = "Remote node is not connected to Control for approval.";
+                return false;
+            }
+            const auto mapped_class = MapToolApprovalClass(approval_class);
+            remote::ApprovalRequestInput ap_in;
+            ap_in.request_id =
+                "apr-" + platform::Sha256Hex(session_id + ":" + tool_use_id).substr(0, 24);
+            ap_in.session_id = session_id;
+            ap_in.tool_name = tool_name;
+            ap_in.tool_class = mapped_class;
+            auto canonical_args = trajectory::CanonicalJsonDump(input);
+            ap_in.raw_arguments_json = canonical_args ? *canonical_args : input.dump();
+            ap_in.created_at_ms = NowEpochMs();
+            const std::int64_t clamped_ttl_ms = std::clamp<std::int64_t>(
+                approval_timeout_ms, 1000, static_cast<std::int64_t>(remote::kMaxApprovalTtlMs));
+            ap_in.expires_at_ms = ap_in.created_at_ms + clamped_ttl_ms;
+            ap_in.summary_fields =
+                BuildApprovalSummaryFields(tool_name, mapped_class, input, secrets);
+
+            const auto policy = remote::ApprovalMaterialPolicy::DefaultConservative(policy_version);
+            auto mat = rt->SubmitApprovalMaterial(
+                client, policy, ap_in, secrets, ap_in.created_at_ms);
+            if (!mat) {
+                out_denial_text = "Remote approval submission failed: " +
+                                  std::string(remote::NodeRuntimeErrorCode(mat.error()));
+                return false;
+            }
+            (void)rt->FlushUiStreams(client, ap_in.created_at_ms);
+            if (mat->requires_local_fallback) {
+                out_denial_text = "Remote approval requires local fallback (" +
+                                  mat->fallback_reason + "), denied in headless node serve.";
+                return false;
+            }
+
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(approval_timeout_ms);
+            while (!RemoteStopFlag().load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                const std::int64_t poll_now = NowEpochMs();
+                // Poll and process strictly approval.decision commands here to avoid
+                // re-entering turn.submit while waiting for the current tool's approval.
+                if (auto cmds = client.PollCommands(
+                        rt->identity().node_id, rt->connection_epoch(),
+                        auth_secret_copy, poll_now, 256);
+                    cmds.has_value()) {
+                    for (const auto& cmd : *cmds) {
+                        if (cmd.operation_type == "approval.decision") {
+                            (void)rt->ProcessSingleCommand(cmd, &client, poll_now, secrets);
+                        }
+                    }
+                }
+                (void)rt->FlushUiStreams(client, poll_now);
+                if (auto reply = rt->GetApprovalDecision(ap_in.request_id); reply.has_value()) {
+                    if (reply->decision == "approve") {
+                        return true;
+                    }
+                    out_denial_text =
+                        "Remote approval denied (decision=" + reply->decision + ").";
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (RemoteStopFlag().load(std::memory_order_acquire)) {
+                out_denial_text = "Remote approval interrupted by node shutdown.";
+            } else {
+                out_denial_text = "Remote approval timed out after " +
+                                  std::to_string(approval_timeout_ms) + "ms.";
+            }
+            return false;
+        };
+    }
+
+    auto turn_executor = std::make_shared<NodeAgentTurnExecutor>(std::move(exec_opts));
+
     remote::NodeRuntimeOptions opts;
     opts.config = *cfg;
     opts.node_id = existing_identity.has_value() ? existing_identity->node_id : RandomNodeId();
     opts.program_version = std::string(kVersion);
     opts.boot_id = RandomBootId();
     opts.auth_secret = *auth_secret;
+    opts.allowed_projects = std::move(allowed_projects);
+    opts.project_paths = std::move(project_paths);
+    opts.turn_executor = [turn_executor](const remote::TurnExecutionRequest& req) {
+        return turn_executor->ExecuteTurn(req);
+    };
+    opts.cancel_executor = [turn_executor](std::string_view session_id,
+                                           std::string_view turn_id) {
+        return turn_executor->CancelTurn(session_id, turn_id);
+    };
     if (exp_bridge != nullptr) {
         opts.active_experiments_provider = [exp_bridge]() -> std::uint32_t {
             return static_cast<std::uint32_t>(exp_bridge->ActiveJobCount());
@@ -1000,23 +1318,23 @@ CliCommandResult ExecuteNodeCliSubcommand(const std::vector<std::string>& args) 
         return ErrorResult(remote::NodeRuntimeErrorCode(runtime_res.error()));
     }
     auto runtime = std::move(*runtime_res);
-
-    runtime::SecretRedactor secrets;
-    {
-        std::string secret_copy = *auth_secret;
-        runtime::SecretValue secret_val(std::move(secret_copy));
-        secrets.Register(secret_val);
-    }
+    *runtime_slot = runtime.get();
+    struct RuntimeSlotGuard {
+        std::shared_ptr<remote::NodeRuntime*> slot;
+        ~RuntimeSlotGuard() {
+            if (slot) {
+                *slot = nullptr;
+            }
+        }
+    } slot_guard{runtime_slot};
 
     if (auto recovered = runtime->Recover(NowEpochMs(), secrets); !recovered) {
         return ErrorResult(remote::NodeRuntimeErrorCode(recovered.error()));
     }
 
-    RemoteStopFlag().store(false, std::memory_order_release);
     const auto prev_int = std::signal(SIGINT, HandleRemoteSignal);
     const auto prev_term = std::signal(SIGTERM, HandleRemoteSignal);
 
-    remote::HttpControlClient client(cfg->control_url, {}, &RemoteStopFlag());
     if (auto welcome = runtime->ConnectAndRegister(client, NowEpochMs()); !welcome) {
         std::signal(SIGINT, prev_int);
         std::signal(SIGTERM, prev_term);
@@ -1043,6 +1361,7 @@ CliCommandResult ExecuteNodeCliSubcommand(const std::vector<std::string>& args) 
     }
 
     runtime->Disconnect();
+    *runtime_slot = nullptr;
     std::signal(SIGINT, prev_int);
     std::signal(SIGTERM, prev_term);
     return CliCommandResult{0, "", ""};

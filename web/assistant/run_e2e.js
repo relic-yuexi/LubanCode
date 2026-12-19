@@ -214,11 +214,12 @@ class FakeBackend {
 // ---------------------------------------------------------------------------
 
 class AssistantProcess {
-  constructor(binary, root, profile, extraArgs) {
+  constructor(binary, root, profile, extraArgs, envOverrides) {
     this.binary = binary;
     this.root = root;
     this.profile = profile;
     this.extraArgs = extraArgs || [];
+    this.envOverrides = envOverrides || {};
     this.child = null;
     this.stderrTail = '';
     this.url = '';
@@ -234,7 +235,7 @@ class AssistantProcess {
       LUBANCODE_ASSISTANT_WEB: path.resolve(__dirname),
       // W2 审批幕:超时政策默认拒绝——把窗口压到 3 秒,验收"不答复即拒"。
       LUBANCODE_ASSISTANT_APPROVAL_TIMEOUT_MS: '3000',
-    });
+    }, this.envOverrides);
   }
 
   async start() {
@@ -1602,6 +1603,176 @@ function runCoreUnitTests() {
     cancelledItem.fullLogDisabled === true &&
     cancelledItem.canStop === false,
     JSON.stringify({ expNeedsVerify, expIndet, cancelledItem }));
+
+  // 12. 远端节点流状态去重/单调水位/historyGap 与远端 RPC 请求构建器
+  const rs0 = core.createRemoteStreamState();
+  ok('createRemoteStreamState 返回初始空状态',
+    rs0 &&
+    typeof rs0.seenKeys === 'object' &&
+    Object.keys(rs0.seenKeys).length === 0 &&
+    Array.isArray(rs0.records) && rs0.records.length === 0 &&
+    rs0.lastUiSeq === 0 &&
+    rs0.uiStreamId === '' &&
+    rs0.historyGap === false,
+    JSON.stringify(rs0));
+
+  const batch1 = core.ingestRemoteStreamBatch(rs0, {
+    nodeId: 'gpu-1',
+    sessionId: 'rsess-1',
+    uiStreamId: 'uis-1',
+    uiSeq: 999, // 外层全局推送 seq 不应污染流内 lastUiSeq
+    records: [
+      {
+        uiSeq: 1,
+        recordType: 'tool_result_preview',
+        sourceId: 'cmd-1:tool:tc-1:res-1',
+        payload: {
+          toolCallId: 'tc-1',
+          resultId: 'res-1',
+          text: 'preview head',
+          truncated: true,
+          redacted: true,
+        },
+      },
+      {
+        uiSeq: 2,
+        recordType: 'assistant_message',
+        sourceId: 'cmd-1:asst',
+        payload: { turnId: 'rt-1', text: '远端完成' },
+      },
+    ],
+  });
+  ok('ingestRemoteStreamBatch 规范化 tool_result_preview/assistant_message 且忽略外层 uiSeq',
+    rs0.records.length === 0 &&
+    batch1.added.length === 2 &&
+    batch1.state.records.length === 2 &&
+    batch1.state.lastUiSeq === 2 &&
+    batch1.state.uiStreamId === 'uis-1' &&
+    batch1.state.historyGap === false &&
+    batch1.added[0].kind === 'tool_result_preview' &&
+    batch1.added[0].uiSeq === 1 &&
+    batch1.added[0].payload.text === 'preview head' &&
+    batch1.added[1].kind === 'assistant_message' &&
+    batch1.added[1].uiSeq === 2 &&
+    batch1.added[1].payload.text === '远端完成',
+    JSON.stringify(batch1));
+
+  // 重复推送/轮询 + 较旧 lastUiSeq + sourceId 兜底去重 + historyGap 粘滞为 true
+  const batch2 = core.ingestRemoteStreamBatch(batch1.state, {
+    nodeId: 'gpu-1',
+    sessionId: 'rsess-1',
+    uiStreamId: 'uis-1',
+    lastUiSeq: 1,
+    historyGap: true,
+    records: [
+      {
+        uiSeq: 1,
+        recordType: 'tool_result_preview',
+        payload: { text: 'dup-should-skip' },
+      },
+      {
+        recordType: 'session_status',
+        sourceId: 'cmd-1:cancel',
+        payload: { status: 'cancelled' },
+      },
+      {
+        recordType: 'session_status',
+        sourceId: 'cmd-1:cancel',
+        payload: { status: 'cancelled' },
+      },
+    ],
+  });
+  const batch3 = core.ingestRemoteStreamBatch(batch2.state, {
+    nodeId: 'gpu-1',
+    sessionId: 'rsess-1',
+    uiStreamId: 'uis-1',
+    lastUiSeq: 5,
+    historyGap: false,
+    records: [],
+  });
+  ok('ingestRemoteStreamBatch 按键与 sourceId 去重、单调推进 lastUiSeq 并保持 historyGap',
+    batch2.added.length === 1 &&
+    batch2.added[0].kind === 'session_status' &&
+    batch2.state.records.length === 3 &&
+    batch2.state.lastUiSeq === 2 &&
+    batch2.state.historyGap === true &&
+    batch3.added.length === 0 &&
+    batch3.state.lastUiSeq === 5 &&
+    batch3.state.historyGap === true,
+    JSON.stringify({ batch2, batch3 }));
+
+  const turnReqDefault = core.buildRemoteTurnStartRequest({
+    nodeId: 'gpu-1',
+    prompt: '  run check  ',
+  });
+  const turnReqFull = core.buildRemoteTurnStartRequest({
+    nodeId: 'gpu-1',
+    prompt: 'inspect full',
+    sessionId: 'rsess-1',
+    projectId: 'proj-1',
+    projectPath: '/repo',
+    resultSyncMode: 'full',
+    turnId: 'turn-1',
+    commandId: 'cmd-1',
+  });
+  let turnStartRejected = false;
+  try { core.buildRemoteTurnStartRequest({ nodeId: '', prompt: 'hi' }); } catch (_) { turnStartRejected = true; }
+  let turnStartEmptyPromptRejected = false;
+  try { core.buildRemoteTurnStartRequest({ nodeId: 'gpu-1', prompt: '   ' }); } catch (_) { turnStartEmptyPromptRejected = true; }
+  ok('buildRemoteTurnStartRequest 默认 preview/autoOpen=true 并校验必填字段',
+    turnReqDefault.nodeId === 'gpu-1' &&
+    turnReqDefault.prompt === 'run check' &&
+    turnReqDefault.autoOpen === true &&
+    turnReqDefault.resultSyncMode === 'preview' &&
+    turnReqDefault.sessionId === undefined &&
+    turnReqFull.resultSyncMode === 'full' &&
+    turnReqFull.sessionId === 'rsess-1' &&
+    turnReqFull.projectId === 'proj-1' &&
+    turnReqFull.projectPath === '/repo' &&
+    turnReqFull.turnId === 'turn-1' &&
+    turnReqFull.commandId === 'cmd-1' &&
+    turnStartRejected === true &&
+    turnStartEmptyPromptRejected === true,
+    JSON.stringify({ turnReqDefault, turnReqFull }));
+
+  const aprApprove = core.buildRemoteApprovalRespondRequest({
+    nodeId: 'gpu-1',
+    requestId: 'apr-1',
+    sessionId: 'rsess-1',
+    decision: 'approve',
+    argumentsSha256: sha,
+    decidedBy: 'assistant-web',
+  });
+  const aprDeny = core.buildRemoteApprovalRespondRequest({
+    nodeId: 'gpu-1',
+    requestId: 'apr-2',
+    decision: 'deny',
+  });
+  let aprBadDecisionRejected = false;
+  try { core.buildRemoteApprovalRespondRequest({ nodeId: 'gpu-1', requestId: 'apr-3', decision: 'accept' }); } catch (_) { aprBadDecisionRejected = true; }
+  let aprMissingReqRejected = false;
+  try { core.buildRemoteApprovalRespondRequest({ nodeId: 'gpu-1', requestId: '', decision: 'deny' }); } catch (_) { aprMissingReqRejected = true; }
+  ok('buildRemoteApprovalRespondRequest 校验 decision 并保留可选字段',
+    aprApprove.nodeId === 'gpu-1' &&
+    aprApprove.requestId === 'apr-1' &&
+    aprApprove.sessionId === 'rsess-1' &&
+    aprApprove.decision === 'approve' &&
+    aprApprove.argumentsSha256 === sha &&
+    aprApprove.decidedBy === 'assistant-web' &&
+    aprDeny.decision === 'deny' &&
+    aprDeny.sessionId === undefined &&
+    aprBadDecisionRejected === true &&
+    aprMissingReqRejected === true,
+    JSON.stringify({ aprApprove, aprDeny }));
+
+  const nodeWithFull = core.normalizeNodeEntry({ nodeId: 'gpu-1', nodeLabel: 'GPU 1', allowFullToolResults: true });
+  const nodeNoFull = core.normalizeNodeEntry({ nodeId: 'cpu-1', label: 'CPU 1' });
+  ok('normalizeNodeEntry 保留 allowFullToolResults 与 nodeLabel',
+    nodeWithFull.allowFullToolResults === true &&
+    nodeWithFull.label === 'GPU 1' &&
+    nodeNoFull.allowFullToolResults === false &&
+    nodeNoFull.label === 'CPU 1',
+    JSON.stringify({ nodeWithFull, nodeNoFull }));
 }
 
 // ---------------------------------------------------------------------------
@@ -1755,6 +1926,396 @@ async function scene11_remoteFacade(field) {
   ws.close();
 }
 
+function sha256Hex(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function signControlRequest(secret, method, targetPath, timestampMs, body) {
+  const canonical = method.toUpperCase() + '\n' + targetPath + '\n' + String(timestampMs) + '\n' + sha256Hex(body);
+  return crypto.createHmac('sha256', secret).update(canonical, 'utf8').digest('hex');
+}
+
+function controlHttpOnce(port, method, targetPath, body, headers) {
+  return new Promise((resolve, reject) => {
+    const reqHeaders = Object.assign({}, headers || {});
+    const payload = body === undefined || body === null ? '' : body;
+    if (body !== undefined && body !== null) {
+      if (!reqHeaders['Content-Type']) {
+        reqHeaders['Content-Type'] = 'application/json; charset=utf-8';
+      }
+      reqHeaders['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request(
+      { host: '127.0.0.1', port: port, method: method, path: targetPath, headers: reqHeaders },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () =>
+          resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+    req.on('error', reject);
+    if (body !== undefined && body !== null) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+function parseSseCommandFrames(body) {
+  const out = [];
+  const blocks = String(body || '').split('\n\n');
+  for (const block of blocks) {
+    let eventName = '';
+    const dataLines = [];
+    for (const line of block.split('\n')) {
+      if (line.indexOf('event: ') === 0) {
+        eventName = line.slice(7).trim();
+      } else if (line.indexOf('data: ') === 0) {
+        dataLines.push(line.slice(6));
+      }
+    }
+    if (eventName === 'command' && dataLines.length > 0) {
+      out.push(JSON.parse(dataLines.join('\n')));
+    }
+  }
+  return out;
+}
+
+// 幕12 远端对话路由 + 内嵌 Control HTTP:真实子进程监听 127.0.0.1:0,
+// HMAC 签名模拟节点走 heartbeat/SSE/receipt/ui-stream/approvals 闭环与 fail-closed。
+async function scene12_remoteChatRoutingAndLiveNode(resolved) {
+  console.log('幕12 远端对话路由与内嵌 Control HTTP 实时节点闭环');
+  const remoteRoot = makeTempRoot('remote');
+  const sharedSecret = 'e2e-ctrl-secret-' + crypto.randomBytes(12).toString('hex');
+  const remoteAssistant = new AssistantProcess(resolved, remoteRoot, 'e2e-remote', [], {
+    LUBANCODE_ASSISTANT_CONTROL_LISTEN: '127.0.0.1:0',
+    LUBANCODE_ASSISTANT_CONTROL_SECRET: sharedSecret,
+  });
+  let ws = null;
+  try {
+    const url = await remoteAssistant.start();
+    ok('远端 Control assistant 启动成功', Boolean(url), remoteAssistant.stderrTail);
+    const webPort = Number(/127\.0\.0\.1:(\d+)/.exec(url)[1]);
+    const fragment = /#b=([0-9a-f]+)/.exec(url)[1];
+    const exchange = await httpOnce(webPort, 'POST', '/auth/exchange', fragment);
+    ok('幕12 bootstrap 交换成功', exchange.status === 204 || exchange.status === 200);
+    const setCookie = (exchange.headers['set-cookie'] || []).join('\n');
+    const cookie = /lubancode_assistant_session=([^;\s]+)/.exec(setCookie)[1];
+
+    ws = await openChannel({ port: webPort, cookie: cookie });
+    const methods = (ws.initializeResult &&
+      ws.initializeResult.capabilities &&
+      Array.isArray(ws.initializeResult.capabilities.methods))
+      ? ws.initializeResult.capabilities.methods
+      : [];
+    const requiredRemoteMethods = [
+      'remote/session/open',
+      'remote/session/list',
+      'remote/turn/start',
+      'remote/turn/interrupt',
+      'remote/stream/read',
+      'remote/approval/list',
+      'remote/approval/respond',
+    ];
+    const missingMethods = requiredRemoteMethods.filter((name) => methods.indexOf(name) === -1);
+    ok('幕12 capabilities.methods 声明全部 7 个远端对话 RPC', missingMethods.length === 0,
+      '缺少: ' + missingMethods.join(','));
+
+    const status = await ws.request('assistant/status', {});
+    const ctrlUrl = status.result && status.result.controlListenUrl;
+    const ctrlMatch = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(ctrlUrl || '');
+    ok('幕12 assistant/status 暴露 controlListenUrl 与 defaultProjectPath',
+      !status.error && !!ctrlMatch &&
+      typeof status.result.defaultProjectPath === 'string' &&
+      status.result.defaultProjectPath.length > 0 &&
+      JSON.stringify(status).indexOf(sharedSecret) === -1,
+      JSON.stringify(status));
+    const ctrlPort = Number(ctrlMatch[1]);
+
+    const healthz = await controlHttpOnce(ctrlPort, 'GET', '/healthz');
+    const readyz = await controlHttpOnce(ctrlPort, 'GET', '/readyz');
+    ok('幕12 Control HTTP /healthz 与 /readyz 200 且无凭据泄漏',
+      healthz.status === 200 && readyz.status === 200 &&
+      healthz.body.indexOf(sharedSecret) === -1 &&
+      readyz.body.indexOf(sharedSecret) === -1,
+      'healthz=' + healthz.status + ' readyz=' + readyz.status);
+
+    const enroll = await ws.request('node/enroll_token', { ttlMs: 60000, maxUses: 1 });
+    const nodeId = 'e2e-live-node';
+    const reg = await ws.request('node/register', {
+      nodeId: nodeId,
+      label: 'E2E Live Node',
+      proofSecret: enroll.result.token,
+      allowedProjects: ['proj-live'],
+      workerConcurrencyLimit: 2,
+    });
+    ok('幕12 node/register 成功', !reg.error && reg.result && reg.result.nodeId === nodeId,
+      JSON.stringify(reg));
+    const controllerId = reg.result.controllerId;
+    const connEpoch = reg.result.connectionEpoch;
+    const bootId = 'boot-e2e-live-1';
+
+    const signedCall = async (method, targetPath, bodyObj, extraHeaders) => {
+      const bodyStr = bodyObj === undefined || bodyObj === null ? '' : JSON.stringify(bodyObj);
+      const ts = Date.now();
+      const headers = Object.assign({
+        'X-Luban-Node-Id': nodeId,
+        'X-Luban-Timestamp-Ms': String(ts),
+        'X-Luban-Signature': signControlRequest(sharedSecret, method, targetPath, ts, bodyStr),
+      }, extraHeaders || {});
+      return controlHttpOnce(ctrlPort, method, targetPath, bodyObj === undefined ? undefined : bodyStr, headers);
+    };
+
+    // Unauthenticated heartbeat rejected.
+    const unauthHb = await controlHttpOnce(ctrlPort, 'POST', '/api/v1/remote/heartbeat', '{}');
+    ok('幕12 未签名 heartbeat 返回 401', unauthHb.status === 401, String(unauthHb.status));
+
+    const hbPayload = {
+      type: 'HEARTBEAT',
+      protocolVersion: 1,
+      controllerId: controllerId,
+      nodeId: nodeId,
+      bootId: bootId,
+      connectionEpoch: connEpoch,
+      seq: 1,
+      timestampMs: Date.now(),
+      readiness: {
+        alive: true,
+        online: true,
+        acceptingWork: true,
+        state: 'healthy',
+        activeWorkers: 0,
+        workerConcurrencyLimit: 2,
+        activeExperiments: 0,
+        lastContactMs: Date.now(),
+        reasonCode: 'ready',
+      },
+    };
+    const hbRes = await signedCall('POST', '/api/v1/remote/heartbeat', hbPayload);
+    ok('幕12 HMAC 签名 heartbeat 返回 200', hbRes.status === 200, hbRes.body);
+    const nodePush = await ws.waitForEvent('assistant/node/status',
+      (p) => Array.isArray(p.nodes) && p.nodes.some((n) => n.nodeId === nodeId && n.online === true), 5000);
+    ok('幕12 heartbeat 推送 assistant/node/status', !!nodePush, JSON.stringify(nodePush));
+
+    // Preview-only node rejects full mode turn/start and result/read_full.
+    const deniedFullTurn = await ws.request('remote/turn/start', {
+      nodeId: nodeId,
+      sessionId: 'sess-live-denied',
+      projectId: 'proj-live',
+      resultSyncMode: 'full',
+      prompt: 'should fail closed',
+    });
+    ok('幕12 未授权节点请求 full 模式被拒',
+      !!deniedFullTurn.error && deniedFullTurn.error.data &&
+      deniedFullTurn.error.data.code === 'full_result_sync_disabled',
+      JSON.stringify(deniedFullTurn));
+
+    // Start preview turn.
+    const sessionId = 'sess-live-1';
+    const turnStart = await ws.request('remote/turn/start', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+      projectId: 'proj-live',
+      resultSyncMode: 'preview',
+      prompt: 'run preview turn',
+    });
+    ok('幕12 remote/turn/start 入队成功',
+      !turnStart.error && turnStart.result &&
+      turnStart.result.sessionId === sessionId &&
+      turnStart.result.resultSyncMode === 'preview' &&
+      typeof turnStart.result.turnId === 'string',
+      JSON.stringify(turnStart));
+    const turnId = turnStart.result.turnId;
+
+    const sessions = await ws.request('remote/session/list', { nodeId: nodeId });
+    ok('幕12 remote/session/list 含新会话',
+      !sessions.error && sessions.result && Array.isArray(sessions.result.sessions) &&
+      sessions.result.sessions.some((s) => s.sessionId === sessionId),
+      JSON.stringify(sessions));
+
+    const emptyStream = await ws.request('remote/stream/read', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+    });
+    ok('幕12 推送前 remote/stream/read 返回空数组不报错',
+      !emptyStream.error && emptyStream.result &&
+      Array.isArray(emptyStream.result.records) && emptyStream.result.records.length === 0,
+      JSON.stringify(emptyStream));
+
+    // Poll SSE commands and ack them.
+    const sse1 = await signedCall('GET', '/api/v1/remote/commands/sse', undefined, {
+      'X-Luban-Connection-Epoch': String(connEpoch),
+      'X-Luban-Max-Items': '16',
+    });
+    ok('幕12 SSE 命令拉取 200', sse1.status === 200, sse1.body);
+    const cmds1 = parseSseCommandFrames(sse1.body);
+    const opTypes1 = cmds1.map((c) => c.opType || c.operationType);
+    ok('幕12 SSE 收到 session.open 与 turn.submit',
+      opTypes1.indexOf('session.open') !== -1 && opTypes1.indexOf('turn.submit') !== -1,
+      JSON.stringify(cmds1));
+
+    for (const cmd of cmds1) {
+      const nowMs = Date.now();
+      const ackRes = await signedCall('POST', '/api/v1/remote/commands/receipt', {
+        commandId: cmd.commandId,
+        targetNodeId: nodeId,
+        sessionId: cmd.sessionId || sessionId,
+        opType: cmd.opType || cmd.operationType,
+        payloadSha256: cmd.payloadSha256,
+        state: 'completed',
+        connectionEpoch: connEpoch,
+        seq: 1,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        dispatched: true,
+        deduplicated: false,
+        resultCode: 'ok',
+      });
+      ok('幕12 receipt 确认 ' + (cmd.opType || cmd.operationType), ackRes.status === 200, ackRes.body);
+    }
+
+    // Push preview + assistant_message UI stream records with exact canonical SHA-256.
+    const streamId = 'ui-live-stream-1';
+    const makeRec = (uiSeq, recordType, payloadObj) => {
+      const canonical = {
+        nodeId: nodeId,
+        payload: payloadObj,
+        policyVersion: 'node-policy-1',
+        recordType: recordType,
+        sessionId: sessionId,
+        sourceCursor: uiSeq,
+        sourceId: 'src-' + String(uiSeq),
+        uiSeq: uiSeq,
+        uiStreamId: streamId,
+      };
+      return Object.assign({}, canonical, { recordSha256: sha256Hex(JSON.stringify(canonical)) });
+    };
+    const rec1 = makeRec(1, 'tool_result_preview', {
+      preview: 'preview output ok',
+      resultId: 'res-live-1',
+      toolCallId: 'tc-live-1',
+      truncated: true,
+    });
+    const rec2 = makeRec(2, 'assistant_message', {
+      text: 'live-ws-remote-reply',
+    });
+    const uiPush = await signedCall('POST', '/api/v1/remote/ui-stream', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+      uiStreamId: streamId,
+      records: [rec1, rec2],
+    });
+    ok('幕12 ui-stream 推送 200', uiPush.status === 200, uiPush.body);
+    const uiEvent = await ws.waitForEvent('remote/ui_event',
+      (p) => p.nodeId === nodeId && p.sessionId === sessionId, 5000);
+    ok('幕12 实时推送 remote/ui_event', !!uiEvent && Array.isArray(uiEvent.params.records) &&
+      uiEvent.params.records.length === 2, JSON.stringify(uiEvent));
+
+    const readStream = await ws.request('remote/stream/read', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+    });
+    ok('幕12 remote/stream/read 回读 2 条记录',
+      !readStream.error && readStream.result &&
+      Array.isArray(readStream.result.records) && readStream.result.records.length === 2 &&
+      readStream.result.records[1].payload.text === 'live-ws-remote-reply',
+      JSON.stringify(readStream));
+
+    const fullDenied = await ws.request('result/read_full', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+      toolCallId: 'tc-live-1',
+      resultId: 'res-live-1',
+      requestIfMissing: true,
+      waitMs: 500,
+    });
+    ok('幕12 result/read_full requestIfMissing 对 preview 节点 fail-closed',
+      !!fullDenied.error && fullDenied.error.data &&
+      fullDenied.error.data.code === 'full_result_sync_disabled',
+      JSON.stringify(fullDenied));
+
+    // Minimal-material approval submission + RPC approve + SSE delivery.
+    const argsSha = sha256Hex('{"cmd":"echo hi"}');
+    const apprReqId = 'apr-live-e2e-1';
+    const apprPush = await signedCall('POST', '/api/v1/remote/approvals', {
+      nodeId: nodeId,
+      material: {
+        requestId: apprReqId,
+        sessionId: sessionId,
+        toolName: 'run_shell',
+        toolClass: 'command',
+        argumentsSha256: argsSha,
+        policyVersion: 'node-policy-1',
+        expiresAtMs: Date.now() + 60000,
+        summaryFields: { executable: 'echo', command_summary: 'echo hi', cwd: '.' },
+        truncated: false,
+        redacted: false,
+        requiresLocalFallback: false,
+        fallbackReason: '',
+      },
+    });
+    ok('幕12 approvals 提交 200', apprPush.status === 200, apprPush.body);
+    const apprEv = await ws.waitForEvent('remote/approval_requested',
+      (p) => p.nodeId === nodeId && p.material && p.material.requestId === apprReqId, 5000);
+    ok('幕12 实时推送 remote/approval_requested', !!apprEv, JSON.stringify(apprEv));
+
+    const apprList = await ws.request('remote/approval/list', { nodeId: nodeId });
+    ok('幕12 remote/approval/list 返回待审批项',
+      !apprList.error && apprList.result && Array.isArray(apprList.result.approvals) &&
+      apprList.result.approvals.length === 1 &&
+      apprList.result.approvals[0].material.requestId === apprReqId,
+      JSON.stringify(apprList));
+
+    const apprResp = await ws.request('remote/approval/respond', {
+      nodeId: nodeId,
+      requestId: apprReqId,
+      argumentsSha256: argsSha,
+      decision: 'approve',
+      decidedBy: 'e2e-scene12',
+    });
+    ok('幕12 remote/approval/respond 批准成功',
+      !apprResp.error && apprResp.result && apprResp.result.ok === true &&
+      apprResp.result.decision === 'approve',
+      JSON.stringify(apprResp));
+    const apprResolved = await ws.waitForEvent('remote/approval_resolved',
+      (p) => p.nodeId === nodeId && p.requestId === apprReqId && p.decision === 'approve', 5000);
+    ok('幕12 实时推送 remote/approval_resolved', !!apprResolved, JSON.stringify(apprResolved));
+
+    const apprListAfter = await ws.request('remote/approval/list', { nodeId: nodeId });
+    ok('幕12 批准后 pending 审批清空',
+      !apprListAfter.error && apprListAfter.result &&
+      Array.isArray(apprListAfter.result.approvals) &&
+      apprListAfter.result.approvals.length === 0,
+      JSON.stringify(apprListAfter));
+
+    // Interrupt turn and confirm both approval.decision and turn.cancel arrive on SSE.
+    const interrupted = await ws.request('remote/turn/interrupt', {
+      nodeId: nodeId,
+      sessionId: sessionId,
+      turnId: turnId,
+    });
+    ok('幕12 remote/turn/interrupt 入队成功',
+      !interrupted.error && interrupted.result && interrupted.result.turnId === turnId,
+      JSON.stringify(interrupted));
+
+    const sse2 = await signedCall('GET', '/api/v1/remote/commands/sse', undefined, {
+      'X-Luban-Connection-Epoch': String(connEpoch),
+      'X-Luban-Max-Items': '16',
+    });
+    const opTypes2 = parseSseCommandFrames(sse2.body).map((c) => c.opType || c.operationType);
+    ok('幕12 SSE 下发 approval.decision 与 turn.cancel',
+      opTypes2.indexOf('approval.decision') !== -1 && opTypes2.indexOf('turn.cancel') !== -1,
+      JSON.stringify(opTypes2));
+  } finally {
+    if (ws) {
+      ws.close();
+    }
+    remoteAssistant.stop();
+    await Promise.race([remoteAssistant.exited, sleep(3000)]);
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
@@ -1807,6 +2368,7 @@ async function main() {
     await scene9_approvals(field, backend, root);
     await scene10_recurringAndFaces(field, backend);
     await scene11_remoteFacade(field);
+    await scene12_remoteChatRoutingAndLiveNode(resolved);
     await scene6_duplicateAndPorts(resolved, root, field, assistant.exited);
   } catch (error) {
     ok('e2e 主流程跑完(未抛异常)', false, String((error && error.stack) || error));

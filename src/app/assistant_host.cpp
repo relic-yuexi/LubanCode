@@ -473,6 +473,13 @@ constexpr const char* kMethodNodeList = "node/list";
 constexpr const char* kMethodNodeEnrollToken = "node/enroll_token";
 constexpr const char* kMethodNodeRegister = "node/register";
 constexpr const char* kMethodNodeHeartbeat = "node/heartbeat";
+constexpr const char* kMethodRemoteSessionOpen = "remote/session/open";
+constexpr const char* kMethodRemoteSessionList = "remote/session/list";
+constexpr const char* kMethodRemoteTurnStart = "remote/turn/start";
+constexpr const char* kMethodRemoteTurnInterrupt = "remote/turn/interrupt";
+constexpr const char* kMethodRemoteStreamRead = "remote/stream/read";
+constexpr const char* kMethodRemoteApprovalList = "remote/approval/list";
+constexpr const char* kMethodRemoteApprovalRespond = "remote/approval/respond";
 constexpr const char* kMethodExperimentList = "experiment/list";
 constexpr const char* kMethodExperimentStart = "experiment/start";
 constexpr const char* kMethodExperimentGet = "experiment/get";
@@ -771,6 +778,13 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodNodeEnrollToken);
     capabilities["methods"].push_back(kMethodNodeRegister);
     capabilities["methods"].push_back(kMethodNodeHeartbeat);
+    capabilities["methods"].push_back(kMethodRemoteSessionOpen);
+    capabilities["methods"].push_back(kMethodRemoteSessionList);
+    capabilities["methods"].push_back(kMethodRemoteTurnStart);
+    capabilities["methods"].push_back(kMethodRemoteTurnInterrupt);
+    capabilities["methods"].push_back(kMethodRemoteStreamRead);
+    capabilities["methods"].push_back(kMethodRemoteApprovalList);
+    capabilities["methods"].push_back(kMethodRemoteApprovalRespond);
     capabilities["methods"].push_back(kMethodExperimentList);
     capabilities["methods"].push_back(kMethodExperimentStart);
     capabilities["methods"].push_back(kMethodExperimentGet);
@@ -1089,6 +1103,16 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     {
         AssistantRemoteFacade::Options remote_options;
         remote_options.state_dir = profile_dir / "remote_control";
+        remote_options.default_project_path = platform::CurrentDirUtf8();
+        std::string control_listen;
+        if (const char* env_listen = std::getenv("LUBANCODE_ASSISTANT_CONTROL_LISTEN");
+            env_listen != nullptr && *env_listen != '\0') {
+            control_listen = env_listen;
+        }
+        if (const char* env_secret = std::getenv("LUBANCODE_ASSISTANT_CONTROL_SECRET");
+            env_secret != nullptr && *env_secret != '\0') {
+            remote_options.shared_node_secret = env_secret;
+        }
         if (const char* runner_root = std::getenv("LUBANCODE_ASSISTANT_RUNNER_STATE_ROOT");
             runner_root != nullptr && *runner_root != '\0') {
             remote_options.runner_state_root = tools::Utf8ToPath(runner_root);
@@ -1104,6 +1128,17 @@ int RunAssistantMode(const AssistantCliArgs& args) {
         auto created_remote = AssistantRemoteFacade::Create(std::move(remote_options));
         if (created_remote.has_value()) {
             remote_facade = std::move(*created_remote);
+            if (!control_listen.empty()) {
+                auto started = remote_facade->StartControlHttpServer(control_listen);
+                if (started.has_value()) {
+                    std::fprintf(stderr, "  远端控制面: %s\n",
+                                 remote_facade->control_listen_url().c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 "[assistant] 远端控制面监听启动失败: %s(本地聊天不受影响)\n",
+                                 started.error().c_str());
+                }
+            }
         } else {
             std::fprintf(stderr, "[assistant] 远端节点门面不可用: %s(聊天线不受影响)\n",
                          created_remote.error().c_str());
@@ -1263,6 +1298,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // 的 Push 悬空机会)→ 审批悬着的按拒绝醒 → 泵线程收 → 泵关账 →
     // 放 gateway 锁。
     if (remote_facade != nullptr) {
+        remote_facade->StopControlHttpServer();
         remote_facade->SetEventSink(nullptr);
     }
     event_hub->set_sink(nullptr);

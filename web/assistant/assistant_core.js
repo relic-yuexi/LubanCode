@@ -1266,7 +1266,7 @@
 
     return {
       nodeId: nodeId,
-      label: String(n.label || n.name || nodeId || '本地节点'),
+      label: String(n.label || n.nodeLabel || n.name || nodeId || '本地节点'),
       bootId: String(n.bootId || n.boot_id || ''),
       state: nm.state,
       displayState: nm.displayState,
@@ -1282,6 +1282,8 @@
       uiSeq: uiSeq,
       reasonCode: reasonCode,
       detail: String(n.detail || ''),
+      allowFullToolResults: Boolean(n.allowFullToolResults === true || n.allow_full_tool_results === true),
+      policyVersion: String(n.policyVersion || n.policy_version || ''),
     };
   }
 
@@ -1837,6 +1839,164 @@
     channel.onEvent('*', function (params, message) { self.apply(params || {}, message); });
   };
 
+  // -------------------------------------------------------------------------
+  // 远端会话流去重与 RPC 请求构建纯函数
+  // -------------------------------------------------------------------------
+  function createRemoteStreamState() {
+    return {
+      seenKeys: {},
+      records: [],
+      lastUiSeq: 0,
+      uiStreamId: '',
+      historyGap: false,
+    };
+  }
+
+  function ingestRemoteStreamBatch(state, payload) {
+    const prev = (state && typeof state === 'object') ? state : createRemoteStreamState();
+    const nextSeen = Object.assign({}, (prev.seenKeys && typeof prev.seenKeys === 'object') ? prev.seenKeys : {});
+    const nextRecords = Array.isArray(prev.records) ? prev.records.slice() : [];
+    let lastUiSeq = (typeof prev.lastUiSeq === 'number' && Number.isFinite(prev.lastUiSeq) && prev.lastUiSeq >= 0)
+      ? Math.floor(prev.lastUiSeq)
+      : 0;
+    let uiStreamId = String(prev.uiStreamId || '');
+    let historyGap = Boolean(prev.historyGap);
+
+    const p = (payload && typeof payload === 'object') ? payload : {};
+    const batchNodeId = String(p.nodeId || p.node_id || '');
+    const batchSessionId = String(p.sessionId || p.session_id || '');
+    const batchStreamId = String(p.uiStreamId || p.ui_stream_id || '');
+    if (batchStreamId) {
+      uiStreamId = batchStreamId;
+    }
+    if (p.historyGap === true || p.history_gap === true) {
+      historyGap = true;
+    }
+
+    const added = [];
+    const rawRecords = Array.isArray(p.records) ? p.records : [];
+    for (let i = 0; i < rawRecords.length; ++i) {
+      const rec = rawRecords[i];
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+
+      const recNodeId = String(rec.nodeId || rec.node_id || batchNodeId || '');
+      const recSessionId = String(rec.sessionId || rec.session_id || batchSessionId || '');
+      const recStreamId = String(rec.uiStreamId || rec.ui_stream_id || batchStreamId || uiStreamId || '');
+      if (recStreamId && !uiStreamId) {
+        uiStreamId = recStreamId;
+      }
+
+      const rawSeq = rec.uiSeq !== undefined ? rec.uiSeq : rec.ui_seq;
+      const hasNumericSeq = typeof rawSeq === 'number' && Number.isFinite(rawSeq) && rawSeq >= 0;
+      const recSeq = hasNumericSeq ? Math.floor(rawSeq) : 0;
+      const sourceId = String(rec.sourceId || rec.source_id || '').trim();
+      const dedupeKey = hasNumericSeq
+        ? (recNodeId + '|' + recSessionId + '|' + recStreamId + '|' + recSeq)
+        : (sourceId
+          ? (recNodeId + '|' + recSessionId + '|' + recStreamId + '|source:' + sourceId)
+          : (recNodeId + '|' + recSessionId + '|' + recStreamId + '|0'));
+
+      const kind = String(rec.kind || rec.recordType || rec.record_type || rec.type || '');
+      const normalizedPayload = (rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload))
+        ? rec.payload
+        : (rec.payload !== undefined ? { value: rec.payload } : {});
+
+      if (!nextSeen[dedupeKey]) {
+        nextSeen[dedupeKey] = true;
+        const normalized = {
+          nodeId: recNodeId,
+          sessionId: recSessionId,
+          uiStreamId: recStreamId,
+          uiSeq: recSeq,
+          sourceId: sourceId,
+          kind: kind,
+          payload: normalizedPayload,
+          policyVersion: String(rec.policyVersion || rec.policy_version || ''),
+          recordSha256: String(rec.recordSha256 || rec.record_sha256 || ''),
+        };
+        nextRecords.push(normalized);
+        added.push(normalized);
+      }
+      if (recSeq > lastUiSeq) {
+        lastUiSeq = recSeq;
+      }
+    }
+
+    // 仅采信批级 lastUiSeq，不把推送事件的外层全局 uiSeq 当作流内序号推进，避免跳过流内记录。
+    const batchLastSeq = p.lastUiSeq !== undefined ? p.lastUiSeq : p.last_ui_seq;
+    if (typeof batchLastSeq === 'number' && Number.isFinite(batchLastSeq) && batchLastSeq > lastUiSeq) {
+      lastUiSeq = Math.floor(batchLastSeq);
+    }
+
+    return {
+      state: {
+        seenKeys: nextSeen,
+        records: nextRecords,
+        lastUiSeq: lastUiSeq,
+        uiStreamId: uiStreamId,
+        historyGap: historyGap,
+      },
+      added: added,
+    };
+  }
+
+  function buildRemoteTurnStartRequest(opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const nodeId = typeof o.nodeId === 'string' ? o.nodeId.trim() : '';
+    const prompt = typeof o.prompt === 'string' ? o.prompt.trim() : '';
+    if (!nodeId) {
+      throw new Error('remote/turn/start requires non-empty nodeId');
+    }
+    if (!prompt) {
+      throw new Error('remote/turn/start requires non-empty prompt');
+    }
+    const req = {
+      nodeId: nodeId,
+      prompt: prompt,
+      autoOpen: o.autoOpen === false ? false : true,
+      resultSyncMode: o.resultSyncMode === 'full' ? 'full' : 'preview',
+    };
+    const sessionId = typeof o.sessionId === 'string' ? o.sessionId.trim() : '';
+    const projectId = typeof o.projectId === 'string' ? o.projectId.trim() : '';
+    const projectPath = typeof o.projectPath === 'string' ? o.projectPath.trim() : '';
+    const turnId = typeof o.turnId === 'string' ? o.turnId.trim() : '';
+    const commandId = typeof o.commandId === 'string' ? o.commandId.trim() : '';
+    if (sessionId) req.sessionId = sessionId;
+    if (projectId) req.projectId = projectId;
+    if (projectPath) req.projectPath = projectPath;
+    if (turnId) req.turnId = turnId;
+    if (commandId) req.commandId = commandId;
+    return req;
+  }
+
+  function buildRemoteApprovalRespondRequest(opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const nodeId = typeof o.nodeId === 'string' ? o.nodeId.trim() : '';
+    const requestId = typeof o.requestId === 'string' ? o.requestId.trim() : '';
+    const decision = typeof o.decision === 'string' ? o.decision.trim() : '';
+    if (!nodeId) {
+      throw new Error('remote/approval/respond requires non-empty nodeId');
+    }
+    if (!requestId) {
+      throw new Error('remote/approval/respond requires non-empty requestId');
+    }
+    if (decision !== 'approve' && decision !== 'deny') {
+      throw new Error('remote/approval/respond decision must be "approve" or "deny"');
+    }
+    const req = {
+      nodeId: nodeId,
+      requestId: requestId,
+      decision: decision,
+    };
+    const sessionId = typeof o.sessionId === 'string' ? o.sessionId.trim() : '';
+    const argumentsSha256 = typeof o.argumentsSha256 === 'string' ? o.argumentsSha256.trim() : '';
+    const decidedBy = typeof o.decidedBy === 'string' ? o.decidedBy.trim() : '';
+    if (sessionId) req.sessionId = sessionId;
+    if (argumentsSha256) req.argumentsSha256 = argumentsSha256;
+    if (decidedBy) req.decidedBy = decidedBy;
+    return req;
+  }
+
   const api = {
     PROTOCOL_COMPAT: PROTOCOL_COMPAT,
     checkProtocolCompat: checkProtocolCompat,
@@ -1876,6 +2036,11 @@
     reduceJobState: reduceJobState,
     createAssistantUiState: createAssistantUiState,
     reduceAssistantUiState: reduceAssistantUiState,
+    // 远端会话/流/审批请求辅助
+    createRemoteStreamState: createRemoteStreamState,
+    ingestRemoteStreamBatch: ingestRemoteStreamBatch,
+    buildRemoteTurnStartRequest: buildRemoteTurnStartRequest,
+    buildRemoteApprovalRespondRequest: buildRemoteApprovalRespondRequest,
   };
 
   if (typeof module !== 'undefined' && module.exports) {
