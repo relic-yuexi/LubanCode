@@ -53,7 +53,7 @@ TEST_CASE("managed.v1.ManagedSessionHandle open, prepare, idempotency, commit, a
 
     OpenOptions opts;
     opts.ownership = ownership;
-    opts.session_dir = PathUtf8(temp.path / "session");
+    opts.session_dir = PathUtf8(temp.path / "sess-100");
     opts.create_if_missing = true;
 
     auto opened = ManagedSessionHandle::OpenSameId(opts);
@@ -121,7 +121,7 @@ TEST_CASE("managed.v1.ManagedSessionHandle open, prepare, idempotency, commit, a
 TEST_CASE("managed.v1.InspectRecovery detects incomplete commits and truncated ledgers") {
     TempDir temp("recovery");
     const SessionOwnership ownership{"tenant-r", "proj-r", "ws-r", "sess-r", 2};
-    const auto session_dir = temp.path / "sess";
+    const auto session_dir = temp.path / "sess-r";
 
     OpenOptions opts;
     opts.ownership = ownership;

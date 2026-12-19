@@ -254,4 +254,4 @@ Remote-3 与界面流可在公共合同明确后分支并行。SDK 本地嵌入�
 
 首用验收覆盖已有项目的多 Session，以及由用户准备的普通任务和长实验。常规 CI 用短进程与故障注入验证托管、目录绑定和消息归属，不依赖 GPU 硬件或假设备分配。用户选择 GPU 实验时，仅验证命令与输出确实来自所选节点，不把实验成败冒称本系统的 GPU 调度能力。
 
-工具结果模式已确认：默认 preview；Node 只给全文许可，每场 Session 须另传显式 full，越过节点许可便明拒。SDK 已接窄接口，Worker 草稿已接私有 IPC；部署 TOML、网络鉴权和 Control 存储仍待接线。尚待用户继续讨论：Control 审批展示材料、同一节点的 Worker 并发默认值，以及共享目录文件冲突提示范围。GPU 占用和分配不纳入后续实现。网络如何打通由部署者决定，不再把公网地址、SSH 或 VPN 选型列作开发前置。
+工具结果模式已确认：默认 preview；Node 只给全文许可，每场 Session 须另传显式 full，越过节点许可便明拒。截至 PR #234 Wave 3 收口，Control 持久状态协调器（`src/remote/control_coordinator.{hpp,cpp}`）、HTTP/SSE 传输与 HMAC/Bearer 鉴权路由/客户端（`src/remote/http_wire.{hpp,cpp}`）、Node 持久 Outbox/会话运行时（`src/remote/node_runtime.{hpp,cpp}`）、独立 Runner 会话桥（`src/remote/experiment_bridge.{hpp,cpp}`）、按工具类最小材料远程审批、`lubancode control` / `lubancode node` CLI 子命令（`src/app/remote_command.{hpp,cpp}`）、`AssistantRemoteFacade`（`src/app/assistant_remote_facade.{hpp,cpp}`）以及 `web/assistant/` 远端控制面已全部接线，并通过单元测试、两机集成 E2E（`integration.remote.remote_two_node_e2e`）与 Web 全链路 E2E（`e2e.assistant.web` Scene 11）验证。GPU 占用和分配仍明确不纳入本系统；跨平台（macOS/Windows）与 ASan/TSan 全矩阵由 GitHub Actions CI 验收。网络如何打通由部署者决定，不再把公网地址、SSH 或 VPN 选型列作开发前置。

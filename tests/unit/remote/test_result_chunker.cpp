@@ -84,7 +84,7 @@ TEST_CASE("result chunker: redacts full UTF-8 input before chunking without spli
     const auto session = MakeSession();
 
     // A + 3-byte CJK + 4-byte emoji + secret spanning chunk boundaries + B.
-    const std::string raw = "A\xE4\xB8\xAD\xF0\x9F\x98\x80" + known + "\xE4\xB8\xADB";
+    const std::string raw = "A\xE4\xB8\xAD\xF0\x9F\x98\x80" + known + "\xE4\xB8\xAD" "B";
     ResultChunkOptions opts;
     opts.chunk_max_bytes = 5;
 
@@ -124,7 +124,7 @@ TEST_CASE("result chunker: redacts full UTF-8 input before chunking without spli
     REQUIRE(reassembler->is_complete());
     auto assembled = reassembler->Finalize();
     REQUIRE(assembled.has_value());
-    CHECK(assembled->text == "A\xE4\xB8\xAD\xF0\x9F\x98\x80[REDACTED]\xE4\xB8\xADB");
+    CHECK(assembled->text == "A\xE4\xB8\xAD\xF0\x9F\x98\x80[REDACTED]\xE4\xB8\xAD" "B");
     CHECK(assembled->total_sha256 == lubancode::platform::Sha256Hex(assembled->text));
     CHECK(assembled->redacted == true);
     CHECK(assembled->original_bytes == raw.size());

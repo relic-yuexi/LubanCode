@@ -764,9 +764,330 @@
     };
   }
 
+  function utf8ByteLength(str) {
+    const s = String(str == null ? '' : str);
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(s).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < s.length; ++i) {
+      const code = s.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < s.length) {
+        const next = s.charCodeAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          bytes += 4;
+          ++i;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  function isFullResultSyncDisabledCode(code) {
+    const c = String(code || '').trim();
+    return c === 'full_result_sync_disabled' || c === 'worker.full_result_sync_disabled';
+  }
+
+  function normalizeToolResultPayload(result) {
+    if (typeof result === 'string') {
+      return {
+        mode: 'preview',
+        truncated: false,
+        fullDisabled: false,
+        text: result,
+        originalBytes: null,
+        policyVersion: '',
+        errorCode: null,
+        status: 'ready',
+        contentKind: 'text',
+        redacted: false,
+        nodeAllowsFull: null,
+        sessionId: '',
+        toolCallId: '',
+        resultId: '',
+      };
+    }
+    const r = (result && typeof result === 'object') ? result : {};
+    const errObj = (r.error && typeof r.error === 'object') ? r.error : null;
+    const errData = (errObj && errObj.data && typeof errObj.data === 'object') ? errObj.data : null;
+    const rawErrorCode = r.errorCode || r.error_code ||
+      (errData && (errData.code || errData.errorCode || errData.error_code)) ||
+      (errObj && (errObj.reason || errObj.code)) ||
+      (typeof r.error === 'string' ? r.error : '') ||
+      (typeof r.code === 'string' ? r.code : '');
+    const errorCode = rawErrorCode ? String(rawErrorCode) : null;
+    const fullDisabled = Boolean(
+      r.fullDisabled === true ||
+      r.full_disabled === true ||
+      isFullResultSyncDisabledCode(errorCode) ||
+      isFullResultSyncDisabledCode(errObj && errObj.message)
+    );
+    const effectiveErrorCode = errorCode || (fullDisabled ? 'full_result_sync_disabled' : null);
+
+    const rawMode = String(r.mode || '').trim().toLowerCase();
+    const mode = (!fullDisabled && rawMode === 'full') ? 'full' : 'preview';
+
+    const rawOrig = r.originalBytes !== undefined ? r.originalBytes : r.original_bytes;
+    const originalBytes = (typeof rawOrig === 'number' && Number.isFinite(rawOrig) && rawOrig >= 0)
+      ? rawOrig
+      : null;
+
+    let text = '';
+    if (typeof r.text === 'string') text = r.text;
+    else if (typeof r.content === 'string') text = r.content;
+    else if (typeof r.preview === 'string') text = r.preview;
+
+    const truncated = typeof r.truncated === 'boolean'
+      ? r.truncated
+      : (mode === 'preview' && r.status === 'metadata_only');
+
+    const policyVersion = String(r.policyVersion || r.policy_version || '');
+    const nodeAllowsFull = typeof r.nodeAllowsFull === 'boolean'
+      ? r.nodeAllowsFull
+      : (typeof r.node_allows_full === 'boolean' ? r.node_allows_full : null);
+
+    return {
+      mode: mode,
+      truncated: truncated,
+      fullDisabled: fullDisabled,
+      text: text,
+      originalBytes: originalBytes,
+      policyVersion: policyVersion,
+      errorCode: effectiveErrorCode,
+      status: String(r.status || ''),
+      contentKind: String(r.contentKind || r.content_kind || ''),
+      redacted: Boolean(r.redacted),
+      nodeAllowsFull: nodeAllowsFull,
+      sessionId: String(r.sessionId || r.session_id || ''),
+      toolCallId: String(r.toolCallId || r.tool_call_id || ''),
+      resultId: String(r.resultId || r.result_id || ''),
+    };
+  }
+
+  function assembleResultChunks(chunks) {
+    if (!Array.isArray(chunks) || chunks.length === 0) {
+      return { ok: false, text: '', error: 'result_chunk_incomplete_transfer' };
+    }
+    let transferId = '';
+    let totalChunks = 0;
+    let totalBytes = null;
+    let originalBytes = null;
+    let policyVersion = '';
+    let redacted = false;
+    const parts = [];
+    let accumulatedBytes = 0;
+
+    for (let i = 0; i < chunks.length; ++i) {
+      const c = chunks[i];
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        return { ok: false, text: '', error: 'result_chunk_invalid_record' };
+      }
+      const tid = c.transfer_id !== undefined ? c.transfer_id : c.transferId;
+      const idx = c.chunk_index !== undefined ? c.chunk_index : c.chunkIndex;
+      const total = c.total_chunks !== undefined ? c.total_chunks : c.totalChunks;
+      const data = typeof c.data === 'string' ? c.data : (typeof c.text === 'string' ? c.text : null);
+      if (typeof tid !== 'string' || !tid ||
+          typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 ||
+          typeof total !== 'number' || !Number.isInteger(total) || total <= 0 ||
+          idx >= total ||
+          data === null) {
+        return { ok: false, text: '', error: 'result_chunk_invalid_record' };
+      }
+
+      if (i === 0) {
+        if (idx !== 0) {
+          return { ok: false, text: '', error: 'result_chunk_out_of_order' };
+        }
+        transferId = tid;
+        totalChunks = total;
+        const rawTotalBytes = c.total_bytes !== undefined ? c.total_bytes : c.totalBytes;
+        if (typeof rawTotalBytes === 'number' && Number.isInteger(rawTotalBytes) && rawTotalBytes >= 0) {
+          totalBytes = rawTotalBytes;
+        }
+        const rawOrigBytes = c.original_bytes !== undefined ? c.original_bytes : c.originalBytes;
+        if (typeof rawOrigBytes === 'number' && Number.isInteger(rawOrigBytes) && rawOrigBytes >= 0) {
+          originalBytes = rawOrigBytes;
+        }
+        policyVersion = String(c.policy_version || c.policyVersion || '');
+      } else {
+        if (tid !== transferId || total !== totalChunks) {
+          return { ok: false, text: '', error: 'result_chunk_transfer_mismatch' };
+        }
+        if (idx < i) {
+          return { ok: false, text: '', error: 'result_chunk_duplicate' };
+        }
+        if (idx > i) {
+          return { ok: false, text: '', error: 'result_chunk_out_of_order' };
+        }
+        const rawTotalBytes = c.total_bytes !== undefined ? c.total_bytes : c.totalBytes;
+        if (totalBytes !== null && typeof rawTotalBytes === 'number' && rawTotalBytes !== totalBytes) {
+          return { ok: false, text: '', error: 'result_chunk_transfer_mismatch' };
+        }
+      }
+
+      const rawOffset = c.byte_offset !== undefined ? c.byte_offset : c.byteOffset;
+      if (typeof rawOffset === 'number' && Number.isInteger(rawOffset) && rawOffset !== accumulatedBytes) {
+        return { ok: false, text: '', error: 'result_chunk_out_of_order' };
+      }
+      accumulatedBytes += utf8ByteLength(data);
+      if (c.redacted === true) redacted = true;
+      parts.push(data);
+    }
+
+    if (parts.length !== totalChunks) {
+      return { ok: false, text: '', error: 'result_chunk_incomplete_transfer' };
+    }
+    if (totalBytes !== null && accumulatedBytes !== totalBytes) {
+      return { ok: false, text: '', error: 'result_chunk_incomplete_transfer' };
+    }
+
+    return {
+      ok: true,
+      text: parts.join(''),
+      error: null,
+      transferId: transferId,
+      totalChunks: totalChunks,
+      originalBytes: originalBytes,
+      policyVersion: policyVersion,
+      redacted: redacted,
+    };
+  }
+
   // -------------------------------------------------------------------------
-  // 审批卡片规范化(兼容 permission/request 与 assistant/approval/request)
+  // 审批卡片与 ApprovalDecisionMaterial 规范化(兼容 permission/request 与
+  // assistant/approval/request)
   // -------------------------------------------------------------------------
+  const SENSITIVE_SUMMARY_KEY_RE = /(?:secret|token|password|passwd|api_?key|authorization|auth_?header|cookie|credential|private_?key|access_?key|bearer|raw_?arguments?|session_?token|client_?secret)/i;
+  const DISALLOWED_RAW_SUMMARY_KEYS = new Set([
+    'rawargumentsjson',
+    'raw_arguments_json',
+    'arguments',
+    'input',
+    'body',
+    'env',
+    'headers',
+  ]);
+  const SAFE_SUMMARY_KEY_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
+  const MAX_SUMMARY_FIELDS = 16;
+  const MAX_SUMMARY_VALUE_CHARS = 512;
+
+  function formatDigestPrefix(digest, prefixLen) {
+    const raw = String(digest || '').trim();
+    if (!raw) return '';
+    const cleaned = raw.replace(/^sha256\s*:\s*/i, '');
+    const cap = Number.isFinite(prefixLen) && prefixLen > 0 ? Math.floor(prefixLen) : 12;
+    if (cleaned.length <= cap) return 'sha256: ' + cleaned;
+    return 'sha256: ' + cleaned.slice(0, cap) + '…';
+  }
+
+  function sanitizeSummaryFieldValue(value) {
+    if (value == null) return null;
+    const t = typeof value;
+    if (t !== 'string' && t !== 'number' && t !== 'boolean') return null;
+    const str = String(value).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+    if (str.length > MAX_SUMMARY_VALUE_CHARS) {
+      return str.slice(0, MAX_SUMMARY_VALUE_CHARS) + '…';
+    }
+    return str;
+  }
+
+  function normalizeApprovalMaterial(item) {
+    const p = (item && typeof item === 'object') ? item : {};
+    const requestId = String(p.requestId || p.request_id || '');
+    const sessionId = String(p.sessionId || p.session_id || p.threadId || '');
+    const toolName = String(p.toolName || p.tool_name || p.tool || '工具');
+    const rawToolClass = p.toolClass !== undefined ? p.toolClass : p.tool_class;
+    const toolClass = rawToolClass ? String(rawToolClass).trim().toLowerCase() : 'unknown';
+    const argumentsSha256 = String(
+      p.argumentsSha256 || p.arguments_sha256 || p.argSha256 || p.arg_sha256 || ''
+    ).trim();
+    const policyVersion = String(p.policyVersion || p.policy_version || '').trim();
+
+    let expiresAtMs = 0;
+    if (Number.isFinite(p.expiresAtMs) && p.expiresAtMs > 0) {
+      expiresAtMs = p.expiresAtMs;
+    } else if (Number.isFinite(p.expires_at_ms) && p.expires_at_ms > 0) {
+      expiresAtMs = p.expires_at_ms;
+    } else if (Number.isFinite(p.deadlineWallMs) && p.deadlineWallMs > 0) {
+      expiresAtMs = p.deadlineWallMs;
+    } else if (Number.isFinite(p.createdAtMs) && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0) {
+      expiresAtMs = p.createdAtMs + p.timeoutMs;
+    }
+
+    const requiresLocalFallback = Boolean(
+      p.requiresLocalFallback === true ||
+      p.requires_local_fallback === true ||
+      p.localFallback === true ||
+      p.local_fallback === true ||
+      p.fallbackRequired === true ||
+      p.executionMode === 'local_fallback'
+    );
+    const fallbackReason = String(p.fallbackReason || p.fallback_reason || '');
+
+    const rawSummary = p.summaryFields !== undefined ? p.summaryFields : p.summary_fields;
+    const summaryFields = {};
+    let count = 0;
+    if (rawSummary && typeof rawSummary === 'object' && !Array.isArray(rawSummary) && !requiresLocalFallback) {
+      const keys = Object.keys(rawSummary);
+      for (let i = 0; i < keys.length && count < MAX_SUMMARY_FIELDS; ++i) {
+        const key = keys[i];
+        if (!SAFE_SUMMARY_KEY_RE.test(key)) continue;
+        if (DISALLOWED_RAW_SUMMARY_KEYS.has(key.toLowerCase())) continue;
+        if (SENSITIVE_SUMMARY_KEY_RE.test(key)) continue;
+        const safeVal = sanitizeSummaryFieldValue(rawSummary[key]);
+        if (safeVal === null) continue;
+        summaryFields[key] = safeVal;
+        ++count;
+      }
+    }
+
+    const hasMaterial = Boolean(
+      rawSummary !== undefined ||
+      rawToolClass !== undefined ||
+      argumentsSha256 !== '' ||
+      policyVersion !== '' ||
+      p.requiresLocalFallback !== undefined ||
+      p.requires_local_fallback !== undefined ||
+      fallbackReason !== ''
+    );
+    const summaryEmpty = Object.keys(summaryFields).length === 0;
+    const isReadOnly = toolClass === 'read_only';
+    const blindApproval = Boolean(requiresLocalFallback || (!isReadOnly && summaryEmpty));
+    const blindApprovalReason = requiresLocalFallback
+      ? 'requires_local_fallback'
+      : ((!isReadOnly && summaryEmpty) ? 'missing_summary_material' : '');
+
+    return {
+      requestId: requestId,
+      sessionId: sessionId,
+      toolName: toolName,
+      toolClass: toolClass,
+      argumentsSha256: argumentsSha256,
+      argumentsSha256Prefix: formatDigestPrefix(argumentsSha256, 12),
+      policyVersion: policyVersion,
+      expiresAtMs: expiresAtMs,
+      requiresLocalFallback: requiresLocalFallback,
+      fallbackReason: fallbackReason,
+      summaryFields: summaryFields,
+      truncated: Boolean(p.truncated),
+      redacted: Boolean(p.redacted),
+      hasMaterial: hasMaterial,
+      blindApproval: blindApproval,
+      blindApprovalReason: blindApprovalReason,
+      isExpired: function (nowMs) {
+        if (!expiresAtMs || expiresAtMs <= 0) return false;
+        const ref = Number.isFinite(nowMs) ? nowMs : Date.now();
+        return ref >= expiresAtMs;
+      },
+    };
+  }
+
   function normalizeRiskLevel(rawRisk, toolName) {
     const r = String(rawRisk || '').trim().toLowerCase();
     if (r === 'critical' || r === 'severe') return 'critical';
@@ -782,7 +1103,8 @@
   function normalizeApprovalCard(params, nowMs) {
     const p = params || {};
     const ref = Number.isFinite(nowMs) ? nowMs : Date.now();
-    const toolName = String(p.toolName || p.tool || '工具');
+    const material = normalizeApprovalMaterial(p);
+    const toolName = material.toolName;
     const risk = normalizeRiskLevel(p.risk || p.riskLevel, toolName);
     const riskLabelMap = {
       low: '低风险',
@@ -795,37 +1117,37 @@
       : (p.input !== undefined ? (typeof p.input === 'string' ? p.input : JSON.stringify(p.input)) : '');
     const summary = String(p.decisionSummary || p.summary || '').trim() ||
       (inputPreview ? ('请求执行 ' + toolName + '：' + inputPreview.slice(0, 120)) : ('请求执行工具 ' + toolName));
-    const argDigest = String(p.argDigest || p.argumentsDigest || p.digest || '').trim() ||
+    const argDigest = material.argumentsSha256Prefix ||
+      String(p.argDigest || p.argumentsDigest || p.digest || '').trim() ||
       (inputPreview ? computeShortDigest(inputPreview) : '');
 
-    let expiresAtMs = 0;
-    if (Number.isFinite(p.expiresAtMs)) {
-      expiresAtMs = p.expiresAtMs;
-    } else if (Number.isFinite(p.deadlineWallMs)) {
-      expiresAtMs = p.deadlineWallMs;
-    } else if (Number.isFinite(p.createdAtMs) && Number.isFinite(p.timeoutMs) && p.timeoutMs > 0) {
-      expiresAtMs = p.createdAtMs + p.timeoutMs;
-    }
+    const expiresAtMs = material.expiresAtMs;
     const remainingSeconds = expiresAtMs > 0 ? Math.max(0, Math.ceil((expiresAtMs - ref) / 1000)) : null;
-
-    const localFallback = Boolean(
-      p.localFallback === true ||
-      p.requiresLocalFallback === true ||
-      p.fallbackRequired === true ||
-      p.executionMode === 'local_fallback'
-    );
+    const localFallback = material.requiresLocalFallback;
 
     return {
-      requestId: String(p.requestId || ''),
+      requestId: material.requestId,
+      sessionId: material.sessionId,
       toolName: toolName,
+      toolClass: material.toolClass,
       risk: risk,
       riskLabel: riskLabelMap[risk] || '中风险',
       summary: summary,
       argDigest: argDigest,
+      argumentsSha256: material.argumentsSha256,
+      argumentsSha256Prefix: material.argumentsSha256Prefix,
+      policyVersion: material.policyVersion,
+      summaryFields: material.summaryFields,
+      hasMaterial: material.hasMaterial,
+      blindApproval: material.blindApproval,
+      blindApprovalReason: material.blindApprovalReason,
       inputPreview: inputPreview,
       expiresAtMs: expiresAtMs,
       remainingSeconds: remainingSeconds,
+      expired: material.isExpired(ref),
       localFallback: localFallback,
+      requiresLocalFallback: localFallback,
+      fallbackReason: material.fallbackReason,
       jobId: p.jobId ? String(p.jobId) : '',
       occurrenceId: p.occurrenceId ? String(p.occurrenceId) : '',
       threadId: p.threadId ? String(p.threadId) : '',
@@ -839,69 +1161,347 @@
   // 节点健康与后台任务/ExperimentRunner reducer(右侧检查器用)
   // -------------------------------------------------------------------------
   const NODE_HEALTH_STATES = {
-    Healthy: { state: 'Healthy', label: '健康', tone: 'ok' },
-    Degraded: { state: 'Degraded', label: '降级', tone: 'warn' },
-    Busy: { state: 'Busy', label: '繁忙', tone: 'busy' },
-    Recovering: { state: 'Recovering', label: '恢复中', tone: 'recovering' },
-    Offline: { state: 'Offline', label: '离线', tone: 'off' },
+    Healthy: { state: 'Healthy', displayState: 'Online/Ready', label: '健康', tone: 'ok' },
+    Degraded: { state: 'Degraded', displayState: 'Degraded', label: '降级', tone: 'warn' },
+    Busy: { state: 'Busy', displayState: 'Busy', label: '繁忙', tone: 'busy' },
+    Recovering: { state: 'Recovering', displayState: 'Recovering', label: '恢复中', tone: 'recovering' },
+    Offline: { state: 'Offline', displayState: 'Offline', label: '离线', tone: 'off' },
+    Unreachable: { state: 'Unreachable', displayState: 'Unreachable', label: '不可达', tone: 'off' },
   };
 
   function normalizeNodeStateName(raw) {
     const s = String(raw || '').trim().toLowerCase();
-    if (s === 'healthy' || s === 'ok' || s === 'online' || s === 'ready') return 'Healthy';
+    if (s === 'healthy' || s === 'ok' || s === 'online' || s === 'ready' || s === 'online/ready') return 'Healthy';
     if (s === 'degraded' || s === 'warn' || s === 'warning' || s === 'partial') return 'Degraded';
     if (s === 'busy' || s === 'running' || s === 'active' || s === 'loaded') return 'Busy';
     if (s === 'recovering' || s === 'reconnecting' || s === 'syncing' || s === 'starting') return 'Recovering';
+    if (s === 'unreachable' || s === 'timeout' || s === 'lost') return 'Unreachable';
     return 'Offline';
   }
 
-  function normalizeNodeHealth(input) {
-    const src = input || {};
+  function readNonNegInt(primary, fallback) {
+    const v = primary !== undefined ? primary : fallback;
+    return (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? Math.floor(v) : 0;
+  }
+
+  function readNullableTimestamp(primary, fallback) {
+    const v = primary !== undefined ? primary : fallback;
+    if (v === null || v === undefined || v === '') return null;
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    const parsed = parseTimestampMs(v);
+    return parsed > 0 ? parsed : null;
+  }
+
+  function getNodeKey(node) {
+    if (!node || typeof node !== 'object') return '';
+    return String(node.nodeId || node.node_id || node.id || node.name || '').trim();
+  }
+
+  function normalizeNodeEntry(node, fallbackUiSeq) {
+    const n = (node && typeof node === 'object') ? node : {};
+    const r = (n.readiness && typeof n.readiness === 'object') ? n.readiness : {};
+    const activeWorkers = readNonNegInt(
+      r.activeWorkers !== undefined ? r.activeWorkers : r.active_workers,
+      n.activeWorkers !== undefined ? n.activeWorkers : n.active_workers
+    );
+    const workerConcurrencyLimit = readNonNegInt(
+      r.workerConcurrencyLimit !== undefined ? r.workerConcurrencyLimit : r.worker_concurrency_limit,
+      n.workerConcurrencyLimit !== undefined ? n.workerConcurrencyLimit : n.worker_concurrency_limit
+    );
+    const activeExperiments = readNonNegInt(
+      r.activeExperiments !== undefined ? r.activeExperiments : r.active_experiments,
+      n.activeExperiments !== undefined ? n.activeExperiments : n.active_experiments
+    );
+    const explicitAlive = typeof r.alive === 'boolean' ? r.alive
+      : (typeof n.alive === 'boolean' ? n.alive : undefined);
+    const explicitOnline = typeof r.online === 'boolean' ? r.online
+      : (typeof n.online === 'boolean' ? n.online : undefined);
+    const explicitAccepting = typeof r.acceptingWork === 'boolean' ? r.acceptingWork
+      : (typeof r.accepting_work === 'boolean' ? r.accepting_work
+        : (typeof n.acceptingWork === 'boolean' ? n.acceptingWork
+          : (typeof n.accepting_work === 'boolean' ? n.accepting_work : undefined)));
+
+    const rawState = n.health || n.nodeState || n.node_state || n.state || n.status || r.state;
     let stateName = 'Offline';
-    if (src.health || src.nodeState || src.state) {
-      stateName = normalizeNodeStateName(src.health || src.nodeState || src.state);
-    } else if (src.recovering || src.reconnecting) {
+    if (rawState) {
+      stateName = normalizeNodeStateName(rawState);
+    } else if (n.recovering || n.reconnecting || r.recovering) {
       stateName = 'Recovering';
-    } else if (!src.connected) {
+    } else if (n.unreachable || r.unreachable) {
+      stateName = 'Unreachable';
+    } else if (explicitAlive === false || explicitOnline === false) {
       stateName = 'Offline';
-    } else if (src.automationAvailable === false || src.degraded) {
+    } else if (n.degraded || r.degraded || n.automationAvailable === false) {
       stateName = 'Degraded';
-    } else if (src.turnRunning || (Number.isFinite(src.activeJobs) && src.activeJobs > 0)) {
+    } else if (n.turnRunning || (Number.isFinite(n.activeJobs) && n.activeJobs > 0) ||
+        (workerConcurrencyLimit > 0 && activeWorkers >= workerConcurrencyLimit)) {
       stateName = 'Busy';
-    } else {
+    } else if (explicitOnline === true || n.connected === true) {
+      stateName = 'Healthy';
+    }
+
+    const nm = NODE_HEALTH_STATES[stateName] || NODE_HEALTH_STATES.Offline;
+    const alive = explicitAlive !== undefined ? explicitAlive
+      : (stateName !== 'Offline' && stateName !== 'Unreachable');
+    const online = explicitOnline !== undefined ? explicitOnline
+      : (stateName === 'Healthy' || stateName === 'Busy' || stateName === 'Degraded');
+    const acceptingWork = explicitAccepting !== undefined ? explicitAccepting
+      : (stateName === 'Healthy' && alive && online &&
+        (workerConcurrencyLimit === 0 || activeWorkers < workerConcurrencyLimit));
+
+    const lastContactRaw = r.lastContactMs !== undefined ? r.lastContactMs
+      : (r.last_contact_ms !== undefined ? r.last_contact_ms
+        : (n.lastContactMs !== undefined ? n.lastContactMs
+          : (n.last_contact_ms !== undefined ? n.last_contact_ms
+            : (n.timestampMs !== undefined ? n.timestampMs : n.timestamp_ms))));
+    const lastContactMs = readNullableTimestamp(lastContactRaw, null);
+
+    const rawUiSeq = n.uiSeq !== undefined ? n.uiSeq
+      : (n.ui_seq !== undefined ? n.ui_seq : (n.seq !== undefined ? n.seq : fallbackUiSeq));
+    const uiSeq = Number.isFinite(rawUiSeq) ? rawUiSeq : 0;
+    const reasonCode = String(
+      r.reasonCode || r.reason_code || n.reasonCode || n.reason_code || ''
+    );
+    const nodeId = getNodeKey(n) || 'local';
+
+    return {
+      nodeId: nodeId,
+      label: String(n.label || n.name || nodeId || '本地节点'),
+      bootId: String(n.bootId || n.boot_id || ''),
+      state: nm.state,
+      displayState: nm.displayState,
+      stateLabel: nm.label,
+      tone: nm.tone,
+      alive: alive,
+      online: online,
+      acceptingWork: acceptingWork,
+      lastContactMs: lastContactMs,
+      activeWorkers: activeWorkers,
+      workerConcurrencyLimit: workerConcurrencyLimit,
+      activeExperiments: activeExperiments,
+      uiSeq: uiSeq,
+      reasonCode: reasonCode,
+      detail: String(n.detail || ''),
+    };
+  }
+
+  function mergeNodeList(existing, incoming) {
+    const out = [];
+    const indexById = new Map();
+    const base = Array.isArray(existing) ? existing : [];
+    for (let i = 0; i < base.length; ++i) {
+      const item = base[i];
+      const key = getNodeKey(item);
+      if (!key) continue;
+      const cloned = Object.assign({}, item);
+      if (item.readiness && typeof item.readiness === 'object') {
+        cloned.readiness = Object.assign({}, item.readiness);
+      }
+      indexById.set(key, out.length);
+      out.push(cloned);
+    }
+    const updates = Array.isArray(incoming)
+      ? incoming
+      : (incoming && typeof incoming === 'object' ? [incoming] : []);
+    for (let i = 0; i < updates.length; ++i) {
+      const patch = updates[i];
+      const key = getNodeKey(patch);
+      if (!key) continue;
+      if (indexById.has(key)) {
+        const idx = indexById.get(key);
+        const prev = out[idx];
+        const merged = Object.assign({}, prev, patch, { nodeId: prev.nodeId || key });
+        if (prev.readiness || patch.readiness) {
+          merged.readiness = Object.assign(
+            {},
+            (prev.readiness && typeof prev.readiness === 'object') ? prev.readiness : {},
+            (patch.readiness && typeof patch.readiness === 'object') ? patch.readiness : {}
+          );
+        }
+        out[idx] = merged;
+      } else {
+        const cloned = Object.assign({}, patch, { nodeId: patch.nodeId || key });
+        if (patch.readiness && typeof patch.readiness === 'object') {
+          cloned.readiness = Object.assign({}, patch.readiness);
+        }
+        indexById.set(key, out.length);
+        out.push(cloned);
+      }
+    }
+    return out;
+  }
+
+  function normalizeNodeHealth(input) {
+    const src = (input && typeof input === 'object') ? input : {};
+    const r = (src.readiness && typeof src.readiness === 'object') ? src.readiness : {};
+    const explicitAlive = typeof r.alive === 'boolean' ? r.alive
+      : (typeof src.alive === 'boolean' ? src.alive : undefined);
+    const explicitOnline = typeof r.online === 'boolean' ? r.online
+      : (typeof src.online === 'boolean' ? src.online : undefined);
+    const explicitAccepting = typeof r.acceptingWork === 'boolean' ? r.acceptingWork
+      : (typeof r.accepting_work === 'boolean' ? r.accepting_work
+        : (typeof src.acceptingWork === 'boolean' ? src.acceptingWork
+          : (typeof src.accepting_work === 'boolean' ? src.accepting_work : undefined)));
+    const activeWorkers = readNonNegInt(
+      r.activeWorkers !== undefined ? r.activeWorkers : r.active_workers,
+      src.activeWorkers !== undefined ? src.activeWorkers : src.active_workers
+    );
+    const workerConcurrencyLimit = readNonNegInt(
+      r.workerConcurrencyLimit !== undefined ? r.workerConcurrencyLimit : r.worker_concurrency_limit,
+      src.workerConcurrencyLimit !== undefined ? src.workerConcurrencyLimit : src.worker_concurrency_limit
+    );
+    const activeExperiments = readNonNegInt(
+      r.activeExperiments !== undefined ? r.activeExperiments : r.active_experiments,
+      src.activeExperiments !== undefined ? src.activeExperiments : src.active_experiments
+    );
+
+    let stateName = 'Offline';
+    if (src.health || src.nodeState || src.node_state || src.state || r.state) {
+      stateName = normalizeNodeStateName(src.health || src.nodeState || src.node_state || src.state || r.state);
+    } else if (src.recovering || src.reconnecting || r.recovering) {
+      stateName = 'Recovering';
+    } else if (src.unreachable || r.unreachable) {
+      stateName = 'Unreachable';
+    } else if (src.connected === false || (src.connected === undefined && (explicitOnline === false || explicitAlive === false))) {
+      stateName = 'Offline';
+    } else if (src.automationAvailable === false || src.degraded || r.degraded) {
+      stateName = 'Degraded';
+    } else if (src.turnRunning || (Number.isFinite(src.activeJobs) && src.activeJobs > 0) ||
+        (workerConcurrencyLimit > 0 && activeWorkers >= workerConcurrencyLimit)) {
+      stateName = 'Busy';
+    } else if (src.connected === true || explicitOnline === true) {
       stateName = 'Healthy';
     }
     const meta = NODE_HEALTH_STATES[stateName] || NODE_HEALTH_STATES.Offline;
     const uiSeq = Number.isFinite(src.uiSeq)
       ? src.uiSeq
-      : (Number.isFinite(src.lastEventSeq) ? src.lastEventSeq : 0);
+      : (Number.isFinite(src.ui_seq) ? src.ui_seq
+        : (Number.isFinite(src.lastEventSeq) ? src.lastEventSeq : 0));
+
+    const alive = explicitAlive !== undefined ? explicitAlive
+      : (stateName !== 'Offline' && stateName !== 'Unreachable');
+    const online = explicitOnline !== undefined ? explicitOnline
+      : (stateName === 'Healthy' || stateName === 'Busy' || stateName === 'Degraded');
+    const acceptingWork = explicitAccepting !== undefined ? explicitAccepting
+      : (stateName === 'Healthy' && alive && online &&
+        (workerConcurrencyLimit === 0 || activeWorkers < workerConcurrencyLimit));
+    const lastContactRaw = r.lastContactMs !== undefined ? r.lastContactMs
+      : (r.last_contact_ms !== undefined ? r.last_contact_ms
+        : (src.lastContactMs !== undefined ? src.lastContactMs : src.last_contact_ms));
+    const lastContactMs = readNullableTimestamp(lastContactRaw, null);
+    const reasonCode = String(
+      r.reasonCode || r.reason_code || src.reasonCode || src.reason_code || ''
+    );
+
     const rawNodes = Array.isArray(src.nodes) ? src.nodes : [];
     const nodes = rawNodes.map(function (n) {
-      const ns = normalizeNodeStateName(n && (n.health || n.state || n.status));
-      const nm = NODE_HEALTH_STATES[ns] || NODE_HEALTH_STATES.Offline;
-      return {
-        nodeId: String((n && (n.nodeId || n.id || n.name)) || 'local'),
-        label: String((n && (n.label || n.name || n.nodeId)) || '本地节点'),
-        state: nm.state,
-        stateLabel: nm.label,
-        tone: nm.tone,
-        uiSeq: Number.isFinite(n && n.uiSeq) ? n.uiSeq : uiSeq,
-        detail: String((n && n.detail) || ''),
-      };
+      return normalizeNodeEntry(n, uiSeq);
     });
     return {
       state: meta.state,
+      displayState: meta.displayState,
       label: meta.label,
       tone: meta.tone,
+      alive: alive,
+      online: online,
+      acceptingWork: acceptingWork,
+      lastContactMs: lastContactMs,
+      activeWorkers: activeWorkers,
+      workerConcurrencyLimit: workerConcurrencyLimit,
+      activeExperiments: activeExperiments,
       uiSeq: uiSeq,
-      bootId: String(src.bootId || ''),
+      reasonCode: reasonCode,
+      bootId: String(src.bootId || src.boot_id || ''),
       detail: String(src.detail || ''),
       nodes: nodes,
     };
   }
 
+  const EXPERIMENT_STATE_MAP = {
+    starting: { state: 'starting', status: 'queued', label: '启动中' },
+    queued: { state: 'starting', status: 'queued', label: '启动中' },
+    pending: { state: 'starting', status: 'queued', label: '启动中' },
+    running: { state: 'running', status: 'running', label: '运行中' },
+    active: { state: 'running', status: 'running', label: '运行中' },
+    claimed: { state: 'running', status: 'running', label: '运行中' },
+    succeeded: { state: 'succeeded', status: 'done', label: '已完成' },
+    done: { state: 'succeeded', status: 'done', label: '已完成' },
+    completed: { state: 'succeeded', status: 'done', label: '已完成' },
+    failed: { state: 'failed', status: 'failed', label: '失败' },
+    error: { state: 'failed', status: 'failed', label: '失败' },
+    cancelled: { state: 'cancelled', status: 'cancelled', label: '已取消' },
+    canceled: { state: 'cancelled', status: 'cancelled', label: '已取消' },
+    indeterminate: { state: 'indeterminate', status: 'indeterminate', label: '结果不确定' },
+    needs_verification: { state: 'needs_verification', status: 'needs_verification', label: '待核验' },
+    needs_review: { state: 'needs_verification', status: 'needs_verification', label: '待核验' },
+  };
+
+  function normalizeExperimentJob(job) {
+    const j = (job && typeof job === 'object') ? job : {};
+    const jobId = String(j.jobId || j.job_id || j.id || '');
+    const sessionId = String(j.sessionId || j.session_id || '');
+    const clientJobId = String(j.clientJobId || j.client_job_id || '');
+    const jobNonce = String(j.jobNonce || j.job_nonce || '');
+    const rawState = String(j.state || j.status || 'starting').trim().toLowerCase();
+    let mapped = EXPERIMENT_STATE_MAP[rawState];
+    if (!mapped && rawState === 'settled') {
+      const outcome = String(j.outcome || '').trim().toLowerCase();
+      mapped = EXPERIMENT_STATE_MAP[outcome] || EXPERIMENT_STATE_MAP.needs_verification;
+    }
+    if (!mapped) {
+      mapped = EXPERIMENT_STATE_MAP.indeterminate;
+    }
+
+    const rawExit = j.exitCode !== undefined ? j.exitCode : j.exit_code;
+    const exitCode = (typeof rawExit === 'number' && Number.isFinite(rawExit)) ? rawExit : null;
+    const cancelRequested = Boolean(j.cancelRequested === true || j.cancel_requested === true);
+    const rawErr = j.errorCode !== undefined ? j.errorCode
+      : (j.error_code !== undefined ? j.error_code : (j.error && typeof j.error === 'string' ? j.error : null));
+    const errorCode = rawErr ? String(rawErr) : null;
+    const fullLogError = String(j.fullLogError || j.full_log_error || '');
+    const fullLogDisabled = Boolean(
+      j.fullLogDisabled === true ||
+      j.full_log_disabled === true ||
+      j.logsMode === 'disabled' ||
+      errorCode === 'runner.full_log_sync_disabled' ||
+      fullLogError === 'runner.full_log_sync_disabled'
+    );
+    const logsPreview = String(
+      j.logsPreview !== undefined ? j.logsPreview
+        : (j.logs_preview !== undefined ? j.logs_preview
+          : (j.logTail !== undefined ? j.logTail
+            : (j.log_tail !== undefined ? j.log_tail : (j.detail || ''))))
+    );
+    const canStop = (mapped.state === 'starting' || mapped.state === 'running') && !cancelRequested;
+
+    return {
+      jobId: jobId,
+      sessionId: sessionId,
+      clientJobId: clientJobId,
+      jobNonce: jobNonce,
+      title: String(j.title || j.name || j.prompt || clientJobId || jobId || '未命名实验'),
+      kind: 'experiment',
+      kindLabel: '实验',
+      state: mapped.state,
+      status: mapped.status,
+      statusLabel: mapped.label,
+      outcome: String(j.outcome || (mapped.state === 'succeeded' ? 'succeeded' : (mapped.state === 'failed' ? 'failed' : (mapped.state === 'cancelled' ? 'cancelled' : '')))),
+      exitCode: exitCode,
+      cancelRequested: cancelRequested,
+      errorCode: errorCode,
+      logsPreview: logsPreview,
+      fullLogDisabled: fullLogDisabled,
+      progress: Number.isFinite(j.progress) ? Math.max(0, Math.min(1, j.progress)) : null,
+      canStop: canStop,
+      updatedAtMs: parseTimestampMs(j.updatedAtMs || j.updated_at_ms || j.createdAtMs || j.created_at_ms),
+    };
+  }
+
   function normalizeJobEntry(task) {
     const t = task || {};
+    if (t.kind === 'experiment' || t.runner === 'experiment') {
+      return normalizeExperimentJob(t);
+    }
     const latest = t.latest || {};
     const schedule = t.schedule || {};
     const rawState = String(latest.state || t.status || t.state || 'scheduled').toLowerCase();
@@ -909,6 +1509,8 @@
     let status = 'queued';
     if (t.state === 'cancelled' || rawOutcome === 'cancelled') status = 'cancelled';
     else if (t.state === 'paused' || rawState === 'paused') status = 'paused';
+    else if (rawState === 'indeterminate' || rawOutcome === 'indeterminate') status = 'indeterminate';
+    else if (rawState === 'needs_verification' || rawOutcome === 'needs_verification') status = 'needs_verification';
     else if (rawState === 'claimed' || rawState === 'running' || rawState === 'active') status = 'running';
     else if (rawState === 'settled' || rawState === 'completed' || rawState === 'done') {
       status = rawOutcome === 'failed' ? 'failed' : (rawOutcome === 'needs_review' ? 'warn' : 'done');
@@ -922,10 +1524,10 @@
       warn: '待核对',
       failed: '失败',
       cancelled: '已取消',
+      indeterminate: '结果不确定',
+      needs_verification: '待核验',
     };
-    const kind = t.kind === 'experiment' || t.runner === 'experiment'
-      ? 'experiment'
-      : (schedule.kind && schedule.kind !== 'once' ? 'recurring' : 'task');
+    const kind = schedule.kind && schedule.kind !== 'once' ? 'recurring' : 'task';
     const kindLabelMap = { experiment: '实验', recurring: '周期', task: '任务' };
     const logsPreview = String(
       t.logsPreview ||
@@ -961,6 +1563,9 @@
     if (ev.type === 'snapshot' && Array.isArray(ev.tasks)) {
       return ev.tasks.map(normalizeJobEntry);
     }
+    if (ev.type === 'experiment_snapshot' && Array.isArray(ev.jobs)) {
+      return ev.jobs.map(normalizeExperimentJob);
+    }
     if (ev.type === 'upsert' && ev.job) {
       const normalized = normalizeJobEntry(ev.job);
       if (!normalized.jobId) return list;
@@ -969,6 +1574,10 @@
         const merged = Object.assign({}, list[idx], normalized);
         if (!normalized.logsPreview && list[idx].logsPreview) {
           merged.logsPreview = list[idx].logsPreview;
+        }
+        if (list[idx].fullLogDisabled && !normalized.fullLogDisabled &&
+            ev.job.fullLogDisabled === undefined && ev.job.full_log_disabled === undefined) {
+          merged.fullLogDisabled = true;
         }
         list[idx] = merged;
       } else {
@@ -988,15 +1597,27 @@
     if (ev.type === 'status' && ev.jobId) {
       const idx = list.findIndex(function (j) { return j.jobId === String(ev.jobId); });
       if (idx >= 0) {
-        list[idx] = normalizeJobEntry(Object.assign({}, list[idx], {
-          state: ev.state || list[idx].state,
-          latest: {
-            state: ev.occurrenceState || ev.status || list[idx].status,
-            outcome: ev.outcome || list[idx].outcome,
-            detail: ev.detail || '',
-          },
-          logsPreview: ev.logsPreview !== undefined ? ev.logsPreview : list[idx].logsPreview,
-        }));
+        const prev = list[idx];
+        if (prev.kind === 'experiment') {
+          list[idx] = normalizeExperimentJob(Object.assign({}, prev, {
+            state: ev.state || ev.status || prev.state,
+            exitCode: ev.exitCode !== undefined ? ev.exitCode : (ev.exit_code !== undefined ? ev.exit_code : prev.exitCode),
+            cancelRequested: ev.cancelRequested !== undefined ? ev.cancelRequested : (ev.cancel_requested !== undefined ? ev.cancel_requested : prev.cancelRequested),
+            errorCode: ev.errorCode !== undefined ? ev.errorCode : (ev.error_code !== undefined ? ev.error_code : prev.errorCode),
+            fullLogDisabled: ev.fullLogDisabled !== undefined ? ev.fullLogDisabled : (ev.full_log_disabled !== undefined ? ev.full_log_disabled : prev.fullLogDisabled),
+            logsPreview: ev.logsPreview !== undefined ? ev.logsPreview : prev.logsPreview,
+          }));
+        } else {
+          list[idx] = normalizeJobEntry(Object.assign({}, prev, {
+            state: ev.state || prev.state,
+            latest: {
+              state: ev.occurrenceState || ev.status || prev.status,
+              outcome: ev.outcome || prev.outcome,
+              detail: ev.detail || '',
+            },
+            logsPreview: ev.logsPreview !== undefined ? ev.logsPreview : prev.logsPreview,
+          }));
+        }
       }
       return list;
     }
@@ -1051,12 +1672,11 @@
       case 'node/status':
       case 'assistant/node/status':
         if (Array.isArray(params.nodes)) {
-          state.nodes = params.nodes.slice();
-        } else if (params.nodeId || params.id) {
-          const nid = String(params.nodeId || params.id);
-          const idx = state.nodes.findIndex(function (n) { return String(n.nodeId || n.id) === nid; });
-          if (idx >= 0) state.nodes[idx] = Object.assign({}, state.nodes[idx], params);
-          else state.nodes.push(params);
+          state.nodes = params.replace === true
+            ? mergeNodeList([], params.nodes)
+            : mergeNodeList(state.nodes, params.nodes);
+        } else if (getNodeKey(params)) {
+          state.nodes = mergeNodeList(state.nodes, params);
         }
         break;
       case 'task/snapshot':
@@ -1072,9 +1692,9 @@
         break;
       case 'experiment/event':
         state.jobs = reduceJobState(state.jobs, {
-          type: params.jobId ? 'upsert' : 'snapshot',
+          type: (params.jobId || params.job_id || (params.job && (params.job.jobId || params.job.job_id))) ? 'upsert' : 'experiment_snapshot',
           job: Object.assign({ kind: 'experiment' }, params.job || params),
-          tasks: params.tasks,
+          jobs: params.jobs || params.tasks,
         });
         break;
       case 'assistant/approval/request':
@@ -1235,16 +1855,23 @@
     // 侧栏筛选与时间
     filterThreads: filterThreads,
     formatRelativeTime: formatRelativeTime,
-    // 工具卡片与审批规范化
+    // 工具卡片、preview/full 与审批规范化
     computeShortDigest: computeShortDigest,
     splitOutputPreview: splitOutputPreview,
     formatDurationMs: formatDurationMs,
     extractToolMeta: extractToolMeta,
+    normalizeToolResultPayload: normalizeToolResultPayload,
+    assembleResultChunks: assembleResultChunks,
+    formatDigestPrefix: formatDigestPrefix,
+    normalizeApprovalMaterial: normalizeApprovalMaterial,
     normalizeRiskLevel: normalizeRiskLevel,
     normalizeApprovalCard: normalizeApprovalCard,
-    // 节点健康与后台任务 reducer
+    // 节点健康与后台任务/实验 reducer
     NODE_HEALTH_STATES: NODE_HEALTH_STATES,
+    normalizeNodeEntry: normalizeNodeEntry,
+    mergeNodeList: mergeNodeList,
     normalizeNodeHealth: normalizeNodeHealth,
+    normalizeExperimentJob: normalizeExperimentJob,
     normalizeJobEntry: normalizeJobEntry,
     reduceJobState: reduceJobState,
     createAssistantUiState: createAssistantUiState,

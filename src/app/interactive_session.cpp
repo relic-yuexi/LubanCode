@@ -986,7 +986,9 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
             lubancode::app::TryRunCompact(/*midturn=*/false, MakeCompactInputs());
         }
     } else {
-        main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+        if (MainAgent() != nullptr) {
+            MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
+        }
         if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
             agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
         }

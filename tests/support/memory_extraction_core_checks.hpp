@@ -117,7 +117,7 @@ inline void Request(const Port& port,const char* module) {
     Backend backend; backend.done.usage.input_tokens=11; backend.done.usage.output_tokens=7;
     agent::BackgroundCallAccounting accounting; accounting.usage.input_tokens=3;
     Recorder recorder;
-    const auto result=port.run(backend,"actual-model","explicit prompt","frozen material",0,"future-level",&accounting,&recorder,nullptr);
+    const auto result=port.run(backend,"actual-model","explicit prompt","frozen material",0,"future-level",&accounting,&recorder,nullptr,{});
     REQUIRE(result.has_value()); CHECK(backend.calls==1); CHECK(backend.request.model=="actual-model");
     CHECK(backend.request.system=="explicit prompt"); CHECK(backend.request.reasoning_effort=="future-level");
     CHECK(backend.request.max_tokens==4096); CHECK(backend.request.tools.empty());
@@ -135,7 +135,7 @@ inline void Request(const Port& port,const char* module) {
     overflow.done.usage.cache_read_tokens = 7;
     overflow.done.usage.cache_creation_tokens = 11;
     overflow.done.usage.output_reasoning_tokens = 1;
-    REQUIRE(port.run(overflow,"actual-model","explicit prompt","frozen material",0,"",&bounded,nullptr,nullptr).has_value());
+    REQUIRE(port.run(overflow,"actual-model","explicit prompt","frozen material",0,"",&bounded,nullptr,nullptr,{}).has_value());
     CHECK(bounded.usage.input_tokens == 3);
     CHECK(bounded.usage.output_tokens == 5);
     CHECK(bounded.usage.cache_read_tokens == 7);
@@ -145,7 +145,7 @@ inline void Request(const Port& port,const char* module) {
     CHECK(reasoning.arithmetic_overflow);
     CHECK(reasoning.omitted == 1);
     overflow.fail = true;
-    const auto partial = port.run(overflow,"actual-model","explicit prompt","frozen material",0,"",&bounded,nullptr,nullptr);
+    const auto partial = port.run(overflow,"actual-model","explicit prompt","frozen material",0,"",&bounded,nullptr,nullptr,{});
     REQUIRE_FALSE(partial.has_value());
     CHECK(partial.error().code == core::ExtractionErrorCode::TransportFailed);
     CHECK(bounded.usage.input_tokens == 6); CHECK(bounded.usage.output_tokens == 10);
@@ -194,7 +194,7 @@ inline void Finish(const Port& port,const char* module) {
     sampled.ok=false; sampled.error={api::ErrorKind::Cancelled,"timeout",0}; sampled.error.api_code="local_deadline";
     CHECK(port.finish(sampled).error().code==core::ExtractionErrorCode::DeadlineTimeout);
     Backend backend; backend.cancelled=true; std::atomic<bool> cancel{true}; Recorder recorder;
-    const auto result=port.run(backend,"model","prompt","material",0,"",nullptr,&recorder,&cancel);
+    const auto result=port.run(backend,"model","prompt","material",0,"",nullptr,&recorder,&cancel,{});
     REQUIRE_FALSE(result.has_value()); CHECK(result.error().code==core::ExtractionErrorCode::TransportFailed); CHECK(recorder.cancelled==1);
     Mark(module,"finish");
 }

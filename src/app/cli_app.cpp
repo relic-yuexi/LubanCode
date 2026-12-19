@@ -3,6 +3,7 @@
 
 #include "app/cli_options.hpp"
 #include "app/assistant_host.hpp"  // 常驻助理 Web 主界面单 W1:assistant 子命令宿主
+#include "app/remote_command.hpp"  // 分布式 Control/Node 子命令入口
 #include "app/launcher.hpp"  // GitHubRelease自动更新单 P1:固定启动器转发
 #include "app/interactive_session.hpp"
 #include "app/session_stack.hpp"  // 组合根装配件(会话终章)
@@ -208,7 +209,10 @@ void PrintHelp() {
     }
     std::cout << tr("help.keys")
               << trf("help.config", lubancode::config::kDefaultTheme,
-                     lubancode::config::kDefaultContextWindowTokens);
+                     lubancode::config::kDefaultContextWindowTokens)
+              << "\nDistributed mode:\n"
+              << "  lubancode control <serve|token-create|nodes|status> --config <path>\n"
+              << "  lubancode node <serve|status> --config <path> [--runner-state-root DIR --runner-id ID] [--sandbox host|boxed|nvx]\n";
 }
 
 // /tools 命令:列工具三态——核心(恒在)/已加载的延迟工具/延迟未加载,
@@ -799,6 +803,12 @@ int RunCli(const std::vector<std::string>& args) {
             return 1;
         }
         return 0;
+    }
+
+    if (args.size() >= 2 && (args[1] == "control" || args[1] == "node")) {
+        const std::vector<std::string> sub_args(args.begin() + 2, args.end());
+        return args[1] == "control" ? RunControlCommand(sub_args)
+                                    : RunNodeCommand(sub_args);
     }
 
     // i18n 早初始化:--help/--version 在读配置之前就要打印,先扫语言包、按

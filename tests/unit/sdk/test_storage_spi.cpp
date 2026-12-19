@@ -7,6 +7,8 @@
 #include <lubancore/storage.hpp>
 
 using namespace lubancore::storage::v1;
+using lubancore::Error;
+using lubancore::Result;
 
 namespace {
 

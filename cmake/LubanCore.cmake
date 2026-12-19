@@ -32,6 +32,7 @@ add_library(lubancore_sdk SHARED
   src/sdk/result_projection.cpp
   src/sdk/storage.cpp
   src/sdk/managed.cpp
+  src/sdk/tenant_runtime.cpp
   src/sdk/workflow.cpp
   src/sdk/dynamic_extensions.cpp
   src/sdk/adapters.cpp)

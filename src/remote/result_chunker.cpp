@@ -48,10 +48,25 @@ std::string RedactFullText(std::string_view text, const runtime::SecretRedactor&
         return "[REDACTED:private_key]";
     }
     const std::string known_redacted = secrets.Redact(text);
-    if (!hits.empty() && known_redacted != text) {
+    if (hits.empty()) {
+        return known_redacted;
+    }
+    if (known_redacted == text) {
+        return privacy::RedactSecrets(text);
+    }
+    const bool clean_hit_boundaries = std::all_of(hits.begin(), hits.end(), [&](const privacy::SecretHit& hit) {
+        const std::string_view span = text.substr(hit.offset, hit.length);
+        const std::string redacted_span = secrets.Redact(span);
+        return redacted_span == span || redacted_span == "[REDACTED]";
+    });
+    const std::string pattern_then_known = secrets.Redact(privacy::RedactSecrets(text));
+    const std::string known_then_pattern = privacy::RedactSecrets(known_redacted);
+    if (!clean_hit_boundaries || !privacy::ScanSecrets(known_then_pattern).empty() ||
+        secrets.Redact(known_then_pattern) != known_then_pattern ||
+        !privacy::ScanSecrets(pattern_then_known).empty()) {
         return "[REDACTED]";
     }
-    return hits.empty() ? known_redacted : privacy::RedactSecrets(text);
+    return known_then_pattern;
 }
 
 std::expected<void, ResultChunkError> CheckFullAuthorization(
@@ -373,7 +388,7 @@ std::expected<ChunkReassembler, ResultChunkError> ChunkReassembler::Create(
         max_total_bytes > kMaxChunkedResultTotalBytes) {
         return std::unexpected(ResultChunkError::InvalidOptions);
     }
-    for (const std::string* value : {
+    for (const std::string* value : std::initializer_list<const std::string*>{
              &expected_identity.session_id, &expected_identity.tool_call_id,
              &expected_identity.result_id, &expected_identity.operation_id,
              &expected_identity.turn_id, &expected_identity.persisted_event_id,

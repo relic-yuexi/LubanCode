@@ -382,8 +382,9 @@ Result<ExtensionHandle> ExtensionRegistry::Load(ExtensionManifest manifest, Load
                 "extension was loaded concurrently: " + manifest.id
             });
         }
+        std::string entry_id = manifest.id;
         impl_->entries.emplace(
-            manifest.id,
+            std::move(entry_id),
             Impl::Entry{std::move(manifest), handle, std::move(options.on_phase_change), native_module});
     }
 

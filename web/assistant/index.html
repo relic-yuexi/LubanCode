@@ -323,17 +323,32 @@
     <section class="inspector-section" aria-label="节点健康">
       <div class="inspector-section-head">
         <h3>节点状态</h3>
-        <span id="inspector-node-badge" class="health-pill off">
-          <span class="health-dot" aria-hidden="true"></span>
-          <span id="inspector-node-state">Offline</span>
-        </span>
+        <div class="inspector-head-actions">
+          <button type="button" id="inspector-node-refresh" class="mini-button">刷新</button>
+          <span id="inspector-node-badge" class="health-pill off">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="inspector-node-state">Offline</span>
+          </span>
+        </div>
       </div>
       <dl class="inspector-kv">
         <dt>uiSeq</dt><dd><code id="inspector-ui-seq">0</code></dd>
         <dt>连接</dt><dd id="inspector-conn-detail">等待连接</dd>
         <dt>bootId</dt><dd><code id="inspector-boot-id">-</code></dd>
+        <dt>目标节点</dt><dd><code id="inspector-selected-node">local</code></dd>
       </dl>
       <ul id="inspector-node-list" class="inspector-node-list"></ul>
+    </section>
+
+    <section class="inspector-section inspector-experiments-section" aria-label="ExperimentRunner 实验">
+      <div class="inspector-section-head">
+        <h3>ExperimentRunner</h3>
+        <div class="inspector-head-actions">
+          <button type="button" id="inspector-experiment-refresh" class="mini-button">刷新</button>
+        </div>
+      </div>
+      <ul id="inspector-experiment-list" class="inspector-experiment-list" aria-live="polite"></ul>
+      <p id="inspector-experiment-empty" class="hint">当前没有 ExperimentRunner 任务。</p>
     </section>
 
     <section class="inspector-section inspector-jobs-section" aria-label="后台任务与实验">

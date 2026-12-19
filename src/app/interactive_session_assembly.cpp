@@ -1139,8 +1139,8 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
                                        active_provider, *current_model,
                                        launch_control.has_value() ? &*launch_control : nullptr,
                                        theme);
-            if (main_agent.has_value()) {
-                main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+            if (MainAgent() != nullptr) {
+                MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
             }
             if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
                 agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
@@ -1906,8 +1906,8 @@ void TerminalSessionController::AssembleDispatchContext() {
     materials.model.apply_context_window = [this](std::size_t tokens) {
         // 上下文预算单 §三:目录应用走配置来路。
         context_tracker.SetWindowBudget(tokens, lubancode::cli::ContextWindowSource::Config);
-        if (main_agent.has_value()) {
-            main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+        if (MainAgent() != nullptr) {
+            MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
         }
         if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
             agent_tool->SetContextWindowTokens(context_tracker.window_tokens());

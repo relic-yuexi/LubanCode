@@ -22,12 +22,20 @@
 #include "tools/agent_message_tool.hpp"
 #include "tools/agent_watch_tool.hpp"  // 监督器单 P1-0:main 的 agent_watch(整棵树 + diagnostic)
 #include "tools/background_output.hpp"
+#include "tools/edit_file.hpp"
 #include "tools/lua_tool.hpp"
 #include "tools/lsp_tool.hpp"
 #include "tools/path_utils.hpp"
+#include "tools/read_file.hpp"
 #include "tools/run_command.hpp"
+#include "tools/search.hpp"
+#include "tools/search_ripgrep.hpp"
+#include "tools/skill_tool.hpp"
 #include "tools/terminal_session_tool.hpp"  // POSIX 交互终端(PTY 会话);Windows 不注册
 #include "tools/tool_search.hpp"
+#include "tools/web_fetch.hpp"
+#include "tools/web_search.hpp"
+#include "tools/write_file.hpp"
 
 namespace lubancode::app {
 
@@ -382,17 +390,6 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
         for (auto& wrapped : wrapped_plugins) {
             mounted_line("plugin.native", wrapped.stem, wrapped.tools.size());
             for (auto& tool : wrapped.tools) {
-                if (report) {
-                    mounted.push_back({tool->name(), "DLL"});
-                }
-            }
-            }
-        }
-        for (auto& wrapped : wrapped_plugins) {
-            if (report) {
-                std::cout << trf("plugin.mounted_line", wrapped.stem, wrapped.tools.size()) << "\n";
-            }
-            for (auto& tool : wrapped.tools) {
                 if (harness != nullptr && !harness->AllowsTool(tool->name())) {
                     continue;
                 }
@@ -413,18 +410,16 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
         // mutex 串行、文件名稳定排序;新:profile 分级、指令预算、内存帽、
         // 取消链)。第二遍调用(main/sub 各一遍)只造轻 adapter,不重扫。
         std::vector<std::string> lua_warnings = lua_runtime.LoadDirectory(plugins_dir);
-        if (report) {
-            for (auto& warning : lua_warnings) {
-                std::cout << theme.error << warning << theme.reset << "\n";
-                warnings.push_back(std::move(warning));
+        for (auto& message : lua_warnings) {
+            warning("plugin.lua", message);
+            if (report) warnings.push_back(std::move(message));
+        }
+        for (const auto& record : lua_runtime.records()) {
+            if (harness != nullptr && !harness->AllowsTool(record.tool_name)) {
+                continue;
             }
-            for (const auto& record : lua_runtime.records()) {
-                if (harness != nullptr && !harness->AllowsTool(record.tool_name)) {
-                    continue;
-                }
-                std::cout << trf("plugin.mounted_line", record.id, 1) << "\n";
-                mounted.push_back({record.tool_name, "lua"});
-            }
+            mounted_line("plugin.lua", record.id, 1);
+            if (report) mounted.push_back({record.tool_name, "lua"});
         }
         for (auto& adapter : lua_runtime.MakeAdapters()) {
             if (harness != nullptr && !harness->AllowsTool(adapter->name())) {
@@ -436,29 +431,6 @@ void MountPlugins(lubancode::tools::PluginHost& plugin_host, lubancode::runtime:
             registration.tool = std::move(adapter);
             registry.Register(std::move(registration));
         }
-    }
-
-    if (!plugins_dir.empty()) {
-    // Lua 插件:第 4 步起走 EmbeddedLuaRuntime(引擎不变:每文件一 state、
-    // mutex 串行、文件名稳定排序;新:profile 分级、指令预算、内存帽、
-    // 取消链)。第二遍调用(main/sub 各一遍)只造轻 adapter,不重扫。
-    std::vector<std::string> lua_warnings = lua_runtime.LoadDirectory(plugins_dir);
-    for (auto& message : lua_warnings) {
-        warning("plugin.lua", message);
-        if (report) warnings.push_back(std::move(message));
-    }
-    for (const auto& record : lua_runtime.records()) {
-        mounted_line("plugin.lua", record.id, 1);
-        if (report) mounted.push_back({record.tool_name, "lua"});
-    }
-    for (auto& adapter : lua_runtime.MakeAdapters()) {
-        // 旧门按 builtin 记账——独立 .lua 单文件插件走新门带上真实来源。
-        lubancode::tools::ToolRegistration registration;
-        registration.source_kind = lubancode::tools::ToolSourceKind::PluginLua;
-        registration.tool = std::move(adapter);
-        registry.Register(std::move(registration));
-    }
-
     }
     // process 插件(plugin.json 一插件一目录,plugins 单第 7 步挂进):Scan
     // 一次(manifest 钉 shared_ptr),每张 registry 各造一枚 adapter。挂载
@@ -669,6 +641,7 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, lubancode::api
                            ToolAssemblyDiagnosticSeverity::Info, "package", staged.canonical_id,
                            {staged.canonical_id, std::to_string(staged.manifest->tools.size()),
                             staged.package_id + " " + staged.package_version});
+        }
         } else {
             package_code_.plugins.clear();
         }

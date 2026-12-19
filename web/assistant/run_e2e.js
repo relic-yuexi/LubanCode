@@ -1341,6 +1341,418 @@ function runCoreUnitTests() {
     ui.resolvedApprovals.length === 1 &&
     ui.resolvedApprovals[0].outcome === 'accepted' &&
     afterLog[0].logsPreview === 'epoch 1\nepoch 2', JSON.stringify({ ui, afterLog }));
+
+  // 8. 远程节点健康（含 Unreachable 与独立 alive/online/acceptingWork）及 mergeNodeList
+  const nodeReady = core.normalizeNodeHealth({
+    nodeId: 'gpu-1',
+    state: 'online/ready',
+    alive: true,
+    online: true,
+    acceptingWork: true,
+    lastContactMs: now - 5000,
+    activeWorkers: 1,
+    workerConcurrencyLimit: 4,
+    activeExperiments: 2,
+    uiSeq: 99,
+    reasonCode: '',
+  });
+  const nodeAliveOffline = core.normalizeNodeHealth({
+    readiness: {
+      state: 'offline',
+      alive: true,
+      online: false,
+      acceptingWork: false,
+      lastContactMs: now - 60000,
+      activeWorkers: 0,
+      workerConcurrencyLimit: 4,
+      activeExperiments: 0,
+      reasonCode: 'control_disconnected',
+    },
+    uiSeq: 100,
+  });
+  const nodeUnreachable = core.normalizeNodeHealth({
+    state: 'unreachable',
+    alive: false,
+    online: false,
+    acceptingWork: false,
+    reasonCode: 'heartbeat_timeout',
+  });
+  ok('normalizeNodeHealth 区分五态+Unreachable 并保持 alive/online/acceptingWork 独立',
+    nodeReady.state === 'Healthy' &&
+    nodeReady.displayState === 'Online/Ready' &&
+    nodeReady.alive === true &&
+    nodeReady.online === true &&
+    nodeReady.acceptingWork === true &&
+    nodeReady.activeWorkers === 1 &&
+    nodeReady.workerConcurrencyLimit === 4 &&
+    nodeReady.activeExperiments === 2 &&
+    nodeReady.uiSeq === 99 &&
+    nodeAliveOffline.state === 'Offline' &&
+    nodeAliveOffline.alive === true &&
+    nodeAliveOffline.online === false &&
+    nodeAliveOffline.acceptingWork === false &&
+    nodeAliveOffline.reasonCode === 'control_disconnected' &&
+    nodeUnreachable.state === 'Unreachable' &&
+    nodeUnreachable.displayState === 'Unreachable' &&
+    nodeUnreachable.reasonCode === 'heartbeat_timeout' &&
+    core.normalizeNodeHealth({ state: 'busy' }).state === 'Busy' &&
+    core.normalizeNodeHealth({ state: 'degraded' }).state === 'Degraded' &&
+    core.normalizeNodeHealth({ state: 'recovering' }).state === 'Recovering',
+    JSON.stringify({ nodeReady, nodeAliveOffline, nodeUnreachable }));
+
+  const existingNodes = [
+    { nodeId: 'gpu-1', label: 'GPU Node 1', state: 'Healthy', activeWorkers: 1, readiness: { alive: true, online: true, acceptingWork: true } },
+    { nodeId: 'cpu-1', label: 'CPU Node 1', state: 'Healthy', activeWorkers: 0 },
+  ];
+  const mergedNodes = core.mergeNodeList(existingNodes, [
+    { nodeId: 'gpu-1', state: 'Busy', activeWorkers: 4, readiness: { acceptingWork: false }, reasonCode: 'at_capacity' },
+    { nodeId: 'gpu-2', label: 'GPU Node 2', state: 'Recovering' },
+  ]);
+  ok('mergeNodeList 按 nodeId 去重、局部更新 readiness 且不修改原数组',
+    mergedNodes.length === 3 &&
+    existingNodes.length === 2 &&
+    existingNodes[0].state === 'Healthy' &&
+    mergedNodes[0].label === 'GPU Node 1' &&
+    mergedNodes[0].state === 'Busy' &&
+    mergedNodes[0].activeWorkers === 4 &&
+    mergedNodes[0].readiness.alive === true &&
+    mergedNodes[0].readiness.acceptingWork === false &&
+    mergedNodes[0].reasonCode === 'at_capacity' &&
+    mergedNodes[2].nodeId === 'gpu-2', JSON.stringify(mergedNodes));
+
+  // 9. preview/full 结果规范化与分块校验重组
+  const resPreview = core.normalizeToolResultPayload({
+    mode: 'preview',
+    truncated: true,
+    text: 'head...',
+    originalBytes: 4096,
+    policyVersion: 'pol-1',
+  });
+  const resFull = core.normalizeToolResultPayload({
+    mode: 'full',
+    truncated: false,
+    text: 'full body',
+    originalBytes: 9,
+    policyVersion: 'pol-1',
+  });
+  const resDisabled = core.normalizeToolResultPayload({
+    mode: 'full',
+    text: 'should not claim full',
+    error: { code: -32001, data: { code: 'full_result_sync_disabled' } },
+  });
+  const resWorkerDisabled = core.normalizeToolResultPayload({
+    errorCode: 'worker.full_result_sync_disabled',
+  });
+  ok('normalizeToolResultPayload 区分 preview / full / full_result_sync_disabled',
+    resPreview.mode === 'preview' && resPreview.truncated === true && resPreview.fullDisabled === false &&
+    resPreview.originalBytes === 4096 && resPreview.policyVersion === 'pol-1' &&
+    resFull.mode === 'full' && resFull.truncated === false && resFull.text === 'full body' &&
+    resDisabled.fullDisabled === true && resDisabled.mode === 'preview' &&
+    resDisabled.errorCode === 'full_result_sync_disabled' &&
+    resWorkerDisabled.fullDisabled === true && resWorkerDisabled.errorCode === 'worker.full_result_sync_disabled',
+    JSON.stringify({ resPreview, resFull, resDisabled, resWorkerDisabled }));
+
+  const assembledOk = core.assembleResultChunks([
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 2, byte_offset: 0, total_bytes: 11, data: 'hello ' },
+    { transfer_id: 'tr-1', chunk_index: 1, total_chunks: 2, byte_offset: 6, total_bytes: 11, data: 'world' },
+  ]);
+  const assembledCamel = core.assembleResultChunks([
+    { transferId: 'tr-2', chunkIndex: 0, totalChunks: 2, data: '你好' },
+    { transferId: 'tr-2', chunkIndex: 1, totalChunks: 2, data: '世界' },
+  ]);
+  const assembledMissing = core.assembleResultChunks([
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 2, data: 'only-first' },
+  ]);
+  const assembledGap = core.assembleResultChunks([
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 3, data: 'a' },
+    { transfer_id: 'tr-1', chunk_index: 2, total_chunks: 3, data: 'c' },
+  ]);
+  const assembledMismatch = core.assembleResultChunks([
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 2, data: 'a' },
+    { transfer_id: 'tr-OTHER', chunk_index: 1, total_chunks: 2, data: 'b' },
+  ]);
+  const assembledDup = core.assembleResultChunks([
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 2, data: 'a' },
+    { transfer_id: 'tr-1', chunk_index: 0, total_chunks: 2, data: 'a' },
+  ]);
+  ok('assembleResultChunks 校验顺序/transfer_id/total_chunks 且拒收残片',
+    assembledOk.ok === true && assembledOk.text === 'hello world' &&
+    assembledCamel.ok === true && assembledCamel.text === '你好世界' &&
+    assembledMissing.ok === false && assembledMissing.error === 'result_chunk_incomplete_transfer' &&
+    assembledGap.ok === false && assembledGap.error === 'result_chunk_out_of_order' &&
+    assembledMismatch.ok === false && assembledMismatch.error === 'result_chunk_transfer_mismatch' &&
+    assembledDup.ok === false && assembledDup.error === 'result_chunk_duplicate',
+    JSON.stringify({ assembledOk, assembledCamel, assembledMissing, assembledGap, assembledMismatch, assembledDup }));
+
+  // 10. ApprovalDecisionMaterial 校验（白名单、sha256、过期、防盲批、本地回退）
+  const sha = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const matOk = core.normalizeApprovalMaterial({
+    requestId: 'req-1',
+    sessionId: 'sess-1',
+    toolName: 'write_file',
+    toolClass: 'file_edit',
+    argumentsSha256: sha,
+    policyVersion: 'v2',
+    expiresAtMs: now + 10000,
+    summaryFields: {
+      path: '/repo/a.txt',
+      bytes: 42,
+      apiKey: 'sk-should-drop',
+      raw_arguments_json: '{"secret":"x"}',
+      nested: { a: 1 },
+    },
+  });
+  const matFallback = core.normalizeApprovalMaterial({
+    requestId: 'req-2',
+    toolName: 'run_command',
+    toolClass: 'command',
+    requires_local_fallback: true,
+    fallback_reason: 'missing_required_material',
+    summaryFields: { cmd: 'rm -rf /' },
+  });
+  const matBlind = core.normalizeApprovalMaterial({
+    requestId: 'req-3',
+    toolName: 'run_command',
+    toolClass: 'command',
+    summaryFields: {},
+  });
+  const matReadOnly = core.normalizeApprovalMaterial({
+    requestId: 'req-4',
+    toolName: 'read_file',
+    toolClass: 'read_only',
+    summaryFields: {},
+  });
+  ok('normalizeApprovalMaterial 提取白名单/sha256/过期并标出盲批与本地回退',
+    matOk.requestId === 'req-1' &&
+    matOk.sessionId === 'sess-1' &&
+    matOk.toolClass === 'file_edit' &&
+    matOk.argumentsSha256 === sha &&
+    matOk.argumentsSha256Prefix === 'sha256: 0123456789ab…' &&
+    matOk.policyVersion === 'v2' &&
+    matOk.summaryFields.path === '/repo/a.txt' &&
+    matOk.summaryFields.bytes === '42' &&
+    matOk.summaryFields.apiKey === undefined &&
+    matOk.summaryFields.raw_arguments_json === undefined &&
+    matOk.summaryFields.nested === undefined &&
+    matOk.blindApproval === false &&
+    matOk.isExpired(now + 9999) === false &&
+    matOk.isExpired(now + 10000) === true &&
+    matFallback.requiresLocalFallback === true &&
+    matFallback.blindApproval === true &&
+    Object.keys(matFallback.summaryFields).length === 0 &&
+    matBlind.blindApproval === true &&
+    matBlind.blindApprovalReason === 'missing_summary_material' &&
+    matReadOnly.blindApproval === false,
+    JSON.stringify({ matOk, matFallback, matBlind, matReadOnly }));
+
+  // 11. ExperimentRunner 任务归一化与 reducer
+  const expNeedsVerify = core.normalizeExperimentJob({
+    job_id: 'ej-1',
+    session_id: 'sess-e1',
+    client_job_id: 'cj-1',
+    state: 'needs_verification',
+    exit_code: null,
+    cancel_requested: false,
+    error_code: 'runner.full_log_sync_disabled',
+    logs_preview: 'step 1 ok',
+  });
+  const expIndet = core.normalizeExperimentJob({
+    jobId: 'ej-2',
+    sessionId: 'sess-e1',
+    clientJobId: 'cj-2',
+    state: 'indeterminate',
+    exitCode: null,
+    cancelRequested: true,
+    errorCode: 'runner.job_indeterminate',
+  });
+  const expCancelled = core.reduceJobState([expNeedsVerify], {
+    type: 'upsert',
+    job: {
+      kind: 'experiment',
+      jobId: 'ej-3',
+      sessionId: 'sess-e1',
+      clientJobId: 'cj-3',
+      state: 'running',
+      fullLogDisabled: true,
+    },
+  });
+  const expAfterCancel = core.reduceJobState(expCancelled, {
+    type: 'status',
+    jobId: 'ej-3',
+    state: 'cancelled',
+    exitCode: 130,
+    cancelRequested: true,
+  });
+  const cancelledItem = expAfterCancel.find((j) => j.jobId === 'ej-3');
+  ok('normalizeExperimentJob 与 reduceJobState 支持 needs_verification/indeterminate/cancelled/fullLogDisabled',
+    expNeedsVerify.state === 'needs_verification' &&
+    expNeedsVerify.jobId === 'ej-1' &&
+    expNeedsVerify.sessionId === 'sess-e1' &&
+    expNeedsVerify.clientJobId === 'cj-1' &&
+    expNeedsVerify.exitCode === null &&
+    expNeedsVerify.fullLogDisabled === true &&
+    expNeedsVerify.canStop === false &&
+    expIndet.state === 'indeterminate' &&
+    expIndet.cancelRequested === true &&
+    expIndet.canStop === false &&
+    cancelledItem &&
+    cancelledItem.state === 'cancelled' &&
+    cancelledItem.exitCode === 130 &&
+    cancelledItem.cancelRequested === true &&
+    cancelledItem.fullLogDisabled === true &&
+    cancelledItem.canStop === false,
+    JSON.stringify({ expNeedsVerify, expIndet, cancelledItem }));
+}
+
+// ---------------------------------------------------------------------------
+// 幕11 分布式远端门面:能力声明/节点注册心跳/全文同步禁令/审批最小材料/实验面
+// ---------------------------------------------------------------------------
+async function scene11_remoteFacade(field) {
+  console.log('幕11 远端门面:node/experiment/result_read_full/approval_extract_material');
+  const ws = await openChannel(field);
+  const methods = (ws.initializeResult && ws.initializeResult.capabilities &&
+    ws.initializeResult.capabilities.methods) || [];
+  const requiredMethods = [
+    'node/list',
+    'node/enroll_token',
+    'node/register',
+    'node/heartbeat',
+    'experiment/list',
+    'experiment/cancel',
+    'result/read_full',
+    'approval/extract_material',
+  ];
+  const missing = requiredMethods.filter((name) => methods.indexOf(name) === -1);
+  ok('capabilities.methods 声明远端门面全部关键方法', missing.length === 0,
+    '缺少: ' + missing.join(','));
+
+  const status = await ws.request('assistant/status', {});
+  ok('assistant/status 含 nodes 数组与数值 uiSeq',
+    !status.error && status.result &&
+    Array.isArray(status.result.nodes) &&
+    typeof status.result.uiSeq === 'number' &&
+    Number.isFinite(status.result.uiSeq),
+    JSON.stringify(status));
+
+  const enroll = await ws.request('node/enroll_token', { ttlMs: 60000, maxUses: 1 });
+  ok('node/enroll_token 签发一次性令牌',
+    !enroll.error && enroll.result &&
+    typeof enroll.result.token === 'string' && enroll.result.token.length > 10 &&
+    typeof enroll.result.fingerprint === 'string' && enroll.result.fingerprint.length === 64,
+    JSON.stringify(enroll));
+
+  const nodeId = 'e2e-node-1';
+  const registered = await ws.request('node/register', {
+    nodeId: nodeId,
+    label: 'E2E Node 1',
+    proofSecret: enroll.result.token,
+    workerConcurrencyLimit: 2,
+  });
+  ok('node/register 注册成功且不回显令牌',
+    !registered.error && registered.result &&
+    registered.result.nodeId === nodeId &&
+    registered.result.connectionEpoch === 1 &&
+    JSON.stringify(registered).indexOf(enroll.result.token) === -1,
+    JSON.stringify(registered));
+
+  const listed = await ws.request('node/list', {});
+  const foundNode = listed.result && Array.isArray(listed.result.nodes)
+    ? listed.result.nodes.find((n) => n.nodeId === nodeId)
+    : null;
+  ok('node/list 含已注册节点且不含凭据指纹',
+    !!foundNode && listed.result.replace === true &&
+    JSON.stringify(listed).indexOf(enroll.result.token) === -1 &&
+    JSON.stringify(listed).indexOf(enroll.result.fingerprint) === -1,
+    JSON.stringify(listed));
+
+  const hb = await ws.request('node/heartbeat', {
+    nodeId: nodeId,
+    connectionEpoch: registered.result.connectionEpoch,
+    seq: 1,
+    state: 'Online/Ready',
+    alive: true,
+    online: true,
+    activeWorkers: 0,
+    workerConcurrencyLimit: 2,
+    activeExperiments: 0,
+    reasonCode: 'ready',
+  });
+  ok('node/heartbeat 更新节点健康为 Online/Ready',
+    !hb.error && hb.result &&
+    hb.result.state === 'Online/Ready' &&
+    hb.result.online === true &&
+    hb.result.acceptingWork === true,
+    JSON.stringify(hb));
+
+  const fullDenied = await ws.request('result/read_full', {
+    sessionId: 'sess-unauth-e2e',
+    toolCallId: 'tc-1',
+    resultId: 'res-1',
+  });
+  ok('result/read_full 未授权时返回 full_result_sync_disabled',
+    !!fullDenied.error &&
+    fullDenied.error.data &&
+    fullDenied.error.data.code === 'full_result_sync_disabled',
+    JSON.stringify(fullDenied));
+
+  const extMat = await ws.request('approval/extract_material', {
+    requestId: 'apr-ext-1',
+    sessionId: 'sess-e2e-1',
+    toolName: 'send_email',
+    toolClass: 'ExternalAction',
+    rawArgumentsJson: '{"to":"user@example.com","token":"secret-tok-123"}',
+    summaryFields: { action: 'send', target: 'user@example.com', token: 'secret-tok-123' },
+  });
+  ok('approval/extract_material 对 ExternalAction 强制 requiresLocalFallback=true 并清空摘要',
+    !extMat.error && extMat.result &&
+    extMat.result.requiresLocalFallback === true &&
+    Object.keys(extMat.result.summaryFields || {}).length === 0 &&
+    JSON.stringify(extMat).indexOf('secret-tok-123') === -1,
+    JSON.stringify(extMat));
+
+  const cmdMat = await ws.request('approval/extract_material', {
+    requestId: 'apr-cmd-1',
+    sessionId: 'sess-e2e-1',
+    toolName: 'run_shell',
+    toolClass: 'Command',
+    rawArgumentsJson: '{"cmd":"echo hi","apiKey":"sk-test-secret-999"}',
+    summaryFields: {
+      executable: '/bin/echo',
+      command_summary: 'echo hi',
+      cwd: '/tmp',
+      apiKey: 'sk-test-secret-999',
+      extra_unlisted: 'drop-me',
+    },
+  });
+  ok('approval/extract_material 对 Command 仅保留白名单摘要且不泄密',
+    !cmdMat.error && cmdMat.result &&
+    cmdMat.result.requiresLocalFallback === false &&
+    cmdMat.result.summaryFields.executable === '/bin/echo' &&
+    cmdMat.result.summaryFields.command_summary === 'echo hi' &&
+    cmdMat.result.summaryFields.apiKey === undefined &&
+    cmdMat.result.summaryFields.extra_unlisted === undefined &&
+    typeof cmdMat.result.argumentsSha256 === 'string' &&
+    cmdMat.result.argumentsSha256.length === 64 &&
+    JSON.stringify(cmdMat).indexOf('sk-test-secret-999') === -1,
+    JSON.stringify(cmdMat));
+
+  const expList = await ws.request('experiment/list', {});
+  ok('experiment/list 未配置 runner 时返回空数组',
+    !expList.error && expList.result &&
+    Array.isArray(expList.result.jobs) && expList.result.jobs.length === 0,
+    JSON.stringify(expList));
+
+  const expLogs = await ws.request('experiment/logs', {
+    sessionId: 'sess-e2e-1',
+    jobId: 'job-1',
+  });
+  ok('experiment/logs 返回 runner.full_log_sync_disabled',
+    !!expLogs.error &&
+    expLogs.error.data &&
+    expLogs.error.data.code === 'runner.full_log_sync_disabled',
+    JSON.stringify(expLogs));
+
+  ws.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -1394,6 +1806,7 @@ async function main() {
     await scene8_idempotent(field, backend);
     await scene9_approvals(field, backend, root);
     await scene10_recurringAndFaces(field, backend);
+    await scene11_remoteFacade(field);
     await scene6_duplicateAndPorts(resolved, root, field, assistant.exited);
   } catch (error) {
     ok('e2e 主流程跑完(未抛异常)', false, String((error && error.stack) || error));

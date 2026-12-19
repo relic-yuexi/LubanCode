@@ -556,6 +556,7 @@ add_library(lubancode_engine STATIC
   src/platform/sandbox_adapter.cpp
   src/platform/sandbox_boxed.cpp
   src/platform/sandbox_nvx.cpp
+  src/platform/sandbox_executor.cpp
   # FD-06(架构审查 2026-09-21):共享密钥扫描自 insights/redaction 下沉
   # 的中立纯算法件(零业务依赖)——insights/telemetry/trajectory 三家
   # 共用,trajectory 借此不再反向 include insights(拆模块环)。
@@ -1137,6 +1138,10 @@ add_library(lubancode_runtime STATIC
   src/remote/ui_stream.cpp
   src/remote/result_chunker.cpp
   src/remote/approval_policy.cpp
+  src/remote/control_coordinator.cpp
+  src/remote/http_wire.cpp
+  src/remote/node_runtime.cpp
+  src/remote/experiment_bridge.cpp
   # LuaHook 单 P0-B:中间件核装配(lua_factory 碰 runtime 侧 Lua 适配器,
   # 归本库;engine 不反向引 runtime 的链接纪律见 turn_runtime.cpp 头注)。
   # Host/service drain coordination belongs above the engine's V3 event sink.
@@ -1654,6 +1659,9 @@ add_library(lubancode_app STATIC
   # 常驻助理 Web 主界面单 W3/W4:渠道面(channel status 四态只读投影 +
   # 配对控制命令转发)与 gateway 服务安装只读投影。
   src/app/assistant_channels.cpp
+  # 分布式 Control/Node CLI 子命令入口与助理远端 RPC 门面(PR #234)。
+  src/app/remote_command.cpp
+  src/app/assistant_remote_facade.cpp
   src/app/commands/prompt_commands.cpp
   src/app/commands/session_commands.cpp
   src/app/commands/settings_commands.cpp

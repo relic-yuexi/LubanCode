@@ -62,7 +62,12 @@
   const inspectorUiSeq = el('inspector-ui-seq');
   const inspectorConnDetail = el('inspector-conn-detail');
   const inspectorBootId = el('inspector-boot-id');
+  const inspectorSelectedNode = el('inspector-selected-node');
+  const inspectorNodeRefresh = el('inspector-node-refresh');
   const inspectorNodeList = el('inspector-node-list');
+  const inspectorExpRefresh = el('inspector-experiment-refresh');
+  const inspectorExpList = el('inspector-experiment-list');
+  const inspectorExpEmpty = el('inspector-experiment-empty');
   const inspectorJobRefresh = el('inspector-job-refresh');
   const inspectorOpenTasks = el('inspector-open-tasks');
   const inspectorJobList = el('inspector-job-list');
@@ -82,6 +87,7 @@
   const approvalBadge = el('approval-badge');
 
   let channel = null;
+  let serverCapabilities = {};
   let takeoverArmed = false;
   let occupiedAutoRetried = false;
   let currentThreadId = '';
@@ -90,10 +96,17 @@
   let isRecovering = false;
   let answeredApprovals = new Set();
 
+  function hasCapabilityMethod(methodName) {
+    const methods = serverCapabilities && serverCapabilities.methods;
+    return Array.isArray(methods) && methods.indexOf(methodName) !== -1;
+  }
+
   // ---- 页面投影状态(真账在服务端;这里只是缓存) ----
   let taskSnapshot = { tasks: [], automationAvailable: true };
   let jobsState = [];
+  let experimentJobs = [];
   let externalNodes = [];
+  let selectedNodeId = 'local';
   let pendingApprovals = [];
   let resolvedApprovals = [];
   let lastEventBootId = '';
@@ -210,6 +223,12 @@
       if (isInspectorOverlayViewport()) setInspectorOpen(false);
       refreshTasks();
     });
+  }
+  if (inspectorNodeRefresh) {
+    inspectorNodeRefresh.addEventListener('click', function () { refreshNodes(); });
+  }
+  if (inspectorExpRefresh) {
+    inspectorExpRefresh.addEventListener('click', function () { refreshExperiments(); });
   }
   if (inspectorJobRefresh) {
     inspectorJobRefresh.addEventListener('click', function () { refreshTasks(); });
@@ -555,6 +574,29 @@
     return section;
   }
 
+  function hasStructuredResultFields(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    return (
+      val.mode !== undefined ||
+      val.truncated !== undefined ||
+      val.fullDisabled !== undefined ||
+      val.full_disabled !== undefined ||
+      val.resultId !== undefined ||
+      val.result_id !== undefined ||
+      val.policyVersion !== undefined ||
+      val.policy_version !== undefined ||
+      val.errorCode !== undefined ||
+      val.error_code !== undefined
+    );
+  }
+
+  function isStructuredToolResultObject(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    return hasStructuredResultFields(val) ||
+      val.toolCallId !== undefined ||
+      val.tool_call_id !== undefined;
+  }
+
   function createToolCardRecord(item) {
     const startedAtMs = Date.now();
     const meta = core.extractToolMeta(item);
@@ -584,6 +626,14 @@
     card.appendChild(bodyContainer);
     li.appendChild(card);
 
+    const fullState = {
+      showingFull: false,
+      fullText: null,
+      loading: false,
+      notice: '',
+      fullDisabled: false,
+    };
+
     const record = {
       kind: 'tool',
       li: li,
@@ -591,8 +641,19 @@
       item: Object.assign({}, item || {}),
       rawText: meta.outputText || '',
       update: function () {
-        const m = core.extractToolMeta(Object.assign({}, record.item, {
-          text: record.rawText || record.item.text,
+        const curItem = record.item || {};
+        const structuredSrc = isStructuredToolResultObject(curItem.result)
+          ? curItem.result
+          : (hasStructuredResultFields(curItem) ? curItem : null);
+        const resultPayload = structuredSrc ? core.normalizeToolResultPayload(structuredSrc) : null;
+        if (resultPayload && resultPayload.fullDisabled && !fullState.fullDisabled) {
+          fullState.fullDisabled = true;
+          if (!fullState.notice) {
+            fullState.notice = '节点或当前会话未开启全文同步 (full_result_sync_disabled)，继续显示 preview';
+          }
+        }
+        const m = core.extractToolMeta(Object.assign({}, curItem, {
+          text: record.rawText || curItem.text,
         }));
         nameEl.textContent = m.toolName;
         statusPill.className = 'status-pill ' + m.status;
@@ -609,8 +670,140 @@
         if (m.inputText && m.inputText !== '{}') {
           bodyContainer.appendChild(buildOutputSection('参数', m.inputText));
         }
-        if (m.outputText) {
-          bodyContainer.appendChild(buildOutputSection(m.isError ? '错误输出' : '输出', m.outputText));
+
+        const displayMode = fullState.showingFull
+          ? 'full'
+          : (resultPayload ? resultPayload.mode : null);
+        const baseOutputText = fullState.showingFull && fullState.fullText !== null
+          ? fullState.fullText
+          : (resultPayload ? resultPayload.text : m.outputText);
+
+        const reqSessionId = String(
+          (resultPayload && resultPayload.sessionId) || curItem.sessionId || curItem.session_id || currentThreadId || ''
+        );
+        const reqToolCallId = String(
+          (resultPayload && resultPayload.toolCallId) || curItem.toolCallId || curItem.tool_call_id || curItem.id || ''
+        );
+        const reqResultId = String(
+          (resultPayload && resultPayload.resultId) || curItem.resultId || curItem.result_id || ''
+        );
+        const canRequestFull = Boolean(
+          resultPayload &&
+          (resultPayload.mode === 'preview' &&
+            (resultPayload.truncated || reqResultId || reqToolCallId))
+        ) || Boolean(reqResultId && reqToolCallId);
+
+        if (baseOutputText || resultPayload) {
+          const outText = baseOutputText ||
+            (resultPayload && resultPayload.status === 'metadata_only' ? '(二进制或仅元数据结果)' : '');
+          const outSection = fullState.showingFull && fullState.fullText !== null
+            ? (function () {
+              const sec = document.createElement('div');
+              sec.className = 'tool-card-section';
+              const hd = document.createElement('div');
+              hd.className = 'tool-section-label';
+              const lbl = document.createElement('span');
+              lbl.textContent = m.isError ? '错误输出' : '输出';
+              hd.appendChild(lbl);
+              const pre = document.createElement('pre');
+              pre.className = 'tool-pre';
+              pre.textContent = outText;
+              sec.appendChild(hd);
+              sec.appendChild(pre);
+              return sec;
+            })()
+            : buildOutputSection(m.isError ? '错误输出' : '输出', outText);
+          const headLabel = outSection.querySelector('.tool-section-label');
+          if (headLabel && (displayMode || canRequestFull)) {
+            const actionWrap = document.createElement('span');
+            actionWrap.className = 'tool-section-actions';
+            if (displayMode) {
+              const modeBadge = document.createElement('span');
+              modeBadge.className = 'tool-mode-badge ' + displayMode;
+              modeBadge.textContent = displayMode === 'full' ? 'full' : 'preview';
+              actionWrap.appendChild(modeBadge);
+            }
+            if (canRequestFull) {
+              const fullBtn = document.createElement('button');
+              fullBtn.type = 'button';
+              fullBtn.className = 'tool-toggle-btn tool-full-btn';
+              fullBtn.disabled = fullState.loading;
+              fullBtn.textContent = fullState.loading
+                ? '读取中…'
+                : (fullState.showingFull ? '切回 preview' : '读取全文 (full)');
+              fullBtn.addEventListener('click', function () {
+                if (fullState.showingFull) {
+                  fullState.showingFull = false;
+                  record.update();
+                  return;
+                }
+                if (fullState.fullText !== null) {
+                  fullState.showingFull = true;
+                  fullState.notice = '';
+                  record.update();
+                  return;
+                }
+                if (!channel || !hasCapabilityMethod('result/read_full')) {
+                  fullState.notice = '当前服务未开启 result/read_full，继续显示 preview';
+                  record.update();
+                  return;
+                }
+                fullState.loading = true;
+                fullState.notice = '';
+                record.update();
+                channel.request('result/read_full', {
+                  sessionId: reqSessionId,
+                  toolCallId: reqToolCallId,
+                  resultId: reqResultId,
+                }).then(function (reply) {
+                  fullState.loading = false;
+                  const normalized = core.normalizeToolResultPayload(
+                    reply && reply.error ? reply : (reply && reply.result)
+                  );
+                  if (normalized.fullDisabled) {
+                    fullState.fullDisabled = true;
+                    fullState.showingFull = false;
+                    fullState.notice = '节点或当前会话未开启全文同步 (full_result_sync_disabled)，继续显示 preview';
+                  } else if (reply && reply.result && Array.isArray(reply.result.chunks)) {
+                    const assembled = core.assembleResultChunks(reply.result.chunks);
+                    if (!assembled.ok) {
+                      fullState.showingFull = false;
+                      fullState.notice = '分块校验失败 (' + assembled.error + ')，继续显示 preview';
+                    } else {
+                      fullState.fullText = assembled.text;
+                      fullState.showingFull = true;
+                      fullState.notice = '';
+                    }
+                  } else if (normalized.errorCode) {
+                    fullState.showingFull = false;
+                    fullState.notice = '读取全文失败 (' + normalized.errorCode + ')，继续显示 preview';
+                  } else if (normalized.mode === 'full') {
+                    fullState.fullText = normalized.text;
+                    fullState.showingFull = true;
+                    fullState.notice = '';
+                  } else {
+                    fullState.showingFull = false;
+                    fullState.notice = '服务端未返回 full 模式结果，继续显示 preview';
+                  }
+                  record.update();
+                }).catch(function () {
+                  fullState.loading = false;
+                  fullState.showingFull = false;
+                  fullState.notice = '读取全文请求失败，继续显示 preview';
+                  record.update();
+                });
+              });
+              actionWrap.appendChild(fullBtn);
+            }
+            headLabel.appendChild(actionWrap);
+          }
+          if (fullState.notice) {
+            const notice = document.createElement('div');
+            notice.className = 'tool-result-notice';
+            notice.textContent = fullState.notice;
+            outSection.appendChild(notice);
+          }
+          bodyContainer.appendChild(outSection);
         }
       },
     };
@@ -638,7 +831,14 @@
   function buildApprovalCard(rawParams, options) {
     const opts = options || {};
     const actionable = opts.actionable !== false;
-    const cardModel = core.normalizeApprovalCard(rawParams);
+    const nowMs = Date.now();
+    const cardModel = core.normalizeApprovalCard(rawParams, nowMs);
+    const material = core.normalizeApprovalMaterial(rawParams);
+    const isExpired = material.isExpired(nowMs);
+    const summaryKeys = Object.keys(material.summaryFields);
+    const blockApproveForBlind = material.hasMaterial && material.blindApproval && !material.requiresLocalFallback;
+    const cannotApprove = material.requiresLocalFallback || isExpired || blockApproveForBlind;
+
     const card = document.createElement(opts.asListItem ? 'li' : 'div');
     card.className = 'approval-card risk-' + cardModel.risk + (actionable ? '' : ' resolved');
     card.dataset.requestId = cardModel.requestId;
@@ -650,15 +850,22 @@
     tool.textContent = cardModel.toolName;
     head.appendChild(tool);
 
+    if (material.toolClass && material.toolClass !== 'unknown') {
+      const clsBadge = document.createElement('span');
+      clsBadge.className = 'tool-class-badge';
+      clsBadge.textContent = material.toolClass;
+      head.appendChild(clsBadge);
+    }
+
     const riskBadge = document.createElement('span');
     riskBadge.className = 'risk-badge ' + cardModel.risk;
     riskBadge.textContent = cardModel.riskLabel;
     head.appendChild(riskBadge);
 
-    if (cardModel.localFallback) {
+    if (material.requiresLocalFallback) {
       const fb = document.createElement('span');
       fb.className = 'fallback-badge';
-      fb.textContent = '需本地回退';
+      fb.textContent = 'requires_local_fallback';
       head.appendChild(fb);
     }
 
@@ -668,6 +875,11 @@
       outcomeEl.className = 'approval-outcome ' + (cardModel.outcome === 'accepted' ? 'accepted' : (isTimeout ? 'timeout' : 'declined'));
       outcomeEl.textContent = formatApprovalOutcomeText(cardModel.outcome);
       head.appendChild(outcomeEl);
+    } else if (isExpired) {
+      const expChip = document.createElement('span');
+      expChip.className = 'status-pill failed';
+      expChip.textContent = '已过期';
+      head.appendChild(expChip);
     } else {
       const waitChip = document.createElement('span');
       waitChip.className = 'status-pill warn';
@@ -683,21 +895,36 @@
 
     const metaRow = document.createElement('div');
     metaRow.className = 'approval-meta-row';
-    if (cardModel.argDigest) {
+    const digestText = material.argumentsSha256Prefix || cardModel.argDigest;
+    if (digestText) {
       const digestWrap = document.createElement('span');
-      digestWrap.textContent = '摘要 ';
+      digestWrap.textContent = material.argumentsSha256Prefix ? '' : '摘要 ';
       const digestCode = document.createElement('code');
-      digestCode.textContent = cardModel.argDigest;
+      digestCode.textContent = digestText;
+      if (material.argumentsSha256) digestCode.title = material.argumentsSha256;
       digestWrap.appendChild(digestCode);
       metaRow.appendChild(digestWrap);
+    }
+    if (material.policyVersion) {
+      const policyWrap = document.createElement('span');
+      policyWrap.textContent = 'policy ';
+      const policyCode = document.createElement('code');
+      policyCode.textContent = material.policyVersion;
+      policyWrap.appendChild(policyCode);
+      metaRow.appendChild(policyWrap);
     }
     if (cardModel.expiresAtMs > 0 && actionable) {
       const exp = document.createElement('span');
       exp.className = 'approval-expiry';
       exp.dataset.expiresAtMs = String(cardModel.expiresAtMs);
-      const secLeft = Math.max(0, Math.ceil((cardModel.expiresAtMs - Date.now()) / 1000));
-      exp.textContent = secLeft > 0 ? ('剩余 ' + secLeft + ' 秒') : '即将超时';
-      if (secLeft <= 10) exp.classList.add('urgent');
+      if (isExpired) {
+        exp.textContent = '已过期';
+        exp.classList.add('expired', 'urgent');
+      } else {
+        const secLeft = Math.max(0, Math.ceil((cardModel.expiresAtMs - nowMs) / 1000));
+        exp.textContent = '剩余 ' + secLeft + ' 秒';
+        if (secLeft <= 10) exp.classList.add('urgent');
+      }
       metaRow.appendChild(exp);
     }
     if (cardModel.jobId) {
@@ -708,7 +935,35 @@
     }
     if (metaRow.childNodes.length > 0) card.appendChild(metaRow);
 
-    if (cardModel.inputPreview) {
+    if (summaryKeys.length > 0) {
+      const dl = document.createElement('dl');
+      dl.className = 'approval-material-fields';
+      for (let i = 0; i < summaryKeys.length; ++i) {
+        const k = summaryKeys[i];
+        const dt = document.createElement('dt');
+        dt.textContent = k;
+        const dd = document.createElement('dd');
+        dd.textContent = material.summaryFields[k];
+        dl.appendChild(dt);
+        dl.appendChild(dd);
+      }
+      card.appendChild(dl);
+    }
+
+    if (material.requiresLocalFallback) {
+      const fbBanner = document.createElement('div');
+      fbBanner.className = 'approval-fallback-banner';
+      fbBanner.textContent = '需在执行节点本地审批 (requires_local_fallback)' +
+        (material.fallbackReason ? ' · ' + material.fallbackReason : '');
+      card.appendChild(fbBanner);
+    } else if (blockApproveForBlind) {
+      const blindBanner = document.createElement('div');
+      blindBanner.className = 'approval-blind-banner';
+      blindBanner.textContent = '缺少必要审批摘要 (summaryFields 为空)，已禁用远程批准以防盲批。';
+      card.appendChild(blindBanner);
+    }
+
+    if (cardModel.inputPreview && !material.requiresLocalFallback) {
       card.appendChild(buildOutputSection('参数预览', cardModel.inputPreview));
     }
 
@@ -723,24 +978,38 @@
       const reasonInput = document.createElement('input');
       reasonInput.type = 'text';
       reasonInput.className = 'approval-reason-input';
-      reasonInput.placeholder = '可选：填写批准或拒绝原因…';
+      reasonInput.placeholder = material.requiresLocalFallback
+        ? '可选：填写拒绝原因（需在执行节点本地批准）…'
+        : '可选：填写批准或拒绝原因…';
       reasonInput.setAttribute('aria-label', '审批原因（可选）');
       card.appendChild(reasonInput);
 
       const ops = document.createElement('div');
       ops.className = 'approval-actions';
-      const acceptBtn = document.createElement('button');
-      acceptBtn.type = 'button';
-      acceptBtn.className = 'primary';
-      acceptBtn.textContent = '批准';
+      let acceptBtn = null;
+      if (!material.requiresLocalFallback) {
+        acceptBtn = document.createElement('button');
+        acceptBtn.type = 'button';
+        acceptBtn.className = 'primary';
+        acceptBtn.dataset.approvalAccept = '1';
+        acceptBtn.textContent = isExpired ? '已过期' : '批准';
+        acceptBtn.disabled = cannotApprove;
+      }
       const declineBtn = document.createElement('button');
       declineBtn.type = 'button';
       declineBtn.className = 'danger-btn';
       declineBtn.textContent = '拒绝';
 
       const submitDecision = function (decision, clickedBtn) {
+        if (decision === 'accept' && (material.requiresLocalFallback || blockApproveForBlind || material.isExpired(Date.now()))) {
+          if (acceptBtn) {
+            acceptBtn.disabled = true;
+            if (material.isExpired(Date.now())) acceptBtn.textContent = '已过期';
+          }
+          return;
+        }
         const reason = reasonInput.value.trim();
-        acceptBtn.disabled = true;
+        if (acceptBtn) acceptBtn.disabled = true;
         declineBtn.disabled = true;
         reasonInput.disabled = true;
         if (opts.onDecision) {
@@ -748,12 +1017,16 @@
             acceptBtn: acceptBtn,
             declineBtn: declineBtn,
             reasonInput: reasonInput,
+            material: material,
+            cannotApprove: cannotApprove,
           });
         }
       };
-      acceptBtn.addEventListener('click', function () { submitDecision('accept', acceptBtn); });
+      if (acceptBtn) {
+        acceptBtn.addEventListener('click', function () { submitDecision('accept', acceptBtn); });
+        ops.appendChild(acceptBtn);
+      }
       declineBtn.addEventListener('click', function () { submitDecision('decline', declineBtn); });
-      ops.appendChild(acceptBtn);
       ops.appendChild(declineBtn);
       card.appendChild(ops);
     }
@@ -800,11 +1073,15 @@
               li.appendChild(resolvedCard);
               streamApprovalCards.delete(requestId);
             } else {
-              controls.acceptBtn.disabled = false;
+              if (controls.acceptBtn) {
+                const expiredNow = controls.material && controls.material.isExpired(Date.now());
+                controls.acceptBtn.disabled = Boolean(controls.cannotApprove || expiredNow);
+                if (expiredNow) controls.acceptBtn.textContent = '已过期';
+              }
               controls.declineBtn.disabled = false;
               controls.reasonInput.disabled = false;
             }
-          });
+          }, controls.material);
         }
       },
     });
@@ -824,7 +1101,7 @@
     streamApprovalCards.delete(params.requestId);
   }
 
-  // 每秒刷新仍在等待审批的倒计时标签
+  // 每秒刷新仍在等待审批的倒计时标签，并在过期后禁用批准按钮
   setInterval(function () {
     const nodes = document.querySelectorAll('.approval-expiry[data-expires-at-ms]');
     if (!nodes.length) return;
@@ -832,8 +1109,21 @@
     nodes.forEach(function (node) {
       const exp = Number(node.dataset.expiresAtMs);
       if (!Number.isFinite(exp) || exp <= 0) return;
+      if (now >= exp) {
+        node.textContent = '已过期';
+        node.classList.add('expired', 'urgent');
+        const card = node.closest ? node.closest('.approval-card') : null;
+        if (card) {
+          const acceptBtn = card.querySelector('button[data-approval-accept="1"]');
+          if (acceptBtn) {
+            acceptBtn.disabled = true;
+            acceptBtn.textContent = '已过期';
+          }
+        }
+        return;
+      }
       const left = Math.max(0, Math.ceil((exp - now) / 1000));
-      node.textContent = left > 0 ? ('剩余 ' + left + ' 秒') : '即将超时';
+      node.textContent = '剩余 ' + left + ' 秒';
       node.classList.toggle('urgent', left <= 10);
     });
   }, 1000);
@@ -944,6 +1234,9 @@
         appendThinkingBlock(block.text, false);
       } else if (block.type === 'tool_use') {
         const rec = appendToolCard({
+          id: block.id || '',
+          toolCallId: block.id || '',
+          sessionId: currentThreadId || '',
           tool: block.name || 'tool',
           input: block.input || {},
           status: 'done',
@@ -953,6 +1246,9 @@
         const paired = block.tool_use_id ? historyToolCards.get(block.tool_use_id) : null;
         if (paired) {
           paired.item = Object.assign({}, paired.item, {
+            toolCallId: block.tool_use_id || paired.item.toolCallId || '',
+            resultId: block.resultId || block.result_id || paired.item.resultId || '',
+            sessionId: block.sessionId || block.session_id || paired.item.sessionId || currentThreadId || '',
             result: block.content,
             isError: Boolean(block.isError),
             status: block.isError ? 'failed' : 'done',
@@ -960,6 +1256,10 @@
           paired.update();
         } else {
           appendToolCard({
+            id: block.tool_use_id || '',
+            toolCallId: block.tool_use_id || '',
+            resultId: block.resultId || block.result_id || '',
+            sessionId: block.sessionId || block.session_id || currentThreadId || '',
             tool: block.name || '工具结果',
             result: block.content,
             isError: Boolean(block.isError),
@@ -1071,7 +1371,194 @@
     });
   }
 
-  // ---- 节点健康与检查器 ----
+  // ---- 节点健康、节点选择与 ExperimentRunner 检查器 ----
+  function refreshNodes() {
+    if (!channel || !hasCapabilityMethod('node/list')) return Promise.resolve();
+    return channel.request('node/list', {}).then(function (reply) {
+      if (!reply || reply.error) return;
+      const incoming = Array.isArray(reply.result)
+        ? reply.result
+        : ((reply.result && Array.isArray(reply.result.nodes)) ? reply.result.nodes : []);
+      externalNodes = (reply.result && reply.result.replace === true)
+        ? core.mergeNodeList([], incoming)
+        : core.mergeNodeList(externalNodes, incoming);
+      if (externalNodes.length > 0 && !externalNodes.some(function (n) {
+        return String(n.nodeId || n.node_id || n.id || '') === selectedNodeId;
+      })) {
+        selectedNodeId = String(externalNodes[0].nodeId || externalNodes[0].node_id || externalNodes[0].id || 'local');
+      }
+      updateNodeHealthUI();
+    }).catch(function () { /* 节点列表失败不掀主界面 */ });
+  }
+
+  function refreshExperiments() {
+    if (!channel || !hasCapabilityMethod('experiment/list')) {
+      renderInspectorExperiments();
+      return Promise.resolve();
+    }
+    return channel.request('experiment/list', {}).then(function (reply) {
+      if (!reply || reply.error) return;
+      const rawJobs = Array.isArray(reply.result)
+        ? reply.result
+        : ((reply.result && Array.isArray(reply.result.jobs)) ? reply.result.jobs
+          : ((reply.result && Array.isArray(reply.result.experiments)) ? reply.result.experiments : []));
+      experimentJobs = rawJobs.map(core.normalizeExperimentJob);
+      renderInspectorExperiments();
+    }).catch(function () { /* 实验列表失败不掀检查器 */ });
+  }
+
+  function cancelExperimentJob(job, button) {
+    if (!channel || !job || !job.jobId) return;
+    if (!hasCapabilityMethod('experiment/cancel')) {
+      if (button) button.title = '服务端未开启 experiment/cancel';
+      return;
+    }
+    if (button) button.disabled = true;
+    channel.request('experiment/cancel', {
+      sessionId: job.sessionId || currentThreadId || '',
+      jobId: job.jobId,
+    }).then(function (reply) {
+      if (reply && reply.error) {
+        if (button) {
+          button.disabled = false;
+          button.textContent = '取消失败';
+        }
+        return;
+      }
+      experimentJobs = core.reduceJobState(experimentJobs, {
+        type: 'status',
+        jobId: job.jobId,
+        cancelRequested: true,
+        state: (reply && reply.result && reply.result.state) || job.state,
+      });
+      renderInspectorExperiments();
+      refreshExperiments();
+    }).catch(function () {
+      if (button) button.disabled = false;
+    });
+  }
+
+  function renderInspectorExperiments() {
+    if (!inspectorExpList || !inspectorExpEmpty) return;
+    inspectorExpList.textContent = '';
+    const canList = hasCapabilityMethod('experiment/list');
+    const canCancel = hasCapabilityMethod('experiment/cancel');
+    inspectorExpEmpty.hidden = experimentJobs.length > 0;
+    if (experimentJobs.length === 0) {
+      inspectorExpEmpty.textContent = canList
+        ? '当前没有 ExperimentRunner 任务。'
+        : '服务端未声明 experiment/list，实验面板待接入。';
+      return;
+    }
+    for (const job of experimentJobs.slice(0, 20)) {
+      const li = document.createElement('li');
+      li.className = 'inspector-job-card inspector-exp-card';
+
+      const head = document.createElement('div');
+      head.className = 'inspector-job-head';
+      const title = document.createElement('span');
+      title.className = 'inspector-job-title';
+      title.textContent = job.title || job.clientJobId || job.jobId;
+      title.title = job.jobId + (job.clientJobId ? ' (' + job.clientJobId + ')' : '');
+      const statusChip = document.createElement('span');
+      statusChip.className = 'status-pill ' + job.state;
+      statusChip.textContent = job.state;
+      statusChip.title = job.statusLabel;
+      head.appendChild(title);
+      if (job.cancelRequested) {
+        const cancelChip = document.createElement('span');
+        cancelChip.className = 'state-chip warn';
+        cancelChip.textContent = '取消中';
+        head.appendChild(cancelChip);
+      }
+      head.appendChild(statusChip);
+      li.appendChild(head);
+
+      const meta = document.createElement('div');
+      meta.className = 'inspector-exp-meta';
+      const idSpan = document.createElement('span');
+      idSpan.textContent = 'job ' + (job.jobId ? job.jobId.slice(0, 14) : '-');
+      meta.appendChild(idSpan);
+      if (job.exitCode !== null && job.exitCode !== undefined) {
+        const exitSpan = document.createElement('span');
+        exitSpan.textContent = 'exit ' + job.exitCode;
+        meta.appendChild(exitSpan);
+      }
+      if (job.errorCode) {
+        const errSpan = document.createElement('span');
+        errSpan.textContent = 'err ' + job.errorCode;
+        meta.appendChild(errSpan);
+      }
+      li.appendChild(meta);
+
+      const logBox = document.createElement('pre');
+      logBox.className = 'inspector-job-log';
+      logBox.textContent = job.logsPreview || '';
+      logBox.hidden = !job.logsPreview;
+      li.appendChild(logBox);
+
+      const noticeBox = document.createElement('div');
+      noticeBox.className = 'inspector-exp-notice';
+      noticeBox.hidden = !job.fullLogDisabled;
+      if (job.fullLogDisabled) {
+        noticeBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+      }
+      li.appendChild(noticeBox);
+
+      const actions = document.createElement('div');
+      actions.className = 'inspector-job-actions';
+      const fullLogBtn = document.createElement('button');
+      fullLogBtn.type = 'button';
+      fullLogBtn.textContent = '完整日志';
+      fullLogBtn.addEventListener('click', function () {
+        if (job.fullLogDisabled || !hasCapabilityMethod('experiment/logs')) {
+          noticeBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+          noticeBox.hidden = false;
+          return;
+        }
+        channel.request('experiment/logs', {
+          sessionId: job.sessionId || currentThreadId || '',
+          jobId: job.jobId,
+        }).then(function (reply) {
+          const errCode = (reply && reply.error && (reply.error.reason || reply.error.code || reply.error.message)) ||
+            (reply && reply.result && (reply.result.errorCode || reply.result.error_code));
+          if (errCode === 'runner.full_log_sync_disabled' || (reply && reply.result && reply.result.fullLogDisabled)) {
+            noticeBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+            noticeBox.hidden = false;
+            return;
+          }
+          if (reply && reply.result && typeof reply.result.logs === 'string') {
+            logBox.textContent = reply.result.logs;
+            logBox.hidden = false;
+            noticeBox.hidden = true;
+          } else {
+            noticeBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+            noticeBox.hidden = false;
+          }
+        }).catch(function () {
+          noticeBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+          noticeBox.hidden = false;
+        });
+      });
+      actions.appendChild(fullLogBtn);
+
+      if (job.canStop && job.jobId) {
+        const cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'danger-btn';
+        cancelBtn.textContent = '取消';
+        cancelBtn.disabled = !canCancel;
+        if (!canCancel) cancelBtn.title = '服务端未开启 experiment/cancel';
+        cancelBtn.addEventListener('click', function () {
+          cancelExperimentJob(job, cancelBtn);
+        });
+        actions.appendChild(cancelBtn);
+      }
+      li.appendChild(actions);
+      inspectorExpList.appendChild(li);
+    }
+  }
+
   function updateNodeHealthUI() {
     const activeJobs = jobsState.filter(function (j) { return j.status === 'running'; }).length;
     const health = core.normalizeNodeHealth({
@@ -1088,16 +1575,17 @@
 
     if (nodeHealthPill) {
       nodeHealthPill.className = 'health-pill ' + health.tone;
-      nodeHealthPill.title = '节点状态: ' + health.state + ' (' + health.label + ') · uiSeq ' + health.uiSeq;
+      nodeHealthPill.title = '节点状态: ' + health.displayState + ' (' + health.label + ') · uiSeq ' + health.uiSeq;
     }
-    if (nodeHealthLabel) nodeHealthLabel.textContent = health.state;
+    if (nodeHealthLabel) nodeHealthLabel.textContent = health.displayState;
     if (uiSeqBadge) uiSeqBadge.textContent = 'seq ' + health.uiSeq;
 
     if (inspectorNodeBadge) inspectorNodeBadge.className = 'health-pill ' + health.tone;
-    if (inspectorNodeState) inspectorNodeState.textContent = health.state + ' · ' + health.label;
+    if (inspectorNodeState) inspectorNodeState.textContent = health.displayState + ' · ' + health.label;
     if (inspectorUiSeq) inspectorUiSeq.textContent = String(health.uiSeq);
     if (inspectorConnDetail) inspectorConnDetail.textContent = connDetailText;
     if (inspectorBootId) inspectorBootId.textContent = health.bootId ? health.bootId.slice(0, 16) : '-';
+    if (inspectorSelectedNode) inspectorSelectedNode.textContent = selectedNodeId || 'local';
 
     if (inspectorBadge) {
       const needsAttention = pendingApprovals.length > 0 || activeJobs > 0 || health.state === 'Degraded';
@@ -1107,8 +1595,11 @@
     if (inspectorNodeList) {
       inspectorNodeList.textContent = '';
       for (const node of health.nodes) {
+        const isSelected = node.nodeId === selectedNodeId;
         const li = document.createElement('li');
-        li.className = 'inspector-node-item';
+        li.className = 'inspector-node-item' + (isSelected ? ' selected' : '');
+        li.dataset.nodeId = node.nodeId;
+
         const head = document.createElement('div');
         head.className = 'inspector-job-head';
         const name = document.createElement('span');
@@ -1116,16 +1607,63 @@
         name.textContent = node.label;
         const badge = document.createElement('span');
         badge.className = 'health-pill ' + node.tone;
-        badge.textContent = node.state;
+        badge.textContent = node.displayState;
+        badge.title = node.stateLabel +
+          ' | alive=' + node.alive +
+          ' online=' + node.online +
+          ' acceptingWork=' + node.acceptingWork;
         head.appendChild(name);
         head.appendChild(badge);
         li.appendChild(head);
-        if (node.detail) {
+
+        const meta = document.createElement('div');
+        meta.className = 'inspector-node-meta';
+        const lastContactLabel = node.lastContactMs
+          ? (core.formatRelativeTime(node.lastContactMs) || String(node.lastContactMs))
+          : '-';
+        const contactSpan = document.createElement('span');
+        contactSpan.textContent = 'lastContact ' + lastContactLabel;
+        const workersSpan = document.createElement('span');
+        workersSpan.textContent = 'workers ' + node.activeWorkers + '/' + node.workerConcurrencyLimit;
+        const expSpan = document.createElement('span');
+        expSpan.textContent = 'experiments ' + node.activeExperiments;
+        const seqSpan = document.createElement('span');
+        seqSpan.textContent = 'seq ' + node.uiSeq;
+        meta.appendChild(contactSpan);
+        meta.appendChild(workersSpan);
+        meta.appendChild(expSpan);
+        meta.appendChild(seqSpan);
+        li.appendChild(meta);
+
+        if (node.reasonCode || node.detail) {
           const d = document.createElement('div');
           d.className = 'hint';
-          d.textContent = node.detail;
+          d.textContent = [node.reasonCode, node.detail].filter(Boolean).join(' · ');
           li.appendChild(d);
         }
+
+        const actions = document.createElement('div');
+        actions.className = 'inspector-node-actions';
+        const readinessText = document.createElement('span');
+        readinessText.textContent = node.acceptingWork ? '接单中' : (node.online ? '在线未接单' : (node.alive ? '存活离线' : '不可用'));
+        const selectBtn = document.createElement('button');
+        selectBtn.type = 'button';
+        selectBtn.className = 'mini-button';
+        selectBtn.textContent = isSelected ? '当前目标' : '设为目标';
+        selectBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        selectBtn.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          selectedNodeId = node.nodeId;
+          updateNodeHealthUI();
+        });
+        actions.appendChild(readinessText);
+        actions.appendChild(selectBtn);
+        li.appendChild(actions);
+
+        li.addEventListener('click', function () {
+          selectedNodeId = node.nodeId;
+          updateNodeHealthUI();
+        });
         inspectorNodeList.appendChild(li);
       }
     }
@@ -1171,7 +1709,9 @@
         if (logBox.hidden) {
           logBox.hidden = false;
           logBtn.textContent = '收起日志';
-          if (!logBox.textContent && channel && job.jobId) {
+          if (job.kind === 'experiment' && job.fullLogDisabled) {
+            logBox.textContent = '完整日志同步已禁用 (runner.full_log_sync_disabled)';
+          } else if (!logBox.textContent && channel && job.jobId) {
             logBox.textContent = '读取中…';
             channel.request('task/read', { jobId: job.jobId }).then(function (reply) {
               const occs = (reply.result && reply.result.occurrences) || [];
@@ -1198,7 +1738,8 @@
         stopBtn.className = 'danger-btn';
         stopBtn.textContent = '停止';
         stopBtn.addEventListener('click', function () {
-          cancelTask(job.jobId, job.revision, stopBtn);
+          if (job.kind === 'experiment') cancelExperimentJob(job, stopBtn);
+          else cancelTask(job.jobId, job.revision, stopBtn);
         });
         actions.appendChild(stopBtn);
       }
@@ -1209,6 +1750,7 @@
 
   function renderInspector() {
     updateNodeHealthUI();
+    renderInspectorExperiments();
     renderInspectorJobs();
   }
 
@@ -1304,28 +1846,43 @@
     });
     channel.onEvent('experiment/event', function (params) {
       noteEventSeq(params);
+      const jobPayload = Object.assign({ kind: 'experiment' }, (params && params.job) || params || {});
       jobsState = core.reduceJobState(jobsState, {
         type: 'upsert',
-        job: Object.assign({ kind: 'experiment' }, (params && params.job) || params || {}),
+        job: jobPayload,
       });
+      if (jobPayload.jobId || jobPayload.job_id) {
+        experimentJobs = core.reduceJobState(experimentJobs, {
+          type: 'upsert',
+          job: jobPayload,
+        });
+      } else if (params && Array.isArray(params.jobs)) {
+        experimentJobs = core.reduceJobState(experimentJobs, {
+          type: 'experiment_snapshot',
+          jobs: params.jobs,
+        });
+      }
       renderInspector();
     });
     channel.onEvent('node/status', function (params) {
       noteEventSeq(params);
       if (params && Array.isArray(params.nodes)) {
-        externalNodes = params.nodes.slice();
-      } else if (params && (params.nodeId || params.id)) {
-        const nid = String(params.nodeId || params.id);
-        const idx = externalNodes.findIndex(function (n) { return String(n.nodeId || n.id) === nid; });
-        if (idx >= 0) externalNodes[idx] = Object.assign({}, externalNodes[idx], params);
-        else externalNodes.push(params);
+        externalNodes = params.replace === true
+          ? core.mergeNodeList([], params.nodes)
+          : core.mergeNodeList(externalNodes, params.nodes);
+      } else if (params) {
+        externalNodes = core.mergeNodeList(externalNodes, params);
       }
       updateNodeHealthUI();
     });
     channel.onEvent('assistant/node/status', function (params) {
       noteEventSeq(params);
       if (params && Array.isArray(params.nodes)) {
-        externalNodes = params.nodes.slice();
+        externalNodes = params.replace === true
+          ? core.mergeNodeList([], params.nodes)
+          : core.mergeNodeList(externalNodes, params.nodes);
+      } else if (params) {
+        externalNodes = core.mergeNodeList(externalNodes, params);
       }
       updateNodeHealthUI();
     });
@@ -1372,13 +1929,14 @@
         showNotice('协议不匹配', compat.reason);
         return;
       }
+      serverCapabilities = (init && init.capabilities) || {};
       takeoverArmed = false;
       occupiedAutoRetried = false;
       setConn('已连接', true, false);
       channel.request('assistant/status', {}).then(function (reply) {
         const status = reply.result || {};
         lastEventBootId = status.bootId || lastEventBootId;
-        if (Array.isArray(status.nodes)) externalNodes = status.nodes.slice();
+        if (Array.isArray(status.nodes)) externalNodes = core.mergeNodeList(externalNodes, status.nodes);
         if (Number.isFinite(status.uiSeq)) uiSeq = Math.max(uiSeq, status.uiSeq);
         assistantMeta.textContent = status.cwd || ('工作空间 · ' + (status.profile || 'default'));
         assistantMeta.title = assistantMeta.textContent;
@@ -1416,6 +1974,8 @@
       refreshConfigStatus();
       refreshTasks();
       refreshApprovals();
+      refreshNodes();
+      refreshExperiments();
     }).catch(function (error) {
       setConn('连不上', false, false);
       showNotice('连接失败',
@@ -2031,11 +2591,15 @@
         onDecision: function (requestId, decision, reason, clickedBtn, _card, controls) {
           respondApproval(requestId, decision, clickedBtn, reason, function (okResult) {
             if (!okResult) {
-              controls.acceptBtn.disabled = false;
+              if (controls.acceptBtn) {
+                const expiredNow = controls.material && controls.material.isExpired(Date.now());
+                controls.acceptBtn.disabled = Boolean(controls.cannotApprove || expiredNow);
+                if (expiredNow) controls.acceptBtn.textContent = '已过期';
+              }
               controls.declineBtn.disabled = false;
               controls.reasonInput.disabled = false;
             }
-          });
+          }, controls.material);
         },
       }));
     }
@@ -2044,11 +2608,16 @@
     }
   }
 
-  function respondApproval(requestId, decision, button, reason, callback) {
+  function respondApproval(requestId, decision, button, reason, callback, material) {
     if (!channel) return;
     if (button) button.disabled = true;
     const payload = { requestId: requestId, decision: decision };
     if (reason) payload.reason = reason;
+    if (material && material.hasMaterial) {
+      if (material.sessionId) payload.sessionId = material.sessionId;
+      if (material.argumentsSha256) payload.argumentsSha256 = material.argumentsSha256;
+      if (material.policyVersion) payload.policyVersion = material.policyVersion;
+    }
     channel.request('approval/respond', payload)
       .then(function (reply) {
         if (reply.error || !reply.result || reply.result.resolved !== true) {

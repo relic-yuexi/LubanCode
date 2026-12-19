@@ -9,13 +9,22 @@
 
 using namespace lubancode::remote;
 
+namespace {
+std::expected<NodeConfig, RemoteConfigError> ParseNodeJsonText(std::string_view text) {
+    return ParseNodeConfigJson(text);
+}
+std::expected<ControlConfig, RemoteConfigError> ParseControlJsonText(std::string_view text) {
+    return ParseControlConfigJson(text);
+}
+}  // namespace
+
 TEST_CASE("node_config: valid JSON and TOML node configs match with defaults") {
     const std::string json = R"({
         "control_url": "https://control.example:7443",
         "credential_env": "LUBANCODE_NODE_ENROLL_TOKEN",
         "state_dir": "./node-state"
     })";
-    const auto from_json = ParseNodeConfigJson(json);
+    const auto from_json = ParseNodeJsonText(json);
     REQUIRE(from_json.has_value());
     CHECK(from_json->control_url == "https://control.example:7443");
     CHECK(from_json->credential_env == "LUBANCODE_NODE_ENROLL_TOKEN");
@@ -69,14 +78,14 @@ policy_version = "node-policy-2"
     CHECK(parsed->node_label == "exp-node-01");
     CHECK(parsed->policy_version == "node-policy-2");
 
-    const auto wss_json = ParseNodeConfigJson(R"({
+    const auto wss_json = ParseNodeJsonText(R"({
         "control_url": "wss://control.example:7443/ws",
         "credential_env": "NODE_TOKEN",
         "state_dir": "./state"
     })");
     REQUIRE(wss_json.has_value());
 
-    const auto ws_loopback = ParseNodeConfigJson(R"({
+    const auto ws_loopback = ParseNodeJsonText(R"({
         "control_url": "ws://localhost:7443/ws",
         "credential_env": "NODE_TOKEN",
         "state_dir": "./state"
@@ -91,14 +100,14 @@ TEST_CASE("node_config: rejects legacy tool_result_sync, unknown keys, and bare 
         R"({"control_url":"https://a.example","credential_env":"TOK","state_dir":"./s","token":"secret"})",
         R"({"control_url":"https://a.example","credential_env":"TOK","state_dir":"./s","enrollment_token":"secret"})",
     };
-    const auto legacy = ParseNodeConfigJson(bad_json[0]);
+    const auto legacy = ParseNodeJsonText(bad_json[0]);
     REQUIRE_FALSE(legacy.has_value());
     CHECK(legacy.error() == RemoteConfigError::LegacyToolResultSyncRejected);
     CHECK(RemoteConfigErrorCode(legacy.error()) ==
           "remote_config_legacy_tool_result_sync_rejected");
 
     for (std::size_t i = 1; i < bad_json.size(); ++i) {
-        const auto res = ParseNodeConfigJson(bad_json[i]);
+        const auto res = ParseNodeJsonText(bad_json[i]);
         REQUIRE_FALSE(res.has_value());
         CHECK(res.error() == RemoteConfigError::UnknownField);
     }
@@ -122,7 +131,7 @@ tool_result_sync = "full"
 
 TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8, NUL, duplicates") {
     // Non-loopback plaintext HTTP rejected.
-    CHECK_FALSE(ParseNodeConfigJson(R"({
+    CHECK_FALSE(ParseNodeJsonText(R"({
         "control_url": "http://control.example:7443",
         "credential_env": "NODE_TOKEN",
         "state_dir": "./s"
@@ -130,7 +139,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
                     .has_value());
 
     // Embedded credentials in URL rejected.
-    CHECK_FALSE(ParseNodeConfigJson(R"({
+    CHECK_FALSE(ParseNodeJsonText(R"({
         "control_url": "https://user:pass@control.example:7443",
         "credential_env": "NODE_TOKEN",
         "state_dir": "./s"
@@ -138,14 +147,14 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
                     .has_value());
 
     // Missing both or specifying both credential sources rejected.
-    const auto missing_cred = ParseNodeConfigJson(R"({
+    const auto missing_cred = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "state_dir": "./s"
     })");
     REQUIRE_FALSE(missing_cred.has_value());
     CHECK(missing_cred.error() == RemoteConfigError::InvalidCredentialConfig);
 
-    const auto dual_cred = ParseNodeConfigJson(R"({
+    const auto dual_cred = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "credential_file": "/tmp/tok",
@@ -155,7 +164,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
     CHECK(dual_cred.error() == RemoteConfigError::InvalidCredentialConfig);
 
     // Out-of-range concurrency, preview, and heartbeat bounds.
-    const auto bad_conc = ParseNodeConfigJson(R"({
+    const auto bad_conc = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -164,7 +173,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
     REQUIRE_FALSE(bad_conc.has_value());
     CHECK(bad_conc.error() == RemoteConfigError::InvalidConcurrencyLimit);
 
-    const auto high_conc = ParseNodeConfigJson(R"({
+    const auto high_conc = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -173,7 +182,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
     REQUIRE_FALSE(high_conc.has_value());
     CHECK(high_conc.error() == RemoteConfigError::InvalidConcurrencyLimit);
 
-    const auto bad_preview = ParseNodeConfigJson(R"({
+    const auto bad_preview = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -182,7 +191,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
     REQUIRE_FALSE(bad_preview.has_value());
     CHECK(bad_preview.error() == RemoteConfigError::InvalidPreviewLimit);
 
-    const auto bad_hb = ParseNodeConfigJson(R"({
+    const auto bad_hb = ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -192,7 +201,7 @@ TEST_CASE("node_config: rejects invalid URLs, credentials, types, bounds, UTF-8,
     CHECK(bad_hb.error() == RemoteConfigError::InvalidHeartbeatInterval);
 
     // Wrong types (string for bool, float for int).
-    CHECK_FALSE(ParseNodeConfigJson(R"({
+    CHECK_FALSE(ParseNodeJsonText(R"({
         "control_url": "https://control.example:7443",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -210,7 +219,7 @@ preview_max_bytes = 4096.0
                     .has_value());
 
     // Duplicate keys in JSON and TOML.
-    const auto dup_json = ParseNodeConfigJson(R"({
+    const auto dup_json = ParseNodeJsonText(R"({
         "control_url": "https://a.example",
         "control_url": "https://b.example",
         "credential_env": "TOK",
@@ -233,18 +242,18 @@ state_dir = "./s"
     const std::string bad_utf8 =
         "{\"control_url\":\"https://a.example\",\"credential_env\":\"TOK\","
         "\"state_dir\":\"./s\",\"node_label\":\"\xC0\xAF\"}";
-    const auto utf8_err = ParseNodeConfigJson(bad_utf8);
+    const auto utf8_err = ParseNodeJsonText(bad_utf8);
     REQUIRE_FALSE(utf8_err.has_value());
     CHECK(utf8_err.error() == RemoteConfigError::InvalidUtf8);
 
     std::string with_nul =
         "{\"control_url\":\"https://a.example\",\"credential_env\":\"TOK\",\"state_dir\":\"./s\"}";
     with_nul.push_back('\0');
-    const auto nul_err = ParseNodeConfigJson(with_nul);
+    const auto nul_err = ParseNodeJsonText(with_nul);
     REQUIRE_FALSE(nul_err.has_value());
     CHECK(nul_err.error() == RemoteConfigError::ContainsNul);
 
-    const auto escaped_nul = ParseNodeConfigJson(R"({
+    const auto escaped_nul = ParseNodeJsonText(R"({
         "control_url": "https://a.example",
         "credential_env": "TOK",
         "state_dir": "./s",
@@ -255,7 +264,7 @@ state_dir = "./s"
 }
 
 TEST_CASE("node_config: control config JSON and TOML parsing") {
-    const auto from_json = ParseControlConfigJson(R"({
+    const auto from_json = ParseControlJsonText(R"({
         "listen_addr": "127.0.0.1:7443",
         "state_dir": "./control-state",
         "credential_env": "LUBANCODE_CONTROL_SECRET",
@@ -280,7 +289,7 @@ heartbeat_interval_ms = 10000
     // Control config rejects [node] section and legacy tool_result_sync.
     CHECK_FALSE(ParseControlConfigToml("[node]\nstate_dir = \"./s\"\n").has_value());
     const auto legacy =
-        ParseControlConfigJson(R"({"state_dir":"./s","tool_result_sync":"preview"})");
+        ParseControlJsonText(R"({"state_dir":"./s","tool_result_sync":"preview"})");
     REQUIRE_FALSE(legacy.has_value());
     CHECK(legacy.error() == RemoteConfigError::LegacyToolResultSyncRejected);
 }

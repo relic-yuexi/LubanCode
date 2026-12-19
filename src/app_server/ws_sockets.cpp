@@ -97,36 +97,38 @@ Socket::~Socket() {
     Close();
 }
 
-Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) {
-    other.handle_ = kInvalidHandle;
-}
+Socket::Socket(Socket&& other) noexcept
+    : handle_(other.handle_.exchange(kInvalidHandle, std::memory_order_acq_rel)) {}
 
 Socket& Socket::operator=(Socket&& other) noexcept {
     if (this != &other) {
         Close();
-        handle_ = other.handle_;
-        other.handle_ = kInvalidHandle;
+        handle_.store(other.handle_.exchange(kInvalidHandle, std::memory_order_acq_rel),
+                      std::memory_order_release);
     }
     return *this;
 }
 
 void Socket::Close() {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.exchange(kInvalidHandle, std::memory_order_acq_rel);
+    if (raw == kInvalidHandle) {
         return;
     }
 #if defined(_WIN32)
-    closesocket(FromHandle(handle_));
+    ::shutdown(FromHandle(raw), SD_BOTH);
+    closesocket(FromHandle(raw));
 #else
-    ::close(FromHandle(handle_));
+    ::shutdown(FromHandle(raw), SHUT_RDWR);
+    ::close(FromHandle(raw));
 #endif
-    handle_ = kInvalidHandle;
 }
 
 long Socket::Recv(char* buffer, std::size_t capacity) {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.load(std::memory_order_acquire);
+    if (raw == kInvalidHandle) {
         return -1;
     }
-    const int got = ::recv(FromHandle(handle_), buffer, static_cast<int>(capacity), 0);
+    const int got = ::recv(FromHandle(raw), buffer, static_cast<int>(capacity), 0);
     if (got < 0) {
         return -1;
     }
@@ -134,19 +136,20 @@ long Socket::Recv(char* buffer, std::size_t capacity) {
 }
 
 bool Socket::SendAll(std::string_view bytes) {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.load(std::memory_order_acquire);
+    if (raw == kInvalidHandle) {
         return false;
     }
     std::size_t sent = 0;
     while (sent < bytes.size()) {
 #if defined(_WIN32)
-        const int chunk = ::send(FromHandle(handle_), bytes.data() + sent,
+        const int chunk = ::send(FromHandle(raw), bytes.data() + sent,
                                  static_cast<int>(bytes.size() - sent), 0);
 #else
         // MSG_NOSIGNAL:WS 客户端断线后继续 send,POSIX 默认会递 SIGPIPE 把
         // 整个测试进程打死(CI ubuntu 的 app_server_ws SIGPIPE 实翻)。Linux
         // 走 flag;macOS 无此 flag,建 socket 时设 SO_NOSIGPIPE(见下)。
-        const int chunk = ::send(FromHandle(handle_), bytes.data() + sent,
+        const int chunk = ::send(FromHandle(raw), bytes.data() + sent,
                                  static_cast<int>(bytes.size() - sent), MSG_NOSIGNAL);
 #endif
         if (chunk <= 0) {
@@ -158,34 +161,36 @@ bool Socket::SendAll(std::string_view bytes) {
 }
 
 void Socket::SetRecvTimeoutMs(int ms) {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.load(std::memory_order_acquire);
+    if (raw == kInvalidHandle) {
         return;
     }
 #if defined(_WIN32)
     const DWORD milliseconds = static_cast<DWORD>(ms);
-    ::setsockopt(FromHandle(handle_), SOL_SOCKET, SO_RCVTIMEO,
+    ::setsockopt(FromHandle(raw), SOL_SOCKET, SO_RCVTIMEO,
                  reinterpret_cast<const char*>(&milliseconds), sizeof(milliseconds));
 #else
     timeval timeout{};
     timeout.tv_sec = ms / 1000;
     timeout.tv_usec = (ms % 1000) * 1000;
-    ::setsockopt(FromHandle(handle_), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    ::setsockopt(FromHandle(raw), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 #endif
 }
 
 void Socket::ShutdownSend() {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.load(std::memory_order_acquire);
+    if (raw == kInvalidHandle) {
         return;
     }
 #if defined(_WIN32)
-    ::shutdown(FromHandle(handle_), SD_SEND);
+    ::shutdown(FromHandle(raw), SD_SEND);
 #else
-    ::shutdown(FromHandle(handle_), SHUT_WR);
+    ::shutdown(FromHandle(raw), SHUT_WR);
 #endif
 }
 
 void Socket::DrainThenClose(int drain_ms) {
-    if (handle_ == kInvalidHandle) {
+    if (handle_.load(std::memory_order_acquire) == kInvalidHandle) {
         return;
     }
     // 排干粒度:50ms 一轮。recv 回 0(FIN)/-1(超时=缓冲已空 50ms/真错)
@@ -205,19 +210,20 @@ void Socket::DrainThenClose(int drain_ms) {
 }
 
 int Socket::LocalPort() const {
-    if (handle_ == kInvalidHandle) {
+    const std::int64_t raw = handle_.load(std::memory_order_acquire);
+    if (raw == kInvalidHandle) {
         return 0;
     }
     sockaddr_in address{};
     socklen_t length = sizeof(address);
-    if (::getsockname(FromHandle(handle_), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+    if (::getsockname(FromHandle(raw), reinterpret_cast<sockaddr*>(&address), &length) != 0) {
         return 0;
     }
     return ntohs(address.sin_port);
 }
 
 std::int64_t Socket::native() const {
-    return handle_;
+    return handle_.load(std::memory_order_acquire);
 }
 
 bool Listener::Start(const std::string& host, int port, std::string& error) {

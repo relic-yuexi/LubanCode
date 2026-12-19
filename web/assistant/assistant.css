@@ -1307,6 +1307,141 @@ body.sidebar-collapsed #sidebar-expand-button { display: inline-flex; }
 }
 .inspector-job-actions button { padding: 3px 9px; font-size: 11px; }
 
+.inspector-node-item {
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.inspector-node-item:hover { border-color: var(--line-strong); }
+.inspector-node-item.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.inspector-node-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 5px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+.inspector-node-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--ink-soft);
+}
+.inspector-experiments-section {
+  max-height: 260px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.inspector-experiment-list {
+  list-style: none;
+  margin: 0;
+  padding: 0 2px 0 0;
+  display: grid;
+  gap: 8px;
+  overflow-y: auto;
+}
+.inspector-exp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+.inspector-exp-notice {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 10.5px;
+}
+.status-pill.starting, .status-pill.queued { background: var(--panel-alt); color: var(--ink-soft); border-color: var(--line); }
+.status-pill.indeterminate { background: var(--recover-soft); color: var(--recover); border-color: transparent; }
+.status-pill.needs_verification { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+
+.tool-section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tool-mode-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-alt);
+  color: var(--ink-muted);
+  border: 1px solid var(--line);
+}
+.tool-mode-badge.full {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+.tool-result-notice {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.tool-class-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--panel-alt);
+  color: var(--ink-soft);
+  border: 1px solid var(--line);
+}
+.approval-material-fields {
+  margin: 8px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  font-size: 11.5px;
+}
+.approval-material-fields dt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ink-muted);
+}
+.approval-material-fields dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.approval-fallback-banner, .approval-blind-banner {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 550;
+  border-left: 3px solid var(--recover);
+  background: var(--recover-soft);
+  color: var(--recover);
+}
+.approval-blind-banner {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.approval-expiry.expired { color: var(--danger); font-weight: 650; }
+
 /* ------------------------------------------------------------------------- */
 /* 次级页面(任务 / 结果 / 审批 / 设置)                                      */
 /* ------------------------------------------------------------------------- */
