@@ -220,6 +220,32 @@ TEST_CASE("Anthropic Messages: effort 方言写 adaptive thinking + output_confi
     CHECK(request.extra_body.empty());
 }
 
+TEST_CASE("Anthropic Messages: 强制 adaptive 方言在 none/未声明 minimal 档省略 thinking 与 output_config") {
+    Request request;
+    request.model = "claude-sonnet-5-5";
+    request.reasoning_effort = "none";
+    request.reasoning.supports_effort = true;
+    request.reasoning.supports_toggle = true;
+    request.reasoning.wire_dialect = "effort";
+    request.reasoning.dialect.toggle = "thinking_type";
+    request.reasoning.dialect.toggle_on = "adaptive";
+    request.reasoning.dialect.toggle_off = "omit";
+    request.reasoning.dialect.effort_path = "output_config.effort";
+    const auto body = BuildRequestJson(request);
+    CHECK_FALSE(body.contains("thinking"));
+    CHECK_FALSE(body.contains("output_config"));
+
+    // 自建 adaptive 档案未显式写 toggle_off=disabled 时,关闭档(none/未声明 minimal)同样省略 thinking。
+    Request implicit_omit;
+    implicit_omit.model = "claude-sonnet-5-5";
+    implicit_omit.reasoning_effort = "minimal";
+    implicit_omit.reasoning.dialect.toggle_on = "adaptive";
+    implicit_omit.reasoning.dialect.effort_path = "output_config.effort";
+    const auto implicit_body = BuildRequestJson(implicit_omit);
+    CHECK_FALSE(implicit_body.contains("thinking"));
+    CHECK_FALSE(implicit_body.contains("output_config"));
+}
+
 TEST_CASE("reasoning_effort 是映射表之外的字符串:不写 thinking 字段,LogSink 打警告") {
     // 显示系统剥离单第八步:anthropic 的档位诊断改投 platform::LogSink,
     // 不再裸写 stderr(engine 守门:engine 层零标准流)。这里挂一只录音
@@ -652,4 +678,139 @@ TEST_CASE("P3 原生块回传: caller 缺省不造字段(旧档形状不变)") {
 
     const auto body = BuildRequestJson(request);
     CHECK_FALSE(body.at("messages").at(0).at("content").at(0).contains("caller"));
+
+    // 显式塞了缺省 {"type":"direct"} 时回放同样不带 caller,避免非 beta/兼容端 400;
+    // 结构化 PTC caller 对象则逐字段原样回传。
+    api::ToolUseBlock direct_call;
+    direct_call.id = "toolu_2";
+    direct_call.name = "read_file";
+    direct_call.input = nlohmann::json::object();
+    direct_call.caller = nlohmann::json{{"type", "direct"}};
+
+    api::ToolUseBlock ptc_call;
+    ptc_call.id = "toolu_3";
+    ptc_call.name = "read_file";
+    ptc_call.input = nlohmann::json{{"path", "a.md"}};
+    ptc_call.caller = nlohmann::json{{"type", "code_execution_20250825"}, {"tool_id", "srvtoolu_01"}};
+
+    Request mixed;
+    mixed.messages.push_back(api::Message{api::Role::Assistant, {direct_call, ptc_call}});
+    const auto mixed_body = BuildRequestJson(mixed);
+    const auto& mixed_content = mixed_body.at("messages").at(0).at("content");
+    REQUIRE(mixed_content.size() == 2);
+    CHECK_FALSE(mixed_content.at(0).contains("caller"));
+    CHECK(mixed_content.at(1).at("caller") ==
+          nlohmann::json{{"type", "code_execution_20250825"}, {"tool_id", "srvtoolu_01"}});
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic 显式前缀缓存断点(prompt_caching / cache_control)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("prompt_caching 默认关闭: system 保持纯字符串, messages 与 tools 不含 cache_control") {
+    Request request;
+    request.model = "claude-sonnet-5";
+    request.system = "你是鲁班";
+    request.messages = {
+        api::Message{api::Role::User, {api::TextBlock{"首问"}}},
+        api::Message{api::Role::Assistant, {api::TextBlock{"首答"}}},
+        api::Message{api::Role::User, {api::TextBlock{"追问"}}},
+    };
+    const auto body = BuildRequestJson(request);
+    CHECK(body.at("system").is_string());
+    CHECK(body.dump().find("cache_control") == std::string::npos);
+}
+
+TEST_CASE("prompt_caching 开启: system 升格单块数组带 ephemeral, 单轮对话记 2 枚断点") {
+    Request request;
+    request.model = "qwen3.7-plus";
+    request.system = "系统规则";
+    request.messages = {
+        api::Message{api::Role::User, {api::TextBlock{"第一句"}, api::TextBlock{"第二句"}}},
+    };
+
+    const auto body = BuildRequestJson(request, /*native_web_search=*/false, nlohmann::json::object(),
+                                       /*wire_map=*/nullptr, /*prompt_caching=*/true);
+    REQUIRE(body.at("system").is_array());
+    REQUIRE(body.at("system").size() == 1);
+    CHECK(body.at("system")[0].at("type") == "text");
+    CHECK(body.at("system")[0].at("text") == "系统规则");
+    CHECK(body.at("system")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+
+    const auto& content = body.at("messages")[0].at("content");
+    REQUIRE(content.size() == 2);
+    CHECK_FALSE(content[0].contains("cache_control"));
+    CHECK(content[1].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+}
+
+TEST_CASE("prompt_caching 开启: 多轮与多工具续轮精确锚定上轮边界与本轮尾部, 总断点不超 3 枚且跳过 thinking") {
+    Request request;
+    request.model = "claude-sonnet-5";
+    request.system = "长系统指令";
+    request.reasoning_history = api::ReasoningHistoryMode::All;
+    request.messages = {
+        api::Message{api::Role::User, {api::TextBlock{"首问"}}},
+        api::Message{api::Role::Assistant,
+                     {api::ThinkingBlock{"先想", "sig-1"},
+                      api::ToolUseBlock{"call_1", "read_file", nlohmann::json{{"path", "a.cpp"}}},
+                      api::ToolUseBlock{"call_2", "read_file", nlohmann::json{{"path", "b.cpp"}}}}},
+        api::Message{api::Role::Tool, {api::ToolResultBlock{"call_1", "内容A", false}}},
+        api::Message{api::Role::Tool, {api::ToolResultBlock{"call_2", "内容B", false}}},
+        api::Message{api::Role::Assistant,
+                     {api::ThinkingBlock{"再想", "sig-2"},
+                      api::ToolUseBlock{"call_3", "read_file", nlohmann::json{{"path", "c.cpp"}}}}},
+        api::Message{api::Role::Tool, {api::ToolResultBlock{"call_3", "内容C", false}}},
+    };
+
+    const auto body = BuildRequestJson(request, /*native_web_search=*/false, nlohmann::json::object(),
+                                       /*wire_map=*/nullptr, /*prompt_caching=*/true);
+    const auto& msgs = body.at("messages");
+    REQUIRE(msgs.size() == 6);
+
+    // 上轮请求尾部是 msgs[3](call_2 的 tool_result),本轮尾部是 msgs[5](call_3 的 tool_result);
+    // 中间 assistant 与更早轮不重复挂断点,thinking 块绝不挂 cache_control。
+    CHECK_FALSE(msgs[0].at("content")[0].contains("cache_control"));
+    for (const auto& blk : msgs[1].at("content")) {
+        CHECK_FALSE(blk.contains("cache_control"));
+    }
+    CHECK_FALSE(msgs[2].at("content")[0].contains("cache_control"));
+    CHECK(msgs[3].at("content")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+    for (const auto& blk : msgs[4].at("content")) {
+        CHECK_FALSE(blk.contains("cache_control"));
+    }
+    CHECK(msgs[5].at("content")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+
+    // 双用户消息探针([固定前缀, 轮次尾句],无 assistant):前后两条均挂断点,相邻轮公共前缀字节稳定。
+    Request probe1;
+    probe1.model = "qwen3.7-plus";
+    probe1.system = "probe";
+    probe1.messages = {
+        api::Message{api::Role::User, {api::TextBlock{"固定长前缀"}}},
+        api::Message{api::Role::User, {api::TextBlock{"Round 1"}}},
+    };
+    Request probe2 = probe1;
+    probe2.messages[1].content[0] = api::TextBlock{"Round 2"};
+
+    const auto p1 = BuildRequestJson(probe1, false, nlohmann::json::object(), nullptr, true);
+    const auto p2 = BuildRequestJson(probe2, false, nlohmann::json::object(), nullptr, true);
+    CHECK(p1.at("messages")[0] == p2.at("messages")[0]);
+    CHECK(p1.at("messages")[0].at("content")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+    CHECK(p1.at("messages")[1].at("content")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+
+    // 空文本、图片与纯思考消息全部跳过,不造非法 400 断点;AnthropicBackend 出站体与纯函数逐字节一致。
+    Request edge;
+    edge.model = "claude-sonnet-5";
+    edge.messages = {
+        api::Message{api::Role::User,
+                     {api::TextBlock{"看图"}, api::ImageBlock{"image/png", "AAAA", "a.png", 1, 1}, api::TextBlock{""}}},
+    };
+    const auto edge_body = BuildRequestJson(edge, false, nlohmann::json::object(), nullptr, true);
+    CHECK_FALSE(edge_body.contains("system"));
+    CHECK(edge_body.at("messages")[0].at("content")[0].at("cache_control") == nlohmann::json{{"type", "ephemeral"}});
+    CHECK_FALSE(edge_body.at("messages")[0].at("content")[1].contains("cache_control"));
+    CHECK_FALSE(edge_body.at("messages")[0].at("content")[2].contains("cache_control"));
+
+    const api::anthropic::AnthropicBackend backend("https://api.anthropic.com", "tok", 3000, 30, false,
+                                                   nlohmann::json::object(), {}, 120, /*prompt_caching=*/true);
+    CHECK(backend.PrepareWireRequest(edge).body.dump() == edge_body.dump());
 }

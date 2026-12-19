@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """发布侧更新元数据生成器(GitHubRelease自动更新单 P1,§四/§八)。
 
-集中发布任务(publish)在三平台归档重核通过后跑它:对每个归档重算
+集中发布任务(publish)在四平台归档重核通过后跑它:对每个归档重算
 SHA-256 与大小,汇总成 update-meta.json 随 Release 挂出。客户端
 (lubancode update --check / 更新助手)拿它做资产摘要的可信来源——
 GitHub 资产未带 digest 时,以这里为准;两处都没有就不做自动安装(§四:
@@ -20,7 +20,12 @@ import json
 import os
 import sys
 
-PLATFORMS = (("windows-x64", "zip"), ("linux-x64", "tar.gz"), ("macos-arm64", "tar.gz"))
+PLATFORMS = (
+    ("windows-x64", "zip"),
+    ("linux-x64", "tar.gz"),
+    ("macos-arm64", "tar.gz"),
+    ("macos-x64", "tar.gz"),
+)
 
 
 def sha256_and_size(path):
@@ -38,7 +43,7 @@ def main():
     ap.add_argument("--dist", required=True, help="归档所在目录")
     ap.add_argument("--tag", required=True, help="Release tag(v 前缀)")
     ap.add_argument("--platform", action="append", metavar="PLATFORM:KIND",
-                    help="平台与归档种类;缺省三平台全收")
+                    help="平台与归档种类;缺省四平台全收")
     ap.add_argument("--out", help="输出路径(默认 <dist>/update-meta.json)")
     args = ap.parse_args()
 
@@ -70,9 +75,10 @@ def main():
         "channel": channel,
         "generated_at_utc":
             datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        # 低于这个版本的一键更新器先走包内安装脚本升级一次(更新助手
-        # 自升级的分阶段交接另设实现项)
-        "minimum_updater_version": "0.26.278",
+        # 低于这个版本的一键更新器先走包内安装脚本升级一次:
+        # 稳定版保持 0.26.278;预发布版自 0.26.283-beta.3 起 EXE --version 原样带
+        # -beta 后缀,旧版客户端(剥掉 -beta 去探针比对)会提示先用安装脚本平滑升一次。
+        "minimum_updater_version": "0.26.283-beta.3" if channel == "prerelease" else "0.26.278",
         "platforms": entries,
     }
     out = args.out or os.path.join(args.dist, "update-meta.json")

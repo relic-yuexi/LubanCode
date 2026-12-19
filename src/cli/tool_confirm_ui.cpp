@@ -13,12 +13,14 @@
 
 #include "cli/console_input.hpp"
 #include "cli/i18n.hpp"
-#include "cli/terminal_frame.hpp"  // frame::RenderKeyValues:参数详情键值对(排版批 6)
+#include "cli/line_editor.hpp"
+#include "cli/terminal_frame.hpp"  // frame::RenderKeyValuesWrapped:参数详情键值对框内折行
 #include "cli/terminal_port.hpp"
 #include "cli/tool_display.hpp"
 #include "config/settings_local.hpp"  // "允许并记住"写 settings.local.json + gitignore(问题 7 拆出,config.hpp 不再捎带)
 #include "platform/console.hpp"
 #include "platform/paths.hpp"
+#include "tools/run_command.hpp"
 
 namespace lubancode::cli {
 
@@ -28,7 +30,30 @@ using lubancode::cli::TermOut;
 // 打印一段文本的前几行,超过就注明省略了多少行。给确认前的改动摘要用。
 namespace {
 
-void PrintFirstLines(const std::string& text, int max_lines) {
+constexpr int kConfirmWrappedValueMaxLines = 20;
+constexpr int kConfirmMenuReserveRows = 8;
+
+std::string TrimAsciiSpaces(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) {
+        ++begin;
+    }
+    std::size_t end = text.size();
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) {
+        --end;
+    }
+    return std::string(text.substr(begin, end - begin));
+}
+
+std::string TrimLeadingSpaces(std::string_view text) {
+    std::size_t begin = 0;
+    while (begin < text.size() && (text[begin] == ' ' || text[begin] == '\t')) {
+        ++begin;
+    }
+    return std::string(text.substr(begin));
+}
+
+void AppendFirstLines(std::vector<std::string>& out, const std::string& text, int max_lines) {
     std::vector<std::string> lines;
     std::istringstream iss(text);
     std::string line;
@@ -40,88 +65,106 @@ void PrintFirstLines(const std::string& text, int max_lines) {
     }
     const int total = static_cast<int>(lines.size());
     for (int i = 0; i < total && i < max_lines; ++i) {
-        TermOut() << "      " << lines[static_cast<std::size_t>(i)] << "\n";
+        out.push_back("      " + lines[static_cast<std::size_t>(i)]);
     }
     if (total > max_lines) {
-        TermOut() << trf("confirm.detail.omitted", total) << "\n";
+        out.push_back(trf("confirm.detail.omitted", total));
     }
 }
 
-// 确认前把工具的入参打印清楚,好让人一眼看明白将要发生什么:
-// write_file/edit_file 显示路径和内容/改动的前几行摘要,run_command 显示
-// 完整命令,别的按通用 JSON 打印兜底。
-//
-// 排版批 6:"标签: 值"句(路径/命令/行数这类)按批 5a 的 SentenceField
-// 裁量拆两列进 frame::RenderKeyValues(无标题框,plain 退无框纯文本);
-// 长正文(文件内容/新旧串预览)不塞框,原样跟出——塞框会被列帽截断劈行。
-void PrintConfirmDetails(const std::string& name, const nlohmann::json& input, const Theme& theme) {
-    // 既有文案按第一个冒号拆两列(半角全角都是半角冒号打头,与批 5a 同尺);
-    // 没有冒号的整句进 value。一句不添不改。
+}  // namespace
+
+std::vector<std::string> FormatToolConfirmDetails(const std::string& name, const nlohmann::json& input,
+                                                  const Theme& theme, int console_width,
+                                                  std::string_view effective_shell_override) {
+    // 既有 i18n 文案带 4 空格前导缩进("    路径: {0}"),进框前须同时剥掉
+    // key 的首尾空白,否则左竖线后会多出一段突兀空隙。
     const auto sentence_field = [](const std::string& sentence,
                                    lubancode::cli::frame::FieldAccent accent =
                                        lubancode::cli::frame::FieldAccent::None) {
         const std::size_t colon = sentence.find(':');
         if (colon == std::string::npos) {
-            return lubancode::cli::frame::Field{"", sentence, accent};
+            return lubancode::cli::frame::Field{"", TrimAsciiSpaces(sentence), accent};
         }
-        std::string key = sentence.substr(0, colon);
-        std::string value = sentence.substr(colon + 1);
-        while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back())) != 0) {
-            key.pop_back();
-        }
-        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())) != 0) {
-            value.erase(value.begin());
-        }
-        return lubancode::cli::frame::Field{key, value, accent};
+        return lubancode::cli::frame::Field{
+            TrimAsciiSpaces(std::string_view(sentence).substr(0, colon)),
+            TrimLeadingSpaces(std::string_view(sentence).substr(colon + 1)),
+            accent};
     };
-    const auto emit_fields = [&](std::vector<lubancode::cli::frame::Field> fields) {
-        for (const std::string& line :
-             lubancode::cli::frame::RenderKeyValues({}, fields, theme, lubancode::cli::frame::Light())) {
-            TermOut() << line << "\n";
+
+    const bool plain = theme.reset.empty();
+    const bool boxed_console = !plain && console_width > 0;
+    const std::string box_indent = (boxed_console && console_width > 7) ? "  " : "";
+    const int indent_cols = static_cast<int>(box_indent.size());
+    const int box_width =
+        boxed_console ? (std::max)(5, console_width - indent_cols - 1) : 0;
+    const int max_value_lines = boxed_console ? kConfirmWrappedValueMaxLines : 0;
+
+    std::vector<std::string> out;
+    const auto emit_fields = [&](const std::vector<lubancode::cli::frame::Field>& fields) {
+        for (const std::string& line : lubancode::cli::frame::RenderKeyValuesWrapped(
+                 {}, fields, theme, lubancode::cli::frame::Light(), box_width, max_value_lines)) {
+            out.push_back(box_indent + line);
         }
     };
+
     if (name == "write_file") {
         const std::string path = input.value("path", std::string());
         const std::string content = input.value("content", std::string());
         emit_fields({sentence_field(trf("confirm.detail.path", path)),
                      sentence_field(trf("confirm.detail.content", content.size()))});
-        PrintFirstLines(content, 5);
+        AppendFirstLines(out, content, 5);
     } else if (name == "edit_file") {
         const std::string path = input.value("path", std::string());
         const std::string old_s = input.value("old_string", std::string());
         const std::string new_s = input.value("new_string", std::string());
         const bool replace_all = input.value("replace_all", false);
         emit_fields({sentence_field(trf("confirm.detail.path", path) +
-                                     (replace_all ? std::string(tr("confirm.detail.replace_all"))
-                                                  : std::string()))});
-        TermOut() << tr("confirm.detail.old") << "\n";
-        PrintFirstLines(old_s, 3);
-        TermOut() << tr("confirm.detail.new") << "\n";
-        PrintFirstLines(new_s, 3);
+                                    (replace_all ? std::string(tr("confirm.detail.replace_all"))
+                                                 : std::string()))});
+        out.push_back(tr("confirm.detail.old"));
+        AppendFirstLines(out, old_s, 3);
+        out.push_back(tr("confirm.detail.new"));
+        AppendFirstLines(out, new_s, 3);
     } else if (name == "run_command") {
         const std::string command = input.value("command", std::string());
-        const std::string shell = input.value("shell", std::string("powershell"));
+        std::string shell;
+        if (const auto it = input.find("shell");
+            it != input.end() && it->is_string() && !it->get<std::string>().empty()) {
+            shell = it->get<std::string>();
+        } else if (!effective_shell_override.empty()) {
+            shell = std::string{effective_shell_override};
+        } else {
+            shell = lubancode::tools::EffectiveRunCommandShell(input);
+        }
+
+        // 用空命令套出标签半边再剥尾冒号,避免 shell(如未校验的异常盘符串)
+        // 或 command 前导空白被冒号切列误伤。
+        std::string cmd_key = TrimAsciiSpaces(trf("confirm.detail.command", shell, std::string()));
+        if (!cmd_key.empty() && cmd_key.back() == ':') {
+            cmd_key.pop_back();
+            cmd_key = TrimAsciiSpaces(cmd_key);
+        }
+
         std::vector<lubancode::cli::frame::Field> fields;
-        fields.push_back(sentence_field(trf("confirm.detail.command", shell, command)));
-        // 进程生命线单 P2:确认框至少展示 shell、cwd 与完整命令——用户
-        // 确认的是"在哪跑什么",不是只看半张票。cwd 不填时也明示
-        //(当前会话目录),别让人误以为进了别处。
+        fields.push_back(lubancode::cli::frame::Field{std::move(cmd_key), command});
         const std::string cwd = input.value("cwd", std::string());
         if (!cwd.empty()) {
             fields.push_back(sentence_field(trf("confirm.detail.workdir", cwd)));
         }
         if (input.value("run_in_background", false)) {
-            fields.push_back(sentence_field(tr("confirm.detail.background"),
-                                            lubancode::cli::frame::FieldAccent::Muted));
+            // 后台提示整句含括号与句内冒号("(后台运行:spawn...)"),整句作为附注落
+            // value 列,避免被按冒号劈成失配的左括号 key。
+            fields.push_back(lubancode::cli::frame::Field{
+                "", TrimAsciiSpaces(tr("confirm.detail.background")),
+                lubancode::cli::frame::FieldAccent::Muted});
         }
-        emit_fields(std::move(fields));
+        emit_fields(fields);
     } else {
         emit_fields({sentence_field(trf("confirm.detail.args", input.dump()))});
     }
-    TermOut().flush();
+    return out;
 }
-
-}  // namespace
 
 void ShowAutomaticToolDiff(ToolDisplay& display, const std::string& tool_use_id, const std::string& name,
                            const nlohmann::json& input) {
@@ -183,12 +226,24 @@ bool AskToolConfirm(const ToolConfirmRequest& request) {
         pending_idx = display.OnConfirmRequest(tool_use_id);
         if (file_tool && display.is_console) {
             display.ShowDiffPreview(tool_use_id, name, input, /*automatic=*/false);
+        } else {
+            const int width = display.is_console ? lubancode::cli::DetectConsoleWidth().value_or(80) : 0;
+            const std::vector<std::string> detail_lines =
+                FormatToolConfirmDetails(name, input, theme, width);
+            const lubancode::cli::StreamFooterPaintScope footer_paint(display.is_console);
+            if (display.is_console && !detail_lines.empty()) {
+                // 详情框折行后可能占多行,同 ShowDiffPreview 一样按实高+菜单余量
+                // 预留底部空间,避免打印期间自然滚屏让待确认条目的绝对锚点失准。
+                display.painter.ReserveRows(
+                    static_cast<int>(detail_lines.size()) + kConfirmMenuReserveRows);
+            }
+            std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+            for (const std::string& line : detail_lines) {
+                TermOut() << line << "\n";
+            }
+            TermOut().flush();
         }
     });
-    if (!(file_tool && display.is_console)) {
-        std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
-        PrintConfirmDetails(name, input, theme);
-    }
     // 审批悬起旁听(loop 单遗留:WaitingPermission 真接线):真要问用户了,
     // 先报 asked;答完在收尾处报 answered。装配层拿它推 scheduler 的
     // WaitingPermission 账(等审批不烧 iteration,悬起期间后续拍 coalesce)。

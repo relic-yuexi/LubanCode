@@ -65,6 +65,8 @@ struct SearchBackendErrorInfo {
 
 enum class SearchMode { Grep, Glob };
 
+enum class SearchOutputMode { Content, FilesWithMatches, Count };
+
 struct SearchRequest {
     SearchMode mode = SearchMode::Grep;
     std::string pattern;             // grep:Rust regex 语法;glob:用户正向 glob
@@ -75,7 +77,10 @@ struct SearchRequest {
                                        // 纯函数不碰盘。
     std::string glob;                // 仅 grep:按文件名/路径过滤的正向 glob
     bool fixed_strings = false;      // true -> --fixed-strings(P0-5 起接 schema)
-    std::size_t max_results = 100;   // 全局命中行上限(glob 模式按文件计)
+    bool ignore_case = false;        // 仅 grep:true -> --ignore-case
+    std::size_t context_lines = 0;   // 仅 grep 且 output_mode=Content:>0 -> --context=<N>(0..10)
+    SearchOutputMode output_mode = SearchOutputMode::Content;  // 仅 grep:content / files_with_matches / count
+    std::size_t max_results = 100;   // 全局命中上限(content 按命中行,files_with_matches/count/glob 按文件)
 };
 
 struct SearchPolicy {
@@ -90,8 +95,10 @@ struct SearchPolicy {
 
 struct SearchHit {
     std::string path;      // 相对 root,分隔符统一 '/'
-    long long line_number = 0;  // glob 模式无行号,留 0
-    std::string text;      // 命中行正文(清洗后)
+    long long line_number = 0;  // glob / files_with_matches / count 模式无行号,留 0
+    std::string text;      // 命中行或上下文行正文(清洗后)
+    bool is_context = false;           // true = 上下文行(grep --context 的 context 事件)
+    std::uint64_t match_count = 0;     // output_mode=Count 时该文件命中行数
 };
 
 struct RipgrepStats {
@@ -292,9 +299,9 @@ private:
 // SanitizeExternalText,非法字节不直接塞进 JSON/history。坏 JSON -> Kind=Invalid,
 // 调用方按协议错收树,绝不吞掉装作无命中。
 struct ParsedGrepEvent {
-    enum class Kind { Match, Summary, Other, Invalid };
+    enum class Kind { Match, Context, Summary, Other, Invalid };
     Kind kind = Kind::Other;
-    SearchHit hit;       // Kind==Match 有效
+    SearchHit hit;       // Kind==Match 或 Kind==Context 有效
     RipgrepStats stats;  // Kind==Summary 有效
 };
 

@@ -32,6 +32,12 @@ struct ShellChoice {
 };
 ShellChoice ChoosePosixShell(const std::string& requested, const std::optional<std::string>& bash_path);
 
+// 按平台与本机 bash 可用性解析 run_command 的有效 shell 标识(纯函数,供双平台单测):
+// input 显式传非空字符串 shell 时原样返回;未传/空串时 Windows 返回 "powershell",
+// POSIX 返回 ChoosePosixShell({}, posix_bash_path).id(有 bash 返回 "bash",否则 "sh")。
+std::string ResolveEffectiveShell(const nlohmann::json& input, bool is_windows,
+                                  const std::optional<std::string>& posix_bash_path);
+
 // 非交互默认环境(POSIX 子进程):apt/pip/git 不弹问、python 不攒缓冲、
 // 分页器不吊住。
 std::vector<std::pair<std::string, std::string>> NonInteractiveEnvDefaults();
@@ -50,6 +56,10 @@ inline constexpr std::int64_t kDeadlineCommandFloorMs = 5000;
 int CapTimeoutToDeadlineMs(int requested_ms, std::optional<std::int64_t> remaining_ms);
 
 }  // namespace run_command_detail
+
+// 当前宿主平台下 run_command 的有效 shell 标识(确认框展示、权限裁定与执行侧同源):
+// 未传 shell 时 Windows 为 "powershell",macOS/Linux 有 bash 为 "bash"、无则 "sh"。
+std::string EffectiveRunCommandShell(const nlohmann::json& input);
 
 // 跑一条 shell 命令,把标准输出/标准错误合流捕获,带上退出码回传。
 // 入参可选 "shell": "powershell"(默认)或 "cmd",分别经 PowerShell 或

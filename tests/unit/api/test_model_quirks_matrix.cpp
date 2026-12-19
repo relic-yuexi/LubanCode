@@ -200,9 +200,13 @@ TEST_CASE("矩阵 A1: catalog 扫掠——每只有推理档案的模型按声�
                         CHECK_FALSE(body.contains("thinking"));
                     } else if (model.reasoning.supports_toggle &&
                                dialect.toggle == "thinking_type") {
-                        REQUIRE(body.contains("thinking"));
-                        CHECK(body["thinking"].at("type") ==
-                              (off ? dialect.toggle_off : dialect.toggle_on));
+                        const std::string& expected_type = off ? dialect.toggle_off : dialect.toggle_on;
+                        if (expected_type == "omit") {
+                            CHECK_FALSE(body.contains("thinking"));
+                        } else {
+                            REQUIRE(body.contains("thinking"));
+                            CHECK(body["thinking"].at("type") == expected_type);
+                        }
                         CHECK_FALSE(body.contains("enable_thinking"));
                     } else {
                         CHECK_FALSE(body.contains("thinking"));
@@ -243,25 +247,31 @@ TEST_CASE("矩阵 A1: catalog 扫掠——每只有推理档案的模型按声�
                     }
                 } else if (provider.wire == config::Wire::Anthropic) {
                     const auto body = api::anthropic::BuildRequestJson(request);
-                    REQUIRE(body.contains("thinking"));
-                    if (off) {
-                        CHECK(body["thinking"].at("type") == "disabled");
-                        CHECK_FALSE(body["thinking"].contains("budget_tokens"));
+                    if (off && (dialect.toggle_off == "omit" ||
+                                (dialect.toggle_on == "adaptive" && dialect.toggle_off != "disabled"))) {
+                        CHECK_FALSE(body.contains("thinking"));
                         CHECK_FALSE(body.contains("output_config"));
-                    } else if (dialect.effort_path == "output_config.effort" ||
-                               model.reasoning.wire_dialect == "effort") {
-                        CHECK(body["thinking"].at("type") == "adaptive");
-                        CHECK_FALSE(body["thinking"].contains("budget_tokens"));
-                        REQUIRE(body.contains("output_config"));
-                        CHECK(body["output_config"].at("effort") ==
-                              (lowered == "extra" ? "xhigh" : lowered));
                     } else {
-                        CHECK(body["thinking"].at("type") == "enabled");
-                        REQUIRE(body["thinking"].contains("budget_tokens"));
-                        const int budget = body["thinking"].at("budget_tokens").get<int>();
-                        CHECK(budget >= 1);
-                        CHECK(budget < effective_max);  // Anthropic 硬约束
-                        CHECK(budget == ExpectedBudget(model.reasoning, lowered, effective_max));
+                        REQUIRE(body.contains("thinking"));
+                        if (off) {
+                            CHECK(body["thinking"].at("type") == "disabled");
+                            CHECK_FALSE(body["thinking"].contains("budget_tokens"));
+                            CHECK_FALSE(body.contains("output_config"));
+                        } else if (dialect.effort_path == "output_config.effort" ||
+                                   model.reasoning.wire_dialect == "effort") {
+                            CHECK(body["thinking"].at("type") == "adaptive");
+                            CHECK_FALSE(body["thinking"].contains("budget_tokens"));
+                            REQUIRE(body.contains("output_config"));
+                            CHECK(body["output_config"].at("effort") ==
+                                  (lowered == "extra" ? "xhigh" : lowered));
+                        } else {
+                            CHECK(body["thinking"].at("type") == "enabled");
+                            REQUIRE(body["thinking"].contains("budget_tokens"));
+                            const int budget = body["thinking"].at("budget_tokens").get<int>();
+                            CHECK(budget >= 1);
+                            CHECK(budget < effective_max);  // Anthropic 硬约束
+                            CHECK(budget == ExpectedBudget(model.reasoning, lowered, effective_max));
+                        }
                     }
                 } else {  // GoogleGenerateContent
                     const auto body = api::gemini::BuildRequestJson(request);

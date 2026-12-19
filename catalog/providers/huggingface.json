@@ -19,6 +19,50 @@
       },
       "docs_url": "https://huggingface.co/docs",
       "models": {
+        "Amazon-FMR/Ergo": {
+          "name": "Amazon Ergo 1.0",
+          "context_window": 1048576,
+          "max_output": 131072,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "effort_path": "reasoning.effort",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://huggingface.co/Amazon-FMR/Ergo",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Amazon Ergo 1.0 开源权重 (Amazon-FMR/Ergo)，1M 窗口、131072 输出，常驻思考。"
+          }
+        },
         "deepseek-ai/DeepSeek-R1": {
           "name": "DeepSeek R1",
           "context_window": 163840,

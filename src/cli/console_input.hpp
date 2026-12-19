@@ -541,6 +541,11 @@ void SetStreamScreenPrintHook(std::function<void()> hook);
 // 依次擦框、打印、作废正文重画锚点并补画 footer。
 void EchoDeliveredQueuedMessages(const std::vector<QueuedMessage>& messages, const Theme& theme);
 
+// 步间收件点把后台子代理完成结果回流进主回合时,在流式屏上落一条与空闲回流
+// 同款的完成通知(擦框 -> 打印标题与 ⎿ 摘要行 -> 作废重画锚点 -> 补画 footer)。
+void EchoDeliveredSubagentCompletions(const std::string& title, const std::vector<std::string>& notes,
+                                      const Theme& theme);
+
 // footer / 状态块贴到缓冲区底时会主动滚屏。滚了几行，须让正文块与工具
 // 条目的绝对锚点一同上移。钩子在持有 StdoutWriteMutex 时调用，不得重锁。
 void SetStreamScreenScrollHook(std::function<void(int)> hook);
@@ -673,6 +678,8 @@ void StopStreamFooterWorking();
 // 没起过的 EndTurn 返回 -1(不误伤 /compact 那类单次 spinner)。
 void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms);
 void UpdateTurnActivityElapsed(std::int64_t elapsed_seconds);
+void SetTurnActivityLabel(const std::string& label);
+std::string TurnActivityLabelForTest();
 void SetTurnActivityInterruptRequested();
 long long EndTurnActivity();
 // 当前 turn 活动条是否亮着(装配层判断要不要抢 Spinner 的绘制权)。

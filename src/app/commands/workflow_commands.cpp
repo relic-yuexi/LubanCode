@@ -1787,6 +1787,12 @@ lubancode::app::WorkflowExecutorContext BuildWorkflowExecutorContext(const Workf
     wf_exec.provider = *ctx.active_provider;
     wf_exec.model = *ctx.current_model;
     wf_exec.effort = *ctx.current_think;
+    if (ctx.session_runtime != nullptr) {
+        if (const auto parsed_wire = lubancode::config::ParseProviderWire(ctx.session_runtime->wire_name());
+            parsed_wire.has_value()) {
+            wf_exec.wire = *parsed_wire;
+        }
+    }
     wf_exec.model_catalog = ctx.model_catalog;
     wf_exec.agent_profile = ctx.main_agent->runtime_profile();
     wf_exec.event_sink = ctx.session_events;
@@ -1839,6 +1845,7 @@ lubancode::app::WorkflowExecutorContext BuildWorkflowExecutorContext(const Workf
         lubancode::workflow::LlmExecutor::Binding binding;
         binding.model = routed.route.model;
         binding.reasoning_effort = routed.route.effort;
+        binding.reasoning = std::move(routed.reasoning);
         if (routed.backend) {
             binding.owned_backend = std::shared_ptr<lubancode::api::Backend>(std::move(routed.backend));
             binding.backend = binding.owned_backend.get();

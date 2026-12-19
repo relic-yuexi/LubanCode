@@ -1,30 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""LubanCode 安装资源所有权引擎(Linux/macOS install.sh 调用;Windows 的 install.ps1 内置同一套决策表)。
+"""LubanCode 安装资源所有权与白名单覆盖引擎(Linux/macOS install.sh 与 updater.py 共用)。
 
-GitHubRelease自动更新单 §四/§五:文件所有权按"上次可信官方清单"判定,不按
-目录名判定。决策表(new=新包清单 old=上次官方清单 disk=盘面实况):
+提供两层纯决策函数:
+1. build_package_file_plan(new_map, disk, ...):install.sh 默认使用的"新包文件白名单"策略
+   (对齐 Windows install.ps1 的 Build-PackageFilePlan 与 C++ whitelist_plan):
+   - 以新包清单内的官方根级文件与受管资源树文件为覆盖白名单;
+   - 同名普通文件若内容一致则 skip-current,内容不同则先备份进 backups/ 再原子换新(replace);
+   - 目录只递归合并,新包未包含的文件(如用户自建技能)一律保留(keep-unknown),无需旧版清单;
+   - config.toml、.env、.lubancode/、.agents/ 等用户配置与数据永不覆盖(keep-user-data);
+   - 目录或符号链接挡住白名单文件路径(或其父路径为符号链接/非目录)时报 conflict-kind /
+     conflict-reparse 并返回退出码 3,绝不跟随链接写到安装目录外。
+2. build_plan(new_map, old_map, disk):三表(new/old/disk)所有权决策表,供 updater.py 等需要
+   对照上次可信官方清单的场景直接调用。
 
-  N  D  O  hd==ho   动作
-  1  1  1  是       replace      官方未改 → 换新(先备份);hd==hn 则 skip-current
-  1  1  1  否       conflict-modified      本地改过 → 原地保留+备份,新版不落此路径
-  1  1  0  -        conflict-collision     未知文件撞上新版同路径 → 保留+备份+报冲突
-  1  0  1  -        missing-kept           官方件被本地删掉 → 不悄悄复活,报告
-  1  0  0  -        install-new            新版新增 → 装
-  0  1  1  是       retire                 官方新版删了它且本地未改 → 备份后退役
-  0  1  1  否       keep-modified-retired  本地改过且新版已删 → 保留+报告
-  0  1  0  -        keep-unknown           用户/未知文件 → 原地保留,报告
-  0  0  1  -        盘面无痕,无事可做
-  盘面是符号链接/reparse/目录挡在文件路径上 → conflict-reparse / conflict-kind,不写不删
-
-无基线(旧装没有清单)时:能给出同版本可信原包(--baseline-dir)就现建基线走
-上表;拿不到、且新包路径与盘面有相撞 → 完整备份+报 needs-review 拒绝动手,
-除非显式 --allow-unknown-replace(先完整备份再整目录替换)。无基线也无相撞
-(纯新增,删不动任何现有文件)→ 直接装,旁杂文件按 keep-unknown 保留报告。
-来源与目标同一目录时不删目录再搬自己——同路径直接跳过。
-
-子命令:plan(只读预演)/ apply(执行)/ backup-only(完整备份不安装)/
-write-state(全新装记档,拷贝由调用方完成)。退出码:0 成功,1 出错,3 needs-review。
+子命令:plan(只读预演)/ apply(按白名单执行)/ backup-only(完整备份不安装)/
+write-state(全新装记档,拷贝由调用方完成)。退出码:0 成功,1 出错,3 路径冲突未覆盖。
 """
 
 import argparse
@@ -59,6 +50,7 @@ WINDOWS_RESERVED = {
 }
 INVALID_CHARS = set('<>:"|?*')
 RECORD_FILES = {MANIFEST_NAME, STATE_NAME}
+USER_DATA_ROOTS = ("config.toml", ".env", ".lubancode", ".agents")
 
 # Windows/macOS 盘面大小写不敏感:路径键按折叠比较;清单校验已禁大小写碰撞
 CASE_FOLD = os.name != "posix" or sys.platform == "darwin"
@@ -94,6 +86,26 @@ def role_for(path):
     if top in ROLE_TOP_DIRS:
         return top
     return ROLE_ROOT_FILES.get(top, "asset")
+
+
+def is_user_data_path(path):
+    if not path:
+        return False
+    top = fold(path.split("/", 1)[0])
+    return top in {fold(item) for item in USER_DATA_ROOTS}
+
+
+def is_whitelisted_path(path):
+    """新包覆盖白名单(对齐 install.ps1 Build-PackageFilePlan 与 C++ whitelist_plan):
+    整名命中 ROLE_ROOT_FILES,或带 '/' 且首段命中 ROLE_TOP_DIRS。"""
+    if not path or is_user_data_path(path):
+        return False
+    if "/" not in path:
+        return fold(path) in {fold(name) for name in ROLE_ROOT_FILES}
+    top = path.split("/", 1)[0]
+    if not top:
+        return False
+    return fold(top) in {fold(tree) for tree in ROLE_TOP_DIRS}
 
 
 def sha256_file(path):
@@ -205,7 +217,32 @@ def dump_json(obj):
 
 # ---------------- 盘面实况 ----------------
 
-def scan_disk(maps, record_dir):
+def is_shared_bin_dir(record_dir):
+    """/usr/local/bin、~/.local/bin 这类共享 bin 目录里有大量系统/第三方命令与软链,
+    根级盘点与备份只认 LubanCode 自家文件(及清单出现过的根级项),不碰邻居工具。"""
+    return fold(os.path.basename(os.path.abspath(record_dir))) == "bin"
+
+
+def managed_root_keys(extra_root_keys=None):
+    keys = {fold(name) for name in ROLE_ROOT_FILES}
+    if extra_root_keys:
+        keys.update(extra_root_keys)
+    return keys
+
+
+def root_keys_from_maps(*manifest_maps):
+    out = set()
+    for mp in manifest_maps:
+        if not mp:
+            continue
+        for k, entry in mp.items():
+            rel = entry.get("path", "") if isinstance(entry, dict) else ""
+            if "/" not in rel:
+                out.add(k)
+    return out
+
+
+def scan_disk(maps, record_dir, extra_root_keys=None):
     """扫每棵受管树(全递归,含目录,防类型错位)+ 记录目录顶层文件。"""
     disk = {}
 
@@ -230,10 +267,14 @@ def scan_disk(maps, record_dir):
                 elif os.path.isfile(full):
                     add(full, rel, False)
     record_dir = os.path.abspath(record_dir)
+    shared_bin = is_shared_bin_dir(record_dir)
+    allowed_roots = managed_root_keys(extra_root_keys) if shared_bin else None
     if os.path.isdir(record_dir):
         for name in sorted(os.listdir(record_dir)):
             full = os.path.join(record_dir, name)
             if name in RECORD_FILES:
+                continue
+            if allowed_roots is not None and fold(name) not in allowed_roots:
                 continue
             if os.path.islink(full):
                 add(full, name, False, reparse=True)
@@ -285,6 +326,10 @@ def build_plan(new_map, old_map, disk):
             plan.append({"path": rel, "key": key, "action": action,
                          "reason": reason, "backup": backup})
 
+        if is_user_data_path(rel):
+            emit("keep-user-data", "用户配置或数据,不写不删")
+            continue
+
         if d is not None and (d.get("reparse") or d.get("is_dir")):
             # 普通容器目录(清单没把它当文件)不进计划;链接/reparse 即便清单
             # 不认识也点名留观(绝不去动);只有清单要文件的路径被目录/链接
@@ -320,9 +365,121 @@ def build_plan(new_map, old_map, disk):
     return plan
 
 
+def dest_ancestor_conflict(rel, maps, record_dir):
+    """检查目标路径的受管树根与各级父目录是否被符号链接或非目录占用,防跟随链接越界写入。"""
+    if not maps or not record_dir:
+        return None
+    parts = rel.split("/")
+    top = parts[0]
+    if top in maps and len(parts) > 1:
+        base = os.path.abspath(maps[top])
+        if os.path.islink(base):
+            return ("conflict-reparse", "受管树目录本身是符号链接,不写不删")
+        if os.path.exists(base) and not os.path.isdir(base):
+            return ("conflict-kind", "受管树目录位置被文件占用,不写不删")
+        sub_segs = parts[1:-1]
+    else:
+        base = os.path.abspath(record_dir)
+        sub_segs = parts[:-1]
+    cur = base
+    for seg in sub_segs:
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            return ("conflict-reparse", "目标父路径是符号链接,不写不删")
+        if os.path.exists(cur) and not os.path.isdir(cur):
+            return ("conflict-kind", "目标父路径不是普通目录,不写不删")
+    return None
+
+
+def build_package_file_plan(new_map, disk, maps=None, record_dir=None):
+    """新包文件白名单决策表(对齐 install.ps1 Build-PackageFilePlan 与 C++ BuildWhitelistPlan):
+    无需旧清单;白名单内同名普通文件若内容不同则先备份再换新(replace),内容一致则 skip-current;
+    目录只合并,包外已有文件(如用户自建技能)一律按 keep-unknown 原地保留;
+    目录或链接挡住白名单文件路径时报 conflict-kind / conflict-reparse。"""
+    plan = []
+    handled_keys = set()
+
+    for key in sorted(new_map.keys()):
+        entry = new_map[key]
+        rel = entry["path"]
+        handled_keys.add(key)
+
+        if is_user_data_path(rel):
+            plan.append({"path": rel, "key": key, "action": "keep-user-data",
+                         "reason": "用户配置或数据,不写不删", "backup": False})
+            continue
+
+        if not is_whitelisted_path(rel):
+            continue
+
+        anc = dest_ancestor_conflict(rel, maps, record_dir)
+        if anc is not None:
+            plan.append({"path": rel, "key": key, "action": anc[0],
+                         "reason": anc[1], "backup": False})
+            continue
+
+        d = disk.get(key)
+        if d is None:
+            if record_dir:
+                dst_probe = dest_path_for(rel, maps or {}, record_dir)
+                if os.path.islink(dst_probe):
+                    plan.append({"path": rel, "key": key, "action": "conflict-reparse",
+                                 "reason": "盘面是链接/reparse,不写不删", "backup": False})
+                    continue
+                if os.path.isdir(dst_probe):
+                    plan.append({"path": rel, "key": key, "action": "conflict-kind",
+                                 "reason": "盘面是目录,不写不删", "backup": False})
+                    continue
+            plan.append({"path": rel, "key": key, "action": "install-new",
+                         "reason": "新版新增", "backup": False})
+            continue
+
+        if d.get("is_dir") and not d.get("reparse"):
+            plan.append({"path": rel, "key": key, "action": "conflict-kind",
+                         "reason": "盘面是目录,不写不删", "backup": False})
+            continue
+        if d.get("reparse"):
+            plan.append({"path": rel, "key": key, "action": "conflict-reparse",
+                         "reason": "盘面是链接/reparse,不写不删", "backup": False})
+            continue
+
+        hd = disk_hash(d)
+        if hd is None or d.get("reparse"):
+            plan.append({"path": rel, "key": key, "action": "conflict-reparse",
+                         "reason": "盘面是非常规文件,不写不删", "backup": False})
+            continue
+        if hd == entry.get("sha256"):
+            plan.append({"path": rel, "key": key, "action": "skip-current",
+                         "reason": "已是新版内容", "backup": False})
+        else:
+            plan.append({"path": rel, "key": key, "action": "replace",
+                         "reason": "同名文件内容有异,先备份再换新", "backup": True})
+
+    for key in sorted(disk.keys()):
+        if key in handled_keys:
+            continue
+        d = disk[key]
+        rel = d["path"]
+        if is_user_data_path(rel):
+            plan.append({"path": rel, "key": key, "action": "keep-user-data",
+                         "reason": "用户配置或数据,不写不删", "backup": False})
+            continue
+        if d.get("is_dir") and not d.get("reparse"):
+            continue
+        plan.append({"path": rel, "key": key, "action": "keep-unknown",
+                     "reason": "用户/未知文件,保留", "backup": False})
+
+    plan.sort(key=lambda e: e["key"])
+    return plan
+
+
 def plan_has_conflict(plan):
     return any(e["action"].startswith("conflict") or e["action"] in ("keep-modified-retired", "missing-kept")
                for e in plan)
+
+
+def plan_blocks_whitelist(plan):
+    return any(e["action"] in ("conflict-kind", "conflict-reparse") for e in plan)
 
 
 # ---------------- 执行 ----------------
@@ -342,6 +499,44 @@ def backup_file(path, rel, backup_root):
     shutil.copy2(path, dest)
 
 
+def atomic_copy2(src, dst):
+    """先写同目录临时文件再 os.replace 原子换入:
+    1) 避开 Linux 运行中可执行文件直接写打开触发 ETXTBSY(Text file busy);
+    2) 避开 macOS Apple Silicon 原地截断覆写 Mach-O 导致内核 vnode 签名缓存失效 SIGKILL。"""
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent,
+        ".%s.new-%d-%s" % (os.path.basename(dst), os.getpid(), os.urandom(4).hex()),
+    )
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            if os.path.lexists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_posix_exec_bits(maps, record_dir):
+    if os.name == "nt":
+        return
+    candidates = [
+        os.path.join(os.path.abspath(record_dir), "lubancode"),
+        os.path.join(os.path.abspath(maps.get("libexec", os.path.join(record_dir, "libexec"))), "rg"),
+        os.path.join(os.path.abspath(record_dir), "install.sh"),
+    ]
+    for exe in candidates:
+        if os.path.isfile(exe) and not os.path.islink(exe):
+            try:
+                os.chmod(exe, 0o755)
+            except OSError:
+                pass
+
+
 def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, install_mode):
     backup_root = make_backup_root(record_dir)
     source = os.path.abspath(source)
@@ -358,8 +553,7 @@ def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, instal
             src = src_path_for(rel, source)
             if os.path.exists(dst) and os.path.samefile(src, dst):
                 continue  # 同目录安装,不搬自己
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)
+            atomic_copy2(src, dst)
         elif action == "retire":
             if os.path.isfile(dst) and not os.path.islink(dst):
                 os.remove(dst)
@@ -378,12 +572,13 @@ def apply_plan(plan, new_manifest, maps, record_dir, source, source_meta, instal
         except OSError:
             pass
 
+    ensure_posix_exec_bits(maps, record_dir)
     write_records(new_manifest, record_dir, source, source_meta,
                   install_mode=install_mode, conflicts=conflicts)
     return backup_root, conflicts
 
 
-def full_backup(maps, record_dir):
+def full_backup(maps, record_dir, extra_root_keys=None):
     """无基线时的完整备份:受管树全量 + 记录目录顶层文件,全部原样进备份。"""
     backup_root = make_backup_root(record_dir)
     for tree, dest in sorted(maps.items()):
@@ -394,9 +589,12 @@ def full_backup(maps, record_dir):
         if os.path.abspath(dest) != os.path.abspath(top):
             shutil.copytree(dest, top, symlinks=True)
     record_dir = os.path.abspath(record_dir)
+    allowed_roots = managed_root_keys(extra_root_keys) if is_shared_bin_dir(record_dir) else None
     for name in sorted(os.listdir(record_dir)):
         full = os.path.join(record_dir, name)
-        if name in RECORD_FILES or not os.path.isfile(full):
+        if name in RECORD_FILES or os.path.islink(full) or not os.path.isfile(full):
+            continue
+        if allowed_roots is not None and fold(name) not in allowed_roots:
             continue
         shutil.copy2(full, os.path.join(backup_root, name))
     return backup_root
@@ -428,13 +626,8 @@ def wholesale_replace(source, maps, record_dir):
             continue
         if os.path.exists(dst) and os.path.samefile(src, dst):
             continue
-        shutil.copy2(src, dst)
-    rg = os.path.join(os.path.abspath(maps.get("libexec", record_dir)), "rg")
-    if os.path.isfile(rg):
-        try:
-            os.chmod(rg, 0o755)
-        except OSError:
-            pass
+        atomic_copy2(src, dst)
+    ensure_posix_exec_bits(maps, record_dir)
 
 
 def write_records(new_manifest, record_dir, source, source_meta,
@@ -498,14 +691,16 @@ def detect_version(exe):
 
 def print_plan_report(plan, new_manifest, old_manifest):
     total = new_manifest.get("file_count") or len(new_manifest.get("files", []))
-    print("预演:新版 %s 个官方文件;基线:%s" %
-          (total, "有(上次官方清单)" if old_manifest else "无(旧安装没有清单)"))
+    mode_desc = "有(上次官方清单)" if old_manifest else "新包文件白名单(同名备份换新,包外保留)"
+    print("预演:新版 %s 个官方文件;策略:%s" % (total, mode_desc))
     counts = {}
     for e in plan:
         counts[e["action"]] = counts.get(e["action"], 0) + 1
         print("[plan] %s %s (%s)" % (e["action"], e["path"], e["reason"]))
     print("合计:" + (", ".join("%s=%d" % kv for kv in sorted(counts.items())) or "无事可做"))
-    if plan_has_conflict(plan):
+    if plan_blocks_whitelist(plan):
+        print("注意:存在目录或链接占用目标文件路径(见上),执行安装时会跳过这些冲突项并返回退出码 3。")
+    elif plan_has_conflict(plan):
         print("注意:存在冲突/本地差异项(见上)。执行安装时这些路径一律保留原件并备份,官方新版不落这些路径。")
 
 
@@ -536,13 +731,17 @@ def parse_map_args(map_args):
     return maps
 
 
+def load_new_manifest(args):
+    src_manifest = os.path.join(os.path.abspath(args.source), MANIFEST_NAME)
+    if os.path.isfile(src_manifest):
+        return read_manifest_file(src_manifest, "来源清单")
+    return build_manifest(args.source)
+
+
 def load_baselines(args, record_dir):
     """返回 (new_manifest, old_manifest_or_None)。"""
     src_manifest = os.path.join(os.path.abspath(args.source), MANIFEST_NAME)
-    if os.path.isfile(src_manifest):
-        new_manifest = read_manifest_file(src_manifest, "来源清单")
-    else:
-        new_manifest = build_manifest(args.source)
+    new_manifest = load_new_manifest(args)
 
     if getattr(args, "baseline_manifest", None):
         return new_manifest, read_manifest_file(args.baseline_manifest, "指定基线清单")
@@ -565,23 +764,25 @@ def load_baselines(args, record_dir):
             pass
     legacy = os.path.join(record_dir, MANIFEST_NAME)
     if os.path.isfile(legacy) and not os.path.abspath(legacy) == os.path.abspath(src_manifest):
-        return new_manifest, read_manifest_file(legacy, "旧版平铺清单")
+        try:
+            cand = json.load(open(legacy, "r", encoding="utf-8-sig"))
+            if not validate_manifest(cand, legacy):
+                return new_manifest, cand
+        except (OSError, ValueError):
+            pass
     return new_manifest, None
 
 
 def cmd_plan(args):
     maps = parse_map_args(args.map)
     record_dir = os.path.abspath(args.record_dir)
-    new_manifest, old_manifest = load_baselines(args, record_dir)
+    new_manifest = load_new_manifest(args)
     new_map = manifest_to_map(new_manifest)
-    disk = scan_disk(maps, record_dir)
-    if old_manifest is None:
-        if any(k in disk for k in new_map):
-            print_needs_review(disk, new_map)
-            return 3
-        # 无基线也无相撞:纯新增,现有文件全部按未知保留
-    plan = build_plan(new_map, manifest_to_map(old_manifest) if old_manifest else {}, disk)
-    print_plan_report(plan, new_manifest, old_manifest)
+    disk = scan_disk(maps, record_dir, extra_root_keys=root_keys_from_maps(new_map))
+    if getattr(args, "baseline_manifest", None) or getattr(args, "baseline_dir", None):
+        print("==> 现在统一按新包文件白名单覆盖;旧参数无需再传,包外文件一律保留。")
+    plan = build_package_file_plan(new_map, disk, maps=maps, record_dir=record_dir)
+    print_plan_report(plan, new_manifest, None)
     return 0
 
 
@@ -589,47 +790,40 @@ def cmd_apply(args):
     maps = parse_map_args(args.map)
     record_dir = os.path.abspath(args.record_dir)
     source = os.path.abspath(args.source)
-    new_manifest, old_manifest = load_baselines(args, record_dir)
+    new_manifest = load_new_manifest(args)
     new_map = manifest_to_map(new_manifest)
-    disk = scan_disk(maps, record_dir)
+    extra_roots = root_keys_from_maps(new_map)
+    disk = scan_disk(maps, record_dir, extra_root_keys=extra_roots)
 
-    if old_manifest is None and any(k in disk for k in new_map):
-        if not args.allow_unknown_replace:
-            backup_root = full_backup(maps, record_dir)
-            print("needs-review:旧安装没有清单(基线),已先做完整备份,未动安装:%s" % backup_root)
-            print_needs_review(disk, new_map)
-            return 3
-        backup_root = full_backup(maps, record_dir)
-        print("完整备份完成:%s" % backup_root)
-        wholesale_replace(source, maps, record_dir)
-        write_records(new_manifest, record_dir, source, vars_source_meta(args),
-                      install_mode="allow-unknown-replace", conflicts=[])
-        print("整目录替换完成(备份在 %s)。" % backup_root)
-        return 0
+    if (getattr(args, "baseline_manifest", None) or getattr(args, "baseline_dir", None)
+            or getattr(args, "allow_unknown_replace", False)):
+        print("==> 现在统一按新包文件白名单覆盖;旧参数无需再传,包外文件一律保留。")
 
-    plan = build_plan(new_map, manifest_to_map(old_manifest) if old_manifest else {}, disk)
+    plan = build_package_file_plan(new_map, disk, maps=maps, record_dir=record_dir)
+    mode = getattr(args, "install_mode", None) or "package-whitelist"
     backup_root, conflicts = apply_plan(plan, new_manifest, maps, record_dir,
-                                        source, vars_source_meta(args), install_mode="baseline")
-    print("应用完成。备份根:%s" % backup_root)
+                                        source, vars_source_meta(args), install_mode=mode)
+    print("白名单文件已应用,包外文件保留。备份根:%s" % backup_root)
     if conflicts:
-        print("冲突/本地差异 %d 项(原件保留,已备份):" % len(conflicts))
         for c in conflicts:
-            print("  %s %s" % (c["kind"], c["path"]))
-        print("处理完冲突后重跑安装即可换上官方新版。")
+            print("路径冲突,未覆盖:%s (%s)" % (c["path"], c["kind"]))
+        print("错误:部分路径被目录或链接占用,安装未完成;请处理冲突后重试。", file=sys.stderr)
+        return 3
     return 0
 
 
 def cmd_backup_only(args):
     maps = parse_map_args(args.map)
     record_dir = os.path.abspath(args.record_dir)
-    new_manifest, old_manifest = load_baselines(args, record_dir)
-    disk = scan_disk(maps, record_dir)
+    new_manifest = load_new_manifest(args)
+    new_map = manifest_to_map(new_manifest)
+    extra_roots = root_keys_from_maps(new_map)
+    disk = scan_disk(maps, record_dir, extra_root_keys=extra_roots)
     if not disk:
         print("安装目录没有受管内容,无需备份。")
         return 0
-    backup_root = full_backup(maps, record_dir)
+    backup_root = full_backup(maps, record_dir, extra_root_keys=extra_roots)
     print("完整备份完成:%s" % backup_root)
-    new_map = manifest_to_map(new_manifest)
     unknowns = sorted(v["path"] for k, v in disk.items() if k not in new_map)
     if unknowns:
         print("不在新版清单内的文件 %d 项(已随备份保留):" % len(unknowns))
@@ -641,7 +835,7 @@ def cmd_backup_only(args):
 def cmd_write_state(args):
     parse_map_args(args.map)
     record_dir = os.path.abspath(args.record_dir)
-    new_manifest, _ = load_baselines(args, record_dir)
+    new_manifest = load_new_manifest(args)
     write_records(new_manifest, record_dir, args.source, vars_source_meta(args),
                   install_mode=args.install_mode or "fresh", conflicts=[])
     print("已记档:%s" % os.path.join(record_dir, STATE_NAME))
@@ -677,10 +871,11 @@ def main():
     p_plan = sub.add_parser("plan", help="只读预演")
     add_common(p_plan)
 
-    p_apply = sub.add_parser("apply", help="执行安装(按所有权判定)")
+    p_apply = sub.add_parser("apply", help="执行安装(按新包文件白名单覆盖)")
     add_common(p_apply)
     p_apply.add_argument("--allow-unknown-replace", action="store_true",
-                         help="无基线时:先完整备份再整目录替换(需显式确认)")
+                         help="兼容旧参数;现统一按新包文件白名单逐项覆盖,不整目录删除")
+    p_apply.add_argument("--install-mode")
 
     p_backup = sub.add_parser("backup-only", help="完整备份受管内容,不安装")
     add_common(p_backup)

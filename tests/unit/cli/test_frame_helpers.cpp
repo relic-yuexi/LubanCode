@@ -31,6 +31,7 @@ using lubancode::cli::frame::FieldAccent;
 using lubancode::cli::frame::ListRow;
 using lubancode::cli::frame::Light;
 using lubancode::cli::frame::RenderKeyValues;
+using lubancode::cli::frame::RenderKeyValuesWrapped;
 using lubancode::cli::frame::RenderList;
 using lubancode::cli::frame::RenderTable;
 using lubancode::cli::frame::TableColumn;
@@ -176,8 +177,75 @@ TEST_CASE("frame: RenderKeyValues 宽预算超了截 value,整行不破预算") 
     REQUIRE(lines.size() == 3);
     // 预算 14 = 边框 4 + 内容 10;key 3 列 + 2 格,value 截到 5 列("a-ver")。
     CHECK(Contains(StripAnsi(lines[1]), "a-ver"));
+    CHECK(static_cast<int>(DisplayWidthUtf8(StripAnsi(lines[0]))) == 14);
     CHECK(static_cast<int>(DisplayWidthUtf8(StripAnsi(lines[1]))) == 14);
+    CHECK(static_cast<int>(DisplayWidthUtf8(StripAnsi(lines[2]))) == 14);
     CHECK(Contains(StripAnsi(lines[1]), "key"));
+}
+
+TEST_CASE("frame: 上下边框与内容行严丝合缝同宽,右边框闭合无错位") {
+    const Theme dark = BuiltinTheme("dark");
+    for (const std::string title : {std::string(), std::string("Session")}) {
+        const auto kv = RenderKeyValues(title, {Field{"model", "glm-5.3"}, Field{"ctx", "48%"}}, dark, Light());
+        REQUIRE(kv.size() == 4);
+        const std::size_t w0 = DisplayWidthUtf8(StripAnsi(kv[0]));
+        for (const std::string& line : kv) {
+            CHECK(DisplayWidthUtf8(StripAnsi(line)) == w0);
+        }
+    }
+}
+
+TEST_CASE("frame: RenderKeyValuesWrapped 框内按词/路径边界折行,保留左右边框与续行对齐") {
+    const Theme dark = BuiltinTheme("dark");
+    const std::string cmd =
+        "cd /Users/alice/workspace/project && node public/app.js && echo ok";
+    const auto lines =
+        RenderKeyValuesWrapped({}, {Field{"命令(bash)", cmd}}, dark, Light(), /*width=*/52);
+    REQUIRE(lines.size() >= 4);  // 顶边 + 至少 2 行折行内容 + 底边
+
+    const std::size_t w0 = DisplayWidthUtf8(StripAnsi(lines.front()));
+    CHECK(w0 <= 52);
+    for (const std::string& raw : lines) {
+        const std::string plain = StripAnsi(raw);
+        CHECK(DisplayWidthUtf8(plain) == w0);
+    }
+
+    const std::string top = StripAnsi(lines.front());
+    const std::string bottom = StripAnsi(lines.back());
+    CHECK(top.rfind("\xe2\x94\x8c\xe2\x94\x80", 0) == 0);   // ┌─ 开头无缺口
+    CHECK(top.ends_with("\xe2\x94\x90"));                    // ┐ 闭合
+    CHECK(bottom.rfind("\xe2\x94\x94\xe2\x94\x80", 0) == 0); // └─ 开头
+    CHECK(bottom.ends_with("\xe2\x94\x98"));                 // ┘ 闭合
+
+    // 每条内容行都有左 │ 与右 │,且续行 value 起点与首行 value 同列,文件名不被从中间劈碎。
+    const std::string first_body = StripAnsi(lines[1]);
+    const int val_col = DisplayColOf(first_body, "cd ");
+    REQUIRE(val_col > 0);
+    std::string joined;
+    for (std::size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::string row = StripAnsi(lines[i]);
+        CHECK(row.rfind("\xe2\x94\x82 ", 0) == 0);
+        CHECK(row.ends_with(" \xe2\x94\x82"));
+        joined += row + " ";
+    }
+    CHECK(Contains(joined, "public/app.js"));
+    const std::string second_body = StripAnsi(lines[2]);
+    // 续行前导列全为空格直到 val_col,不顶格溢出。
+    std::size_t first_text = second_body.find_first_not_of(' ', std::string("\xe2\x94\x82").size());
+    REQUIRE(first_text != std::string::npos);
+    CHECK(static_cast<int>(DisplayWidthUtf8(second_body.substr(0, first_text))) == val_col);
+
+    // 整行无空格的超长路径:在后半段沿 '/' 后断行,同样不把末尾 app.js 劈成两截。
+    const std::string unspaced_path =
+        "/Users/developer/workspace/monorepo/packages/web/public/app.js";
+    const auto path_lines =
+        RenderKeyValuesWrapped({}, {Field{"path", unspaced_path}}, dark, Light(), /*width=*/48);
+    REQUIRE(path_lines.size() >= 4);
+    std::string path_joined;
+    for (std::size_t i = 1; i + 1 < path_lines.size(); ++i) {
+        path_joined += StripAnsi(path_lines[i]) + "\n";
+    }
+    CHECK(Contains(path_joined, "app.js"));
 }
 
 TEST_CASE("frame: 空输入给空输出,不画空框") {

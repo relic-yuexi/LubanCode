@@ -67,14 +67,17 @@ std::vector<api::StreamEvent> ErrorScript() {
             api::MessageDone{"error", api::Usage{}}};
 }
 
-// 永不收口的脚本:stop_reason 报 tool_use 但一个 tool_use 块都没有——
-// loop 信帧走下一杆(信块不信帧的镜像面:帧说还有活),零工具可跑,直接
-// 发下一次请求。步数闸的册子拿它逼出"预算用满才收场"的确定形状。
-std::vector<api::StreamEvent> NeverEndingScript() {
+// 永不收口的脚本:每步发起一次无需审批的工具调用(未知工具就地合成
+// is_error 结果配对回喂),驱动 loop 持续进入下一拍,供步数闸的册子
+// 逼出"预算用满才收场"的确定形状。
+std::vector<api::StreamEvent> NeverEndingScript(const std::string& call_id) {
     return {
         api::MessageStart{"msg", "fake-model"},
         api::TextDelta{"再走一步。"},
         api::ContentBlockDone{0},
+        api::ToolUseStart{1, call_id, "no_such_tool"},
+        api::ToolUseInputDelta{1, "{}"},
+        api::ContentBlockDone{1},
         api::MessageDone{"tool_use", api::Usage{10, 5, 0, 0, 0}},
     };
 }
@@ -563,8 +566,9 @@ TEST_CASE("步数闸行为:options 折进 profile,预算用满即收场,不多�
     const std::string sessions_dir = MakeTempDir("lubancode_test_app_server_step_gate");
     // 闸注 2,脚本永不收口(5 份用不完):真吃了 options 的值就该恰好两步。
     TestHarness harness(sessions_dir, /*max_steps_per_turn=*/2);
-    harness.backend->scripts = {NeverEndingScript(), NeverEndingScript(), NeverEndingScript(),
-                                NeverEndingScript(), NeverEndingScript()};
+    harness.backend->scripts = {NeverEndingScript("call-1"), NeverEndingScript("call-2"),
+                                NeverEndingScript("call-3"), NeverEndingScript("call-4"),
+                                NeverEndingScript("call-5")};
 
     std::string error_code;
     const nlohmann::json start_result = harness.server->HandleThreadStart(nlohmann::json::object(), error_code);
@@ -582,8 +586,9 @@ TEST_CASE("步数闸行为:options 折进 profile,预算用满即收场,不多�
     // 对照杆:同款永不收口脚本,闸注 3 就该走 3 步——拦的是闸,不是脚本
     // 形状恰好收口(脚本轮空会走 error 终态,这里恒 success)。
     TestHarness gate3(sessions_dir + "-gate3", /*max_steps_per_turn=*/3);
-    gate3.backend->scripts = {NeverEndingScript(), NeverEndingScript(), NeverEndingScript(),
-                              NeverEndingScript(), NeverEndingScript()};
+    gate3.backend->scripts = {NeverEndingScript("call-1"), NeverEndingScript("call-2"),
+                              NeverEndingScript("call-3"), NeverEndingScript("call-4"),
+                              NeverEndingScript("call-5")};
     const nlohmann::json start3 = gate3.server->HandleThreadStart(nlohmann::json::object(), error_code);
     REQUIRE(error_code.empty());
     const nlohmann::json completed3 =

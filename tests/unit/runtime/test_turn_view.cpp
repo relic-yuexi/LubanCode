@@ -35,6 +35,7 @@
 #include "cli/context_tracker.hpp"
 #include "cli/divider.hpp"
 #include "cli/format_utils.hpp"
+#include "cli/i18n.hpp"
 #include "cli/theme.hpp"
 #include "cli/tool_display.hpp"
 #include "cli/transcript.hpp"
@@ -1124,4 +1125,84 @@ TEST_CASE("footer 公共心跳:workflow 换节点后可从零重计") {
         },
         [](long long value) { return value == 0; });
     CHECK(ended == 0);
+}
+
+TEST_CASE("退避重试次数显示:活动条标签、TurnFooter 与 TurnView 汇总一致") {
+    struct LangGuard {
+        ~LangGuard() { lubancode::cli::SetLanguage("zh-CN"); }
+    } lang_guard;
+
+    lubancode::cli::SetLanguage("zh-CN");
+    CHECK(lubancode::cli::FormatRetryNote(0).empty());
+    CHECK(lubancode::cli::FormatRetryNote(2) == " · 重试 2 次");
+
+    lubancode::api::ModelRequestAttempt attempt;
+    attempt.attempt = 1;
+    CHECK(lubancode::app::FormatRequestRetryActivityLabel(
+              attempt, lubancode::api::RequestAttemptPhase::Started) == "思考中");
+    attempt.error_code = "http.429";
+    attempt.backoff_ms = std::chrono::milliseconds{1500};
+    CHECK(lubancode::app::FormatRequestRetryActivityLabel(
+              attempt, lubancode::api::RequestAttemptPhase::Retrying) ==
+          "思考中 · 重试 1/10 (退避 2s · http.429)");
+    attempt.attempt = 2;
+    attempt.backoff_ms = std::chrono::milliseconds{0};
+    CHECK(lubancode::app::FormatRequestRetryActivityLabel(
+              attempt, lubancode::api::RequestAttemptPhase::Started) == "思考中 · 重试 1/10");
+    CHECK(lubancode::app::FormatRequestRetryActivityLabel(
+              attempt, lubancode::api::RequestAttemptPhase::Succeeded) == "思考中");
+
+    // 活动条标签在 turn_working 期间可实时改写,收口后清零。
+    const lubancode::cli::Theme theme = lubancode::cli::BuiltinTheme("plain");
+    lubancode::cli::BeginStreamFooter(theme, /*enabled=*/true);
+    {
+        const lubancode::cli::StreamFooterSuspendScope suspend;
+        lubancode::cli::BeginTurnActivity("思考中", 0);
+        CHECK(lubancode::cli::TurnActivityLabelForTest() == "思考中");
+        lubancode::cli::SetTurnActivityLabel("思考中 · 重试 3/10 (退避 15s · network.error)");
+        CHECK(lubancode::cli::TurnActivityLabelForTest() == "思考中 · 重试 3/10 (退避 15s · network.error)");
+        (void)lubancode::cli::EndTurnActivity();
+    }
+    lubancode::cli::EndStreamFooter();
+
+    // PrintTurnFooter 与 RenderTurnView 带上重试次数附注。
+    std::ostringstream captured;
+    std::streambuf* const old_buf = std::cout.rdbuf(captured.rdbuf());
+    lubancode::app::PrintTurnFooter(theme, /*is_console=*/false, 15000,
+                                    lubancode::cli::TurnFooterTone::Worked, /*retry_count=*/3);
+    std::cout.rdbuf(old_buf);
+    CHECK(captured.str().find("Worked for 15s · 重试 3 次") != std::string::npos);
+
+    lubancode::runtime::IdAuthority ids;
+    lubancode::runtime::TurnCollector collector(ids, "turn-retry");
+    collector.StartTurn("问", 0);
+    lubancode::api::UsageReport report;
+    report.attempts = 3;  // 首发 + 2 次重试
+    collector.OnUsage(report);
+    collector.FinishTurn(lubancode::runtime::TurnItemViewState::Succeeded, 18000, 0);
+    CHECK(collector.view().metrics.retry_count == 2);
+    lubancode::cli::TurnRenderOptions options;
+    options.width = 120;
+    options.plain = true;
+    const std::string rendered = JoinLines(lubancode::cli::RenderTurnView(collector.view(), theme, options));
+    CHECK(rendered.find("Worked for 18s · 重试 2 次") != std::string::npos);
+
+    // 失败轮未经过 OnUsage 时,FinishTurn 兜底补入累计重试次数(10 次耗尽)。
+    lubancode::runtime::TurnCollector exhausted(ids, "turn-exhausted");
+    exhausted.StartTurn("问", 0);
+    exhausted.FinishTurn(lubancode::runtime::TurnItemViewState::Failed, 192000, 0, /*retry_count=*/10);
+    CHECK(exhausted.view().metrics.retry_count == 10);
+    const std::string rendered_failed =
+        JoinLines(lubancode::cli::RenderTurnView(exhausted.view(), theme, options));
+    CHECK(rendered_failed.find("Failed after 3m 12s · 重试 10 次") != std::string::npos);
+
+    // 英文文案成对对账。
+    lubancode::cli::SetLanguage("en");
+    attempt.attempt = 10;
+    attempt.error_code = "http.503";
+    attempt.backoff_ms = std::chrono::milliseconds{90000};
+    CHECK(lubancode::app::FormatRequestRetryActivityLabel(
+              attempt, lubancode::api::RequestAttemptPhase::Retrying) ==
+          "Working · retry 10/10 (backoff 90s · http.503)");
+    CHECK(lubancode::cli::FormatRetryNote(4) == " · retried 4x");
 }

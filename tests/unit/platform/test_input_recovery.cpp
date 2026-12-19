@@ -484,4 +484,27 @@ TEST_CASE("POSIX ReadOne:取消旗在无等待路径上不拦正常键") {
     CHECK(reader.CancelRequested());
 }
 
+TEST_CASE("POSIX ReadOne:带取消旗遇空输入(DSR 应答已被并发读空)绝不无限阻塞持锁") {
+    PipeStdin stdin_pipe;
+    std::atomic<bool> stop{false};
+    KeyReader reader;
+    reader.set_cancel_flag(&stop);
+    CHECK_FALSE(WaitForKeyEvent(0));
+    const auto start = std::chrono::steady_clock::now();
+    const auto empty = ReadOneWatchdog(reader, stdin_pipe, 1000, "空管道切片返回");
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    REQUIRE(empty.has_value());
+    CHECK(empty->kind == KeyInput::Kind::None);
+    CHECK(elapsed_ms < 500);
+
+    stdin_pipe.Feed("z");
+    CHECK(WaitForKeyEvent(0));
+    const auto z = ReadOneWatchdog(reader, stdin_pipe, 1000, "复核有字节后正常读取");
+    REQUIRE(z.has_value());
+    CHECK(z->kind == KeyInput::Kind::Char);
+    CHECK(z->ch == U'z');
+    CHECK_FALSE(WaitForKeyEvent(0));
+}
+
 #endif  // !_WIN32

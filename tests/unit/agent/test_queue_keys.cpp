@@ -77,6 +77,23 @@ TEST_CASE("MapCsiToKey:Shift+Left = CSI 1;2D,Ctrl+Left = CSI 1;5D") {
     CHECK(MapCsiToKey("1;2", 'A').kind == K::Up);
 }
 
+TEST_CASE("MapCsiToKey:Shift/Alt+Enter 扩展 CSI(xterm modifyOtherKeys 与 Kitty CSI u)") {
+    using lubancode::platform::MapCsiToKey;
+    // xterm modifyOtherKeys: CSI 27;<mod>;13~
+    CHECK(MapCsiToKey("27;2;13", '~').kind == K::NewLine);  // Shift+Enter
+    CHECK(MapCsiToKey("27;3;13", '~').kind == K::NewLine);  // Alt/Option+Enter
+    CHECK(MapCsiToKey("27;4;13", '~').kind == K::NewLine);  // Shift+Alt+Enter
+    // Kitty CSI u: CSI 13;<mod>u
+    CHECK(MapCsiToKey("13;2", 'u').kind == K::NewLine);  // Shift+Enter
+    CHECK(MapCsiToKey("13;3", 'u').kind == K::NewLine);  // Alt/Option+Enter
+    CHECK(MapCsiToKey("13;4", 'u').kind == K::NewLine);  // Shift+Alt+Enter
+    CHECK(MapCsiToKey("13", 'u').kind == K::Enter);      // 裸 Enter
+    // 未映射的 CSI u / modifyOtherKeys 序列仍吃掉(None)
+    CHECK(MapCsiToKey("27;5;13", '~').kind == K::None);
+    CHECK(MapCsiToKey("13;5", 'u').kind == K::None);
+    CHECK(MapCsiToKey("97;2", 'u').kind == K::None);
+}
+
 TEST_CASE("MapCsiToKey:认不出的序列整个吃掉,参数不漏成正文字符") {
     using lubancode::platform::MapCsiToKey;
     CHECK(MapCsiToKey("200", '~').kind == K::None);   // bracketed paste 由 IO 层先拦

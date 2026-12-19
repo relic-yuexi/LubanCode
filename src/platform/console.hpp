@@ -214,7 +214,7 @@ struct KeyInput {
         Tab,
         ShiftTab,
         Enter,
-        NewLine,  // Alt+Enter / Shift+Enter(POSIX: ESC+CR;裸终端分不出 Shift+Enter,认 Alt+Enter)
+        NewLine,  // Alt+Enter / Shift+Enter / Ctrl+J(POSIX: ESC+CR、CSI 27;2/3;13~、CSI 13;2/3u、0x0a)
         // 0.28.x 排队消息"取回编辑":Shift+Left(VK_LEFT+SHIFT_PRESSED / CSI 1;2D)
         // 与备用的 Ctrl+Left(CSI 1;5D)。编辑器本身没有"按词选择"语义,别处
         // 收到这两个键一律当普通 Left 处理(console 层 MapKey 的缺省映射),
@@ -317,6 +317,8 @@ private:
     // -Wunused-private-field(rapid_text_run_ 非平凡,构造/析构即"使用",不报)。
     std::size_t rapid_char_count_ = 0;
     std::uint64_t last_text_tick_ = 0;
+    std::wstring recent_paste_prefix_;
+    std::uint64_t last_paste_tick_ = 0;
 #endif
 };
 
@@ -384,6 +386,11 @@ struct ConsoleTestHooks {
     // 这一项也不接管——用 wants_screen_repaint 区分"没填"与"填 false")。
     bool wants_screen_repaint = false;
     bool override_screen_repaint = false;
+    // 交互输入替身:让单测驱动 TurnInputListener + ReadLineKeyByKey 的完整忙闲交接。
+    std::function<bool()> stdin_is_interactive;
+    std::function<bool(int)> wait_for_key_event;
+    std::function<std::optional<KeyInput>()> read_one_key;
+    bool override_raw_input = false;
 };
 
 // 安装(整份替换);传默认值即拆净。读写内部有锁,但安装/拆卸应当只在

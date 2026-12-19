@@ -16,7 +16,8 @@ enum class SlashCommand {
     NotSlash,  // 不是以 / 开头,交互循环不该拦截,原样发给模型
     Help,
     Model,
-    Provider,  // /provider add|list|switch|remove:多端模型服务配置
+    Provider,   // /provider add|list|switch|remove:多端模型服务配置
+    UserAgent,  // /user-agent (/ua):查看或切换模型请求 User-Agent(软件预设或自定义字符串)
     Config,
     Update,    // /update [check]:查 GitHub 最新 Release，不暗中改文件
     Init,      // /init:在项目根创建 AGENTS.md 并立刻载入
@@ -120,6 +121,7 @@ struct ParsedProviderCommand {
     std::string model;
     std::string effort;  // --effort:model_reasoning_effort,可选
     std::string window;
+    std::string user_agent;  // --user-agent:模型请求 User-Agent(预设名或自定义串),可选
     // action == Add 且 wizard == true 时,说明这是"裸敲 /provider add"或
     // "/provider add 名字"这两种触发分步向导的写法(words.size() <= 2),
     // main.cpp 据此走 RunProviderAddWizard 而不是一行式解析结果。

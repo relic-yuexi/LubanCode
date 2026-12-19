@@ -1572,3 +1572,44 @@ TEST_CASE("ContextExhaustionGate: 只认 PreflightExceeded+reserve_clamped,其�
     // 阈值常数在册:建议值 2(事故单 §4.3)。
     CHECK(ContextExhaustionGate::kHoldThreshold == 2);
 }
+
+TEST_CASE("HandleUserAgentCommand: /ua 支持预设切换、自定义串与清空,并同步落盘到活跃 provider") {
+    const auto home = TempDir("ua_cmd_home");
+    HomeEnvGuard guard(home);
+
+    lubancode::config::ProviderConfig prov{
+        .name = "kimi-code",
+        .base_url = "https://api.kimi.com/coding/v1",
+        .wire = lubancode::config::Wire::ChatCompletions,
+        .auth = lubancode::config::ProviderAuthMode::Inline,
+        .api_key = "sk-kimi-demo",
+        .model = "k3",
+    };
+    REQUIRE(lubancode::config::AddProviderToGlobalConfig(prov).has_value());
+
+    lubancode::config::ConfigResult config_result;
+    config_result.config.providers = {prov};
+    lubancode::config::ApplyProviderToRuntimeConfig(config_result.config, prov);
+    std::string active_provider = "kimi-code";
+    lubancode::app::RebuildableBackend backend(config_result.config);
+    std::optional<std::string> config_file_path;
+    const lubancode::cli::Theme theme;
+
+    // 1. 切内置预设 kimi
+    lubancode::app::HandleUserAgentCommand("kimi", config_result, active_provider, backend,
+                                           config_file_path, theme);
+    CHECK(config_result.config.user_agent == "KimiCLI/1.12.0");
+    CHECK(lubancode::config::FindProvider(config_result.config.providers, "kimi-code")->user_agent ==
+          "KimiCLI/1.12.0");
+
+    // 2. 切自定义带空格 User-Agent
+    lubancode::app::HandleUserAgentCommand("MyCodingClient/4.0 (Windows)", config_result,
+                                           active_provider, backend, config_file_path, theme);
+    CHECK(config_result.config.user_agent == "MyCodingClient/4.0 (Windows)");
+
+    // 3. clear 清空恢复默认
+    lubancode::app::HandleUserAgentCommand("clear", config_result, active_provider, backend,
+                                           config_file_path, theme);
+    CHECK(config_result.config.user_agent.empty());
+    CHECK(lubancode::config::FindProvider(config_result.config.providers, "kimi-code")->user_agent.empty());
+}

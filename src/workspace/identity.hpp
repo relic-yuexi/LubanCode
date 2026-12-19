@@ -59,8 +59,9 @@ WorkspaceIdentity MakeFallbackIdentity(const std::filesystem::path& root);
 // 折叠 ASCII 小写。POSIX 保留大小写。hash 输入先过这道。
 std::string NormalizeIdentityPathText(const std::filesystem::path& path);
 
-// key = <safe(display_name)>-<first16(SHA256(seed))>。SafeName:非法字节
-// 折为 '-',截 48 字节,空串回 "project"(memory 侧原 SafeName 语义)。
+// key = <safe(display_name)>-<first16(SHA256(seed))>。SafeName:只保留 ASCII
+// 字母/数字与 '_'/'-',其余字节(含非 ASCII UTF-8)折为 '-',截 48 字节,空串回
+// "project",保证结果恒为合法 ASCII 单段名。
 std::string ComputeWorkspaceKeyFromSeed(std::string_view seed, std::string_view display_name);
 
 // 解析一处目录的 .git:目录直取;.git 文件读 "gitdir:" 再解 commondir

@@ -319,9 +319,6 @@ FakeHttpServer::FakeHttpServer(ThreadMode mode) : state_(std::make_shared<State>
     if (listener == kInvalidSocket) {
         return;
     }
-    int reuse = 1;
-    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

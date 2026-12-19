@@ -230,8 +230,18 @@ void TerminalTurnSink::ApplyEvent(const runtime::ServerEvent& event, std::uint64
             break;
         }
         case runtime::ServerEventKind::ItemCompleted: {
+            if (event.item_kind == runtime::ItemKind::Thinking) {
+                // 思考收口虽不改 view_collector 账,但 DrawEvent 须在主屏原地收折
+                // 思考预览块(OnThinkingDone)。若不经 apply 推进 main_revision_,
+                // revision 保持 0 会被 MainShouldDraw(0 > printed_revision_) 误闸为
+                // false,导致 SetPageVisible(false) 后 OnThinkingDone 消耗掉
+                // active_thinking 却跳过 Repaint,屏幕上永久残留 "● 思考中… 0.0s"
+                // 与露尾预览行。
+                apply([&] {});
+                break;
+            }
             if (event.item_kind != runtime::ItemKind::Tool) {
-                break;  // 思考/正文收口无账可记(绘制半边管画面)
+                break;  // 正文收口无账可记也无需重绘
             }
             const auto it = open_tools_.find(event.item_id);
             if (it == open_tools_.end()) {
@@ -451,7 +461,14 @@ void TerminalTurnSink::DrawEvent(const runtime::ServerEvent& event,
                 // wire 明确收口的思考块(content_block_stop 一类):立刻自
                 // 折叠成一行。首枚 TextDelta/ToolStart/UsageUpdated 里的
                 // OnThinkingDone 是幂等兜底,补没收到显式收口的那几家 wire。
+                // TurnEventAdapter::OnTextDelta 总是先发 ItemCompleted(Thinking)
+                // 再发 ItemDelta(Text),这里同步标记 OnToolBlockDone,保证下一段
+                // 正文首行前留一空行,不紧贴思考条目。
+                const bool had_active_thinking = ingredients_.display->HasActiveThinking();
                 ingredients_.display->OnThinkingDone();
+                if (had_active_thinking) {
+                    ingredients_.body_tracker->OnToolBlockDone();
+                }
             }
             // 正文条目的收尾(ItemCompleted Succeeded)不画:老路上没有
             // 这只回调,画面由下一枚 item 的开画或收口重画接管。

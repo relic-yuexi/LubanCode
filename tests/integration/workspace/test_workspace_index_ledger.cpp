@@ -643,3 +643,53 @@ TEST_CASE("账本制: worktree 共账——同键同门牌同房,账本一笔") 
     CHECK(healed == main_room);
     CHECK(RoomCount(workspaces) == 1);
 }
+
+TEST_CASE("账本制: 中文目录——workspace_key 过单段校验,会话正常创建且门牌保留中文") {
+    const fs::path root = TempRoot("cjk-dir");
+    const fs::path workspaces = root / "workspaces";
+    const fs::path final_dir = root / platform::Utf8ToPath("毕业") / platform::Utf8ToPath("终期");
+    const fs::path mid_dir = root / platform::Utf8ToPath("毕业") / platform::Utf8ToPath("中期");
+    fs::create_directories(final_dir);
+    fs::create_directories(mid_dir);
+
+    const auto final_id = workspace::ResolveWorkspaceIdentity(final_dir, {});
+    const auto mid_id = workspace::ResolveWorkspaceIdentity(mid_dir, {});
+    REQUIRE(final_id.has_value());
+    REQUIRE(mid_id.has_value());
+    CHECK(final_id->display_name == "终期");
+    CHECK(mid_id->display_name == "中期");
+    CHECK(trajectory::IsValidSingleSegment(final_id->workspace_key));
+    CHECK(trajectory::IsValidSingleSegment(mid_id->workspace_key));
+    CHECK(final_id->workspace_key != mid_id->workspace_key);
+
+    runtime::TrajectorySessionLedger::Options final_opts;
+    final_opts.workspaces_root = workspaces;
+    final_opts.workspace_root = final_dir;
+    final_opts.launch_cwd = platform::PathToUtf8(final_dir);
+    final_opts.lubancode_version = "index-test";
+    auto ledger_final = runtime::TrajectorySessionLedger::Open(std::move(final_opts));
+    REQUIRE(ledger_final.has_value());
+
+    runtime::TrajectorySessionLedger::Options mid_opts;
+    mid_opts.workspaces_root = workspaces;
+    mid_opts.workspace_root = mid_dir;
+    mid_opts.launch_cwd = platform::PathToUtf8(mid_dir);
+    mid_opts.lubancode_version = "index-test";
+    auto ledger_mid = runtime::TrajectorySessionLedger::Open(std::move(mid_opts));
+    REQUIRE(ledger_mid.has_value());
+
+    CHECK(RoomCount(workspaces) == 2);
+    const auto room_final =
+        workspace::index::ResolveDirByWorkspaceKey(workspaces, final_id->workspace_key);
+    const auto room_mid =
+        workspace::index::ResolveDirByWorkspaceKey(workspaces, mid_id->workspace_key);
+    REQUIRE(room_final.has_value());
+    REQUIRE(room_mid.has_value());
+    CHECK(*room_final != *room_mid);
+    CHECK(workspace::index::PathSlug("D:/毕业/终期") == "D--毕业-终期");
+
+    const auto manifest = workspace::ReadWorkspaceManifest(*room_final);
+    REQUIRE(manifest.status == workspace::ManifestRead::Status::Ok);
+    CHECK(manifest.manifest.display_name == "终期");
+    CHECK(workspace::ReconcileWorkspaceManifest(manifest.manifest).ok);
+}

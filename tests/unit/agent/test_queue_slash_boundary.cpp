@@ -262,3 +262,51 @@ TEST_CASE("/context-window 忙时不排队:交互面板归空闲,提交门明拒
     CHECK(cli::SlashCommandQueueableDuringBusy(cli::SlashCommand::Context));
     CHECK(cli::SlashCommandQueueableDuringBusy(cli::SlashCommand::Think));
 }
+
+TEST_CASE("工具执行尾声按 Esc 打断:步顶取消闸拦住 inbox,队列消息不随取消轮被吞") {
+    class CancelAfterTool : public tools::Tool {
+    public:
+        explicit CancelAfterTool(std::function<void()> on_done) : on_done_(std::move(on_done)) {}
+        std::string name() const override { return "fake_tool"; }
+        std::string description() const override { return "sets cancel as tool finishes"; }
+        nlohmann::json input_schema() const override { return nlohmann::json::object(); }
+        tools::Tool::Result execute(const nlohmann::json&) override {
+            if (on_done_) {
+                on_done_();
+            }
+            return {"ok", false};
+        }
+
+    private:
+        std::function<void()> on_done_;
+    };
+
+    cli::SteeringQueue queue;
+    queue.Enqueue(cli::MessageTarget::Main(), "打断后立即送的第一条");
+    queue.Enqueue(cli::MessageTarget::Main(), "打断后立即送的第二条");
+
+    std::atomic<bool> cancel{false};
+    FakeBackend backend;
+    backend.scripts = {
+        ToolUseScript("toolu_cancel_edge"),
+        TextOnlyScript("不该发出的第二轮请求"),
+    };
+    tools::ToolRegistry registry;
+    registry.Register(std::make_unique<CancelAfterTool>([&]() {
+        queue.RequestImmediateDelivery();
+        cancel.store(true, std::memory_order_release);
+    }));
+    agent::Agent loop(backend, registry,
+                      agent::AgentProfile{.request{.model = "test-model"}, .system_prompt = "system prompt"});
+    loop.SetWiring(MakeBoundaryInbox(queue));
+
+    const auto outcome = loop.Run("先跑工具", agent::TurnWiring{}, &cancel);
+    REQUIRE(outcome.has_value());
+    CHECK(outcome->cancelled);
+    // 只发过首轮请求,未进入 step 1,队列中的两条消息完好保留供打断收尾后的会话泵送出。
+    CHECK(backend.captured_requests.size() == 1);
+    const auto snapshot = queue.Snapshot();
+    REQUIRE(snapshot.size() == 2);
+    CHECK(snapshot[0].text == "打断后立即送的第一条");
+    CHECK(snapshot[1].text == "打断后立即送的第二条");
+}

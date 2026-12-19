@@ -105,7 +105,13 @@ TerminalCapabilities ProbeTerminalCapabilities(const CapabilityEnv& env) {
     caps.sync_output.key = "caps.sync_output";
     caps.sync_output.state = CapState::Unknown;
     caps.sync_output.note_key = "caps.note.private_mode";
-    if (HasValue(env.wt_session)) {
+    if (env.term_program == "Apple_Terminal" && !HasValue(env.tmux)) {
+        // Apple Terminal 不支持 DEC 2026,且其 CSI 解析器会把 DECRQM(`$p`)
+        // 截断并把末尾 `p` 漏印到屏幕上;探测层已对其直接跳过,如实报 No。
+        caps.sync_output.state = CapState::No;
+        caps.sync_output.note = "Apple Terminal(不支持 DEC 2026 / DECRQM)";
+        caps.sync_output.note_key.clear();
+    } else if (HasValue(env.wt_session)) {
         // Windows Terminal 1.24 起原生实现(conhost 同引擎);更老版本静默
         // 吞掉。没有版本号可查,仍归 Unknown,注里点名这条。
         caps.sync_output.note = "Windows Terminal(1.24+ 实现,旧版静默忽略)";

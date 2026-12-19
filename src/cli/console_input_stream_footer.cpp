@@ -97,6 +97,7 @@ struct StreamFooterState {
     //(正常聊天 turn 不再由 SpinnerBackend 掌活动条;/compact 等单次后台
     // 活照旧走 Spinner)。
     bool turn_working = false;
+    std::string turn_base_label;            // turn 起跑时的基准标签(改宽清扫兼认它)
     std::int64_t turn_started_at_ms = 0;   // turn 起点(epoch ms);秒数从这里算,不归零
     bool turn_interrupt_requested = false; // ESC 已置 cancel:文案换 Stopping...
     int row = -1;             // 整块 footer 顶行,-1 = 没画
@@ -310,10 +311,11 @@ std::function<void(int)>& StreamScreenScrollHookSlot() {
 void SweepStaleWorkingRowsLocked(const StreamFooterState& f, const platform::ScreenInfo& info) {
     const std::string label =
         f.turn_working && f.turn_interrupt_requested ? tr("spinner.stopping") : f.working_label;
-    if (label.empty()) {
+    if (label.empty() && f.turn_base_label.empty()) {
         return;
     }
-    const std::string prefix = "• " + label;
+    const std::string prefix = label.empty() ? std::string() : "• " + label;
+    const std::string base_prefix = f.turn_base_label.empty() ? std::string() : "• " + f.turn_base_label;
     const int viewport_height = info.viewport_height > 0 ? info.viewport_height : info.height;
     const int top = (std::max)(0, info.viewport_y);
     const int bottom = (std::min)(info.height, top + viewport_height);
@@ -322,7 +324,8 @@ void SweepStaleWorkingRowsLocked(const StreamFooterState& f, const platform::Scr
         if (!row.has_value()) {
             break;  // 读不了屏:退化为模型路,别硬扫
         }
-        if (row->rfind(prefix, 0) == 0) {
+        if ((!prefix.empty() && row->rfind(prefix, 0) == 0) ||
+            (!base_prefix.empty() && row->rfind(base_prefix, 0) == 0)) {
             platform::ClearRowHardFrom(0, y, info.width);
         }
     }
@@ -371,6 +374,26 @@ void EchoDeliveredQueuedMessages(const std::vector<QueuedMessage>& messages, con
     TermOut().flush();
     if (const auto& hook = StreamScreenPrintHookSlot()) {
         hook();  // 持久插入不在流式正文行数账里，旧 Markdown 锚点不能再重画
+    }
+    RedrawStreamFooterLocked();
+}
+
+void EchoDeliveredSubagentCompletions(const std::string& title, const std::vector<std::string>& notes,
+                                      const Theme& theme) {
+    if (title.empty() && notes.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    EraseStreamFooterLocked();
+    if (!title.empty()) {
+        TermOut() << theme.tool_line << title << theme.reset << "\n";
+    }
+    for (const auto& note : notes) {
+        TermOut() << theme.stats << "  ⎿ " << note << theme.reset << "\n";
+    }
+    TermOut().flush();
+    if (const auto& hook = StreamScreenPrintHookSlot()) {
+        hook();
     }
     RedrawStreamFooterLocked();
 }
@@ -485,6 +508,26 @@ void EraseStreamFooterLocked() {
         TermOut().flush();
         platform::SetCursorPos(bx, by);
         f.last_width = info->width;
+    } else {
+        // 兜底:即使瞬时探不到 ScreenInfo(如慢链路 DSR 超时或输入锁忙),
+        // 物理光标此刻仍停在输入框 `> ` 内!必须按已记账的 f.row/f.rows 清掉
+        // 屏上底栏并把光标拨回 (f.body_x, f.body_y),绝不能直接忘账导致下一笔
+        // 流式正文写进输入框或留下孤儿活动行。
+        const int fallback_width =
+            f.last_width > 0 ? f.last_width : platform::ConsoleWidth().value_or(80);
+        if (f.rows > 0 && fallback_width > 0) {
+            SyncFrameBegin(f);
+            for (int i = 0; i < f.rows; ++i) {
+                if (f.row + i >= 0) {
+                    platform::ClearRowHardFrom(0, f.row + i, fallback_width);
+                }
+            }
+            SyncFrameEnd(f);
+            TermOut().flush();
+        }
+        if (f.body_x >= 0 && f.body_y >= 0) {
+            platform::SetCursorPos(f.body_x, f.body_y);
+        }
     }
     ForgetStreamFooterFrame(f);
 }
@@ -508,7 +551,10 @@ void PrepareStreamBodyWriteLocked(int delta_newlines, int delta_width_cols) {
     }
     const std::optional<platform::ScreenInfo> info = platform::GetScreenInfo();
     if (!info.has_value()) {
-        ForgetStreamFooterFrame(f);  // 探不到屏,旧账不可信,退回整框路
+        // 探不到屏时走 EraseStreamFooterLocked 的账面兜底:先清旧框并把物理光标
+        // 从输入框拨回 (f.body_x, f.body_y),再置 needs_repaint 等恢复后补画。
+        EraseStreamFooterLocked();
+        f.needs_repaint = true;
         return;
     }
     if (f.last_width != -1 && f.last_width != info->width) {
@@ -578,8 +624,26 @@ void ShiftStreamFooterFrameOriginLocked(int rows) {
     if (rows <= 0 || f.row < 0) {
         return;
     }
-    f.row = (std::max)(-1, f.row - rows);
-    f.last_frame_origin = (std::max)(-1, f.last_frame_origin - rows);
+    if (f.row >= rows) {
+        f.row -= rows;
+        if (f.last_frame_origin >= rows) {
+            f.last_frame_origin -= rows;
+        } else {
+            f.last_frame.reset();
+            f.last_frame_origin = -1;
+        }
+    } else {
+        // 旧帧顶部已滚出屏幕,但下方仍有残行留在可视区顶部:缩减行数账并
+        // 作废行级 diff 缓存,确保下一帧会清掉留在屏幕顶部的旧底栏残行。
+        const int scrolled_off = rows - f.row;
+        f.rows = (std::max)(0, f.rows - scrolled_off);
+        f.row = f.rows > 0 ? 0 : -1;
+        f.last_frame.reset();
+        f.last_frame_origin = -1;
+    }
+    if (f.body_y >= 0) {
+        f.body_y = (std::max)(0, f.body_y - rows);
+    }
     f.input_row = f.input_row >= 0 ? (std::max)(0, f.input_row - rows) : -1;
 }
 
@@ -711,7 +775,16 @@ void RedrawStreamFooterLocked() {
     const MessageTarget queue_page_target = dock_viewed_task_id == 0
                                                 ? MessageTarget::Main()
                                                 : MessageTarget::Agent(dock_viewed_task_id);
-    const std::vector<QueuedMessage> steering_snapshot = steering.Snapshot();
+    const std::vector<QueuedMessage> raw_snapshot = steering.Snapshot();
+    std::vector<QueuedMessage> steering_snapshot;
+    steering_snapshot.reserve(raw_snapshot.size());
+    for (const QueuedMessage& item : raw_snapshot) {
+        // 已被会话泵取走并正在执行当前轮的 Claimed 条目已在上屏回显("> ..."),
+        // 流式底栏只展示仍在等待后续投递的条目,避免用户误以为当前轮消息尚未发出而再按 Esc。
+        if (item.state != QueueItemState::Claimed) {
+            steering_snapshot.push_back(item);
+        }
+    }
     const std::vector<QueuedMessage> steering_page =
         FilterQueueByTarget(steering_snapshot, queue_page_target);
     QueueViewOptions queue_view;
@@ -1008,7 +1081,22 @@ void BeginStreamFooter(const Theme& theme, bool enabled) {
     // 扫光档(思考活动条扫光复活单):只在原生直写档开——VT 批内 CUP 会
     // 搬光标,降级档不跑动画,维持静态蓝点+秒钟。
     f.activity_sweep = plan.native_rows;
-    f.composer = RenderState{};  // 忙时草稿从空开始(取回编辑除外,那由取回方写)
+    f.composer = RenderState{};
+    if (enabled) {
+        // 若当前查看页留有未提交草稿(如上一轮自动派发排队消息时敲了一半的内容),
+        // 首帧直接按草稿渲染,免得 TurnInputListener 线程启动前闪一拍空框。
+        const int page = CurrentAgentViewedTaskId();
+        const AgentUiState saved =
+            AgentUiStates().Load(AgentViewKeyFor(CurrentAgentViewGeneration(), page));
+        if (!saved.draft_text.empty()) {
+            LineEditorCore preview_editor(BuildSlashCompletionCandidates(),
+                                          BuildSlashSubcommandCompletionCandidates());
+            preview_editor.set_menu_selection_enabled(false);
+            preview_editor.BeginLine(/*composer=*/true);
+            RestorePageComposerDraft(page, preview_editor);
+            f.composer = preview_editor.CurrentRenderState();
+        }
+    }
     f.echo.clear();   // 废弃镜像(见 StreamFooterState 迁移注记),归零防旧值漏读
     f.hints.clear();
     f.working = false;
@@ -1052,6 +1140,7 @@ void EndStreamFooter() {
     // turn 活动条随 footer 一并收(这条路只在轮收口后走;正常路径由
     // EndTurnActivity 先熄,这里兜异常退场的底,不留幽灵 Working)。
     f.turn_working = false;
+    f.turn_base_label.clear();
     f.turn_started_at_ms = 0;
     f.turn_interrupt_requested = false;
     f.suspend_depth = 0;
@@ -1133,6 +1222,7 @@ void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms) {
         return;
     }
     f.turn_working = true;
+    f.turn_base_label = label;
     f.turn_started_at_ms = started_at_ms;
     f.turn_interrupt_requested = false;
     f.working = true;
@@ -1142,6 +1232,25 @@ void BeginTurnActivity(const std::string& label, std::int64_t started_at_ms) {
     f.activity_beat = 0;
     f.working_highlight = SweepHighlightLocked(f);
     RedrawStreamFooterLocked();
+}
+
+void SetTurnActivityLabel(const std::string& label) {
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    StreamFooterState& f = FooterSlot();
+    if (!f.enabled || !f.turn_working) {
+        return;
+    }
+    if (f.working_label == label) {
+        return;
+    }
+    f.working_label = label;
+    f.working_highlight = SweepHighlightLocked(f);
+    RedrawStreamFooterLocked();
+}
+
+std::string TurnActivityLabelForTest() {
+    std::lock_guard<std::mutex> lock(StdoutWriteMutex());
+    return FooterSlot().working_label;
 }
 
 void UpdateTurnActivityElapsed(std::int64_t elapsed_seconds) {
@@ -1190,6 +1299,7 @@ long long EndTurnActivity() {
     }
     const long long final_seconds = f.working_seconds;
     f.turn_working = false;
+    f.turn_base_label.clear();
     f.turn_started_at_ms = 0;
     f.turn_interrupt_requested = false;
     f.working = false;

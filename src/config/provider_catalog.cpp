@@ -110,7 +110,7 @@ std::expected<lubancode::api::ReasoningWireDialect, std::string> ParseReasoningD
         } else {
             if (auto parsed = read_enum("toggle_on", &out.toggle_on, {"enabled", "adaptive"});
                 !parsed.has_value()) return std::unexpected(parsed.error());
-            if (auto parsed = read_enum("toggle_off", &out.toggle_off, {"disabled"}); !parsed.has_value())
+            if (auto parsed = read_enum("toggle_off", &out.toggle_off, {"disabled", "omit"}); !parsed.has_value())
                 return std::unexpected(parsed.error());
         }
     }
@@ -459,9 +459,10 @@ std::expected<ProviderPreset, std::string> ParseProvider(const std::string& id, 
     if (!value.is_object()) return std::unexpected(where + " 必须是 JSON object");
     if (auto known = RejectUnknown(value, {"name", "description", "wire", "base_url", "key_env",
                                            "default_model", "model_reasoning_effort", "native_web_search",
-                                           "stream_usage", "reasoning_replay", "reasoning_delta_field",
-                                           "reasoning_replay_field", "reasoning_dialect", "docs_url",
-                                           "extra_body", "extra_headers", "models"},
+                                           "prompt_caching", "stream_usage", "reasoning_replay",
+                                           "reasoning_delta_field", "reasoning_replay_field",
+                                           "reasoning_dialect", "docs_url", "extra_body",
+                                           "extra_headers", "models"},
                                    where);
         !known.has_value()) return std::unexpected(known.error());
     ProviderPreset preset;
@@ -508,6 +509,12 @@ std::expected<ProviderPreset, std::string> ParseProvider(const std::string& id, 
             return std::unexpected(where + ".native_web_search 必须是布尔值");
         }
         preset.native_web_search = value["native_web_search"].get<bool>();
+    }
+    if (value.contains("prompt_caching")) {
+        if (!value["prompt_caching"].is_boolean()) {
+            return std::unexpected(where + ".prompt_caching 必须是布尔值");
+        }
+        preset.prompt_caching = value["prompt_caching"].get<bool>();
     }
     if (value.contains("stream_usage")) {
         if (!value["stream_usage"].is_boolean()) {
@@ -848,6 +855,15 @@ std::string DescribeReasoningDialect(const lubancode::api::ReasoningWireDialect&
     return out;
 }
 
+lubancode::api::ReasoningConfig AdaptReasoningForWire(lubancode::api::ReasoningConfig reasoning,
+                                                      Wire wire) {
+    if (!reasoning.dialect.empty() && !CheckDialectMatchesWire(reasoning.dialect, wire, "").has_value()) {
+        reasoning.dialect = {};
+        reasoning.wire_dialect.clear();
+    }
+    return reasoning;
+}
+
 ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset) {
     ProviderConfig provider;
     provider.name = preset.id;
@@ -857,6 +873,7 @@ ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset) {
     provider.model = preset.default_model;
     provider.model_reasoning_effort = preset.model_reasoning_effort;
     provider.native_web_search = preset.native_web_search;
+    provider.prompt_caching = preset.prompt_caching;
     provider.stream_usage = preset.stream_usage;
     // 目录预设的 stream_usage 是一份显式声明(哪怕值是 false——那家确认
     // 不支持),与"自定义端压根没写"区分开,启动提醒只找后者。
@@ -884,6 +901,29 @@ std::map<std::string, std::string> ResolveProviderHeaderTemplates(
             value.replace(pos, marker.size(), api_key);
             pos += api_key.size();
         }
+    }
+    return resolved;
+}
+
+std::map<std::string, std::string> ResolveEffectiveProviderHeaders(
+    const std::map<std::string, std::string>& headers, const std::string& api_key,
+    std::string_view user_agent) {
+    auto resolved = ResolveProviderHeaderTemplates(headers, api_key);
+    const std::string effective_ua = ResolveUserAgentValue(user_agent);
+    if (!effective_ua.empty() && ValidateUserAgentValue(effective_ua).has_value()) {
+        for (auto it = resolved.begin(); it != resolved.end();) {
+            std::string lower_name;
+            lower_name.reserve(it->first.size());
+            for (const char ch : it->first) {
+                lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+            }
+            if (lower_name == "user-agent") {
+                it = resolved.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        resolved["User-Agent"] = effective_ua;
     }
     return resolved;
 }

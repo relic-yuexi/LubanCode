@@ -490,12 +490,22 @@ TEST_CASE("background: background_output 空列表合并面板后台代理,不�
     CHECK(list_result.content.find("后台子代理") != std::string::npos);
     CHECK(list_result.content.find(std::to_string(task->snapshot.id)) != std::string::npos);
 
-    // 给面板 id:查得到该代理的摘要(状态/title),不是"找不到"。
+    // 给面板 id(运行中):查得到该代理的摘要(状态/title),且绝不指引不存在的 agent_view 工具。
     nlohmann::json detail_input;
     detail_input["task_id"] = std::to_string(task->snapshot.id);
     const Tool::Result detail = tool.execute(detail_input);
     CHECK_FALSE(detail.is_error);
     CHECK(detail.content.find("面板代理列账") != std::string::npos);
+    CHECK(detail.content.find("agent_view") == std::string::npos);
+
+    // 进终态后再按 task_id 查:直接返回完整结论并提示勿重复派发。
+    task->snapshot.outcome.status = TaskOutcomeStatus::Completed;
+    ledger.FinalizeFromToolResult(task, "摸排结论全文: 链路在 loop.cpp", /*cancelled=*/false);
+    const Tool::Result finished_detail = tool.execute(detail_input);
+    CHECK_FALSE(finished_detail.is_error);
+    CHECK(finished_detail.content.find("摸排结论全文: 链路在 loop.cpp") != std::string::npos);
+    CHECK(finished_detail.content.find("agent_view") == std::string::npos);
+    CHECK(finished_detail.content.find("切勿重复派发") != std::string::npos);
 
     // 两本账都没有的 id:照旧如实"找不到"。
     nlohmann::json bad_input;

@@ -43,9 +43,9 @@ std::expected<MemoryExtraction, ExtractionError> RunMemoryExtraction(
     api::Backend& backend, const std::string& model, const std::string& system_prompt,
     const std::string& transcript, int timeout_secs, const std::string& reasoning_effort,
     agent::BackgroundCallAccounting* accounting, agent::LoopBoundaryRecorder* recorder,
-    const std::atomic<bool>* cancel) {
+    const std::atomic<bool>* cancel, const api::ReasoningConfig& reasoning) {
     return extraction::RunMemoryExtraction(backend, model, system_prompt, transcript,
-                                         timeout_secs, reasoning_effort, accounting, recorder, cancel);
+                                         timeout_secs, reasoning_effort, accounting, recorder, cancel, reasoning);
 }
 std::expected<MemoryExtraction, ExtractionError> FinishMemoryExtraction(const agent::SampleResult& sampled) {
     return extraction::FinishMemoryExtraction(sampled);

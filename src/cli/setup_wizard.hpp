@@ -10,6 +10,7 @@
 
 #include <expected>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -32,6 +33,11 @@ using WizardReadLineFn = std::function<std::optional<std::string>()>;
 // 拉取模型列表的注入点,生产代码接 api::ListModels,单测注入假数据/假报错。
 using WizardFetchModelsFn = std::function<std::expected<std::vector<api::ModelInfo>, api::Error>(
     config::Wire wire, const std::string& base_url, const std::string& api_key)>;
+
+// 带额外请求头(含自定义 User-Agent)的模型拉取注入点;未设置时自动回退到 fetch_models。
+using WizardFetchModelsWithHeadersFn = std::function<std::expected<std::vector<api::ModelInfo>, api::Error>(
+    config::Wire wire, const std::string& base_url, const std::string& api_key,
+    const std::map<std::string, std::string>& extra_headers)>;
 
 // 一道单选题的选项:label 是选项正文,description 是补充说明(可空)。
 // 故意不直接复用 cli::ChoiceMenuItem——那玩意儿住在 cli/console_input.hpp,
@@ -88,6 +94,7 @@ struct WizardIO {
     WizardPrintFn print;
     WizardReadLineFn read_line;
     WizardFetchModelsFn fetch_models;
+    WizardFetchModelsWithHeadersFn fetch_models_with_headers;
     // 单选注入点:真交互终端且已注入时,ReadChoice 走它(方向键菜单)。单测留空
     // 走编号回落。
     WizardChooseFn choose;

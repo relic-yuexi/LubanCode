@@ -40,8 +40,10 @@ std::string LocalSessionTitle(const std::string& first_query, std::size_t max_ch
 
 // 第二层:拿首问(截段 ≤600 UTF-8 字节,只喂首问,不喂回复与工具历史)
 // 发一枚无工具的短采样,把标题精炼成十几个字。max_tokens=kTitleRefineMax
-// Tokens;reasoning_effort 为空时自带最低档"low"(单子:reasoning 关或
-// 最低)。timeout_secs 到点或 cancel 被拉起就收手——失败只回错误,调用方
+// Tokens;reasoning_effort 为空时显式禁用思考(disable_thinking=true:剥离内置
+// 与 extra_body 的思考参数,不让 24 token 预算被思考吃空,也不向强制 adaptive
+// 端点误发旧版 budget_tokens);显式配了档位则携带 reasoning 档案按目标 wire
+// 方言落线。timeout_secs 到点或 cancel 被拉起就收手——失败只回错误,调用方
 // 保留本地标题。accounting 半截也出账(旧口径:先记账再判错)。
 std::expected<std::string, std::string> RefineSessionTitle(lubancode::api::Backend& backend,
                                                            const std::string& model,
@@ -49,7 +51,8 @@ std::expected<std::string, std::string> RefineSessionTitle(lubancode::api::Backe
                                                            const std::string& first_query, int timeout_secs = 0,
                                                            const std::atomic<bool>* cancel = nullptr,
                                                            lubancode::agent::BackgroundCallAccounting* accounting = nullptr,
-                                                           lubancode::agent::LoopBoundaryRecorder* boundary_recorder = nullptr);
+                                                           lubancode::agent::LoopBoundaryRecorder* boundary_recorder = nullptr,
+                                                           const lubancode::api::ReasoningConfig& reasoning = {});
 
 // 标题清洗(纯函数,单测钉):剥代码围栏与首尾引号、压连续空白成单空格、
 // 限 max_chars 个 UTF-8 码点(绝不从码点中腰劈开)、剥两端空白。全空给

@@ -109,11 +109,22 @@ struct AgentUiState {
     bool expand_all = false;       // main 页:全局紧凑/详细档(Ctrl+O 全展开)
     bool focus_view_active = false;  // main 页:Ctrl+E 聚焦查看是否开着
 
-    // 草稿与光标(单子 §四.2:切走后保留,切回后还原)。busy 监听线程的
-    // 排队 composer 在换页时存取;空闲 composer 的草稿绑定在 P3(输入与
-    // 生命周期收口)统一收口,这里先把账立好。
+    // 草稿与光标(单子 §四.2:切走后保留,切回后还原;流式回合收口转空闲输入框同账交接)。
     std::string draft_text;
-    int draft_cursor_chars = 0;  // 草稿光标(码点数;0 = 行尾语义由加载方定)
+    int draft_cursor_chars = -1;  // 草稿光标(码点下标;-1 = 默认落末尾,>=0 按原位还原,含行首 0)
+    std::vector<std::u32string> draft_raw_lines;        // 含大段粘贴折叠 token 时的原始行缓冲
+    std::size_t draft_raw_row = 0;
+    std::size_t draft_raw_col = 0;
+    std::vector<std::u32string> draft_pasted_contents;  // 与 draft_raw_lines 配套的大段粘贴原文表
+
+    void ClearDraft() {
+        draft_text.clear();
+        draft_cursor_chars = -1;
+        draft_raw_lines.clear();
+        draft_raw_row = 0;
+        draft_raw_col = 0;
+        draft_pasted_contents.clear();
+    }
 };
 
 // 会话级存取册:按 AgentViewKey 分册存 AgentUiState。进程内一只(槽位在

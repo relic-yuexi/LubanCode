@@ -185,6 +185,37 @@
           "auto"
         ]
       }
+    },
+    "minimax-m3.1-flash": {
+      "name": "MiniMax-M3.1-Flash",
+      "context_window": 1048576,
+      "max_output": 524288,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "video": true,
+        "video-recognition": true
+      },
+      "default_think": "auto",
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "toggle"
+          }
+        ],
+        "supportedEfforts": [
+          "none",
+          "auto"
+        ]
+      },
+      "evidence": {
+        "source": "https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-api",
+        "note": "MiniMax M3.1 Flash 1M 窗口、524288 输出，沿用 M3 adaptive toggle。"
+      }
     }
   }
 }

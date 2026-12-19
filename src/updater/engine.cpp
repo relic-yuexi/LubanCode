@@ -157,6 +157,8 @@ std::string DetectPlatform() {
     return "windows-x64";
 #elif defined(__linux__)
     return "linux-x64";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return "macos-x64";
 #else
     return "macos-arm64";
 #endif

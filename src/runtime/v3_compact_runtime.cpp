@@ -485,6 +485,14 @@ bool ToolStatusTerminal(const std::string& status) {
     return status == "done" || status == "failed" || status == "cancelled" || status == "rejected";
 }
 
+// 与 agent::AutoCompactTriggerLine(w) = w * 80% - 4096 - 8192 同口径,用于
+// 判断仅压旧轮能否把下一请求拉回触发线以下(不引入 agent/context.hpp 依赖)。
+std::uint64_t AutoCompactTriggerCeiling(std::uint64_t window_tokens) {
+    const std::uint64_t percent_line = window_tokens * 80 / 100;
+    constexpr std::uint64_t kTriggerReserves = 4096 + 8192;
+    return percent_line > kTriggerReserves ? percent_line - kTriggerReserves : 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -681,13 +689,33 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     }
     plan.protected_turns.assign(protected_turns.begin(), protected_turns.end());
 
+    std::uint64_t system_message_tokens = 0;
+    std::string main_system_text;
+    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
+        system_message_tokens = EstimateMessageTokens(*system_line);
+        const auto content_it = system_line->message.find("content");
+        if (content_it != system_line->message.end() && content_it->is_string()) {
+            main_system_text = content_it->get<std::string>();
+        }
+    }
+
     // Only enter the current turn when old turns cannot free enough space.
     // Keep every user input verbatim and the latest step. Identity comes from
     // the envelopes and action ledger, never from append sequence numbers.
-    const bool old_turns_insufficient = plan.removed.empty() ||
-        (profile.main_window_tokens > 0 &&
-         plan.RetainedTokens() + profile.main_output_reserve_tokens +
-             profile.compact_output_reserve_tokens >= profile.main_window_tokens);
+    // Also enter when removed old turns are too small to beat summary overhead
+    // (e.g. a subagent's tiny parent_agent delegation header) or when retaining
+    // the whole current turn still leaves the request at/above the auto-compact
+    // trigger line.
+    const std::uint64_t retained_plus_reserves =
+        system_message_tokens + plan.RetainedTokens() + profile.main_output_reserve_tokens +
+        profile.compact_output_reserve_tokens;
+    const std::uint64_t trigger_ceiling =
+        profile.main_window_tokens > 0 ? AutoCompactTriggerCeiling(profile.main_window_tokens) : 0;
+    const std::uint64_t capacity_ceiling =
+        trigger_ceiling > 0 ? trigger_ceiling : profile.main_window_tokens;
+    const bool old_turns_insufficient =
+        plan.removed.empty() || plan.RemovedTokens() <= 64 ||
+        (profile.main_window_tokens > 0 && retained_plus_reserves >= capacity_ceiling);
     if (input.allow_closed_step_compaction && input.parent_turn_id && old_turns_insufficient) {
         const auto& current_turn = *input.parent_turn_id;
         const auto actions = trajectory::v3::FoldToolActions(ledger);
@@ -741,14 +769,22 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                         action.assistant_message_ref && ids.count(*action.assistant_message_ref) > 0;
                 }
                 // A declaration absent from the folded action ledger is not closed.
+                // Production assistant.tool_calls[].id stores the provider call id
+                // while FoldToolActions keys tool_call_id by internal action id.
                 for (const auto* line : step.messages) {
                     if (auto calls = line->message.find("tool_calls");
                         calls != line->message.end() && calls->is_array()) {
                         for (const auto& call : *calls) {
                             const auto id = call.value("id", std::string());
                             closed = closed && std::any_of(actions.begin(), actions.end(),
-                                [&](const auto& action) { return action.tool_call_id == id &&
-                                    action.turn_id == current_turn && action.step_id == *step.step_id; });
+                                [&](const auto& action) {
+                                    const bool id_matches =
+                                        action.tool_call_id == id ||
+                                        (action.provider_tool_call_id.has_value() &&
+                                         *action.provider_tool_call_id == id);
+                                    return id_matches && action.turn_id == current_turn &&
+                                           action.step_id == *step.step_id;
+                                });
                         }
                     }
                 }
@@ -772,13 +808,13 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
     // ---- T12-B 干跑的数字面:结构可回收量,同一把尺(bytes/4)。只报
     // 结构数字,不编造摘要实际 token(tokens_after 恒 0)。 ----
+    const std::uint64_t initial_tokens_before =
+        system_message_tokens + plan.RemovedTokens() + plan.RetainedTokens();
+    result.tokens_before = initial_tokens_before;
+
     const auto fill_dry_numbers = [&]() {
-        std::uint64_t system_message_tokens = 0;
-        if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
-            system_message_tokens = EstimateMessageTokens(*system_line);
-        }
         result.dry_run = true;
-        result.tokens_before = system_message_tokens + plan.RemovedTokens() + plan.RetainedTokens();
+        result.tokens_before = initial_tokens_before;
         result.removed_messages = plan.RemovedIds().size();
         result.retained_messages = plan.RetainedIds().size();
         result.removed_tokens = plan.RemovedTokens();
@@ -904,10 +940,53 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         return BuildMaterialToolPairingIndex(ids, ledger);
     };
 
+    const auto is_forked_prefix = [&](const ScopePlan& current, bool reference_included) -> bool {
+        if (!current.step_scope.empty()) {
+            return false;
+        }
+        const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (ids.empty() || ids.size() > chain_messages.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (chain_messages[i]->message_id != ids[i]) {
+                return false;
+            }
+        }
+        return client.CanForkLivePrefix(ids.size(), chain_messages.size(),
+                                        /*has_step_scope=*/false);
+    };
+
+    const auto fork_skip_reason_of = [&](const ScopePlan& current,
+                                         bool reference_included) -> std::string {
+        if (!current.step_scope.empty()) {
+            return "step_scope_selected";
+        }
+        const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (ids.empty() || ids.size() > chain_messages.size()) {
+            return "material_empty_or_longer_than_chain";
+        }
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (chain_messages[i]->message_id != ids[i]) {
+                return "material_not_contiguous_chain_head_prefix(protected_or_pinned_turn_in_middle)";
+            }
+        }
+        const std::string reason =
+            client.ForkRejectReason(ids.size(), chain_messages.size(), /*has_step_scope=*/false);
+        return reason.empty() ? std::string("client_does_not_support_fork") : reason;
+    };
+
     const auto estimate_input = [&](const ScopePlan& current, bool reference_included,
                                     const std::string& instruction) {
-        std::uint64_t tokens = system_tokens + EstimateUtf8Div4(instruction);
         const std::vector<std::string> ids = material_ids(current, reference_included);
+        if (is_forked_prefix(current, reference_included)) {
+            if (const auto fork_snap =
+                    client.BuildForkedEstimateSnapshot(ids.size(), special_system, instruction);
+                fork_snap.has_value()) {
+                return EstimateJsonMessageTokens(*fork_snap);
+            }
+        }
+        std::uint64_t tokens = system_tokens + EstimateUtf8Div4(instruction);
         const MaterialToolPairingIndex pairing = material_pairing(ids);
         for (const auto& id : ids)
             tokens += EstimateJsonMessageTokens(material_view(id, pairing));
@@ -916,23 +995,33 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
     // P1-C(compact 旁路请求切槽):估算经宿主 PreRequest/estimate 槽位。
     // 快照口径与主线请求同一 scope(system + 有序材料 + 指令),材料按
-    // A 投影视图给;槽失败即压缩收口(fail closed),不回落内置公式假装
-    // 核过。input.estimate 为空 = 旧路(公式同吃投影),一字不差。
+    // A 投影视图给;Fork 缓存复用模式下直递包含 tools + 主会话 system +
+    // 原生消息前缀的预构建快照;槽失败即压缩收口(fail closed),不回落内置
+    // 公式假装核过。input.estimate 为空 = 旧路(公式同吃投影),一字不差。
     const auto estimate_input_via_slot = [&](const ScopePlan& current, bool reference_included,
                                              const std::string& instruction)
         -> std::expected<std::uint64_t, std::string> {
         if (!input.estimate) {
             return estimate_input(current, reference_included, instruction);
         }
-        nlohmann::json snapshot = nlohmann::json::object();
-        snapshot["system"] = special_system;
-        nlohmann::json messages = nlohmann::json::array();
         const std::vector<std::string> ids = material_ids(current, reference_included);
-        const MaterialToolPairingIndex pairing = material_pairing(ids);
-        for (const auto& id : ids)
-            messages.push_back(material_view(id, pairing));
-        snapshot["messages"] = std::move(messages);
-        snapshot["instruction"] = instruction;
+        nlohmann::json snapshot = nlohmann::json::object();
+        if (is_forked_prefix(current, reference_included)) {
+            if (auto fork_snap =
+                    client.BuildForkedEstimateSnapshot(ids.size(), special_system, instruction);
+                fork_snap.has_value()) {
+                snapshot = std::move(*fork_snap);
+            }
+        }
+        if (snapshot.empty()) {
+            snapshot["system"] = special_system;
+            nlohmann::json messages = nlohmann::json::array();
+            const MaterialToolPairingIndex pairing = material_pairing(ids);
+            for (const auto& id : ids)
+                messages.push_back(material_view(id, pairing));
+            snapshot["messages"] = std::move(messages);
+            snapshot["instruction"] = instruction;
+        }
         auto estimated = input.estimate(snapshot);
         if (!estimated.has_value()) {
             return std::unexpected(estimated.error());
@@ -1111,7 +1200,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     // 按适配层三态裁决:Unsupported 拒绝并报阶段/模型;Unknown 放行保真
     // 回放并如实标注(不报成已确认不兼容);Supported 放行记已证实。
     // 必须在回退定界之后调用:回退移动过块,retained 以最终计划为准。
-    const auto decide_payload_replay = [&]() -> bool {
+    const auto decide_payload_replay = [&](bool forked_prefix_mode,
+                                           std::size_t forked_chain_count,
+                                           const std::string& fork_skip_reason) -> bool {
         CanonicalThinkingPayload removed_payload;
         for (const auto& block : plan.removed) {
             for (const auto* message : block.messages) {
@@ -1126,7 +1217,18 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         }
         result.retained_prefix_bound_payload = retained_payload.Any();
         result.replay_support = input.replay_support;
-        if (removed_payload.Any()) {
+        if (forked_prefix_mode) {
+            result.notes.push_back(
+                "compact.material.cache_fork_reused: 复用主会话请求前缀(tools + system + " +
+                std::to_string(forked_chain_count) +
+                " 条链上原生消息),末尾追加压缩指令以命中前缀缓存");
+        } else if (!fork_skip_reason.empty() &&
+                   fork_skip_reason != "client_does_not_support_fork") {
+            result.notes.push_back(
+                "compact.material.cache_fork_skipped: 未复用主会话前缀缓存,原因 " +
+                fork_skip_reason + ";改走材料投影,摘要请求将全量计费");
+        }
+        if (!forked_prefix_mode && removed_payload.Any()) {
             result.notes.push_back(
                 "compact.material.payload_projected: 可压范围含 " +
                 std::to_string(removed_payload.Total()) +
@@ -1175,7 +1277,12 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         const auto gate = run_capacity_gate(/*write_events=*/false);
         if (gate.passed) {
             fixup_step_scope();
-            if (decide_payload_replay()) {
+            const bool dry_fork = is_forked_prefix(plan, gate.reference_included);
+            const std::size_t dry_chain_count =
+                material_ids(plan, gate.reference_included).size();
+            if (decide_payload_replay(dry_fork, dry_chain_count,
+                                     dry_fork ? std::string()
+                                              : fork_skip_reason_of(plan, gate.reference_included))) {
                 result.terminal_kind = "dry_run";
             }
         }
@@ -1203,7 +1310,11 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         return result;
     }
     fixup_step_scope();
-    if (!decide_payload_replay()) {
+    const std::vector<std::string> chain_material_ids = material_ids(plan, reference_included);
+    const bool use_forked_prefix = is_forked_prefix(plan, reference_included);
+    if (!decide_payload_replay(
+            use_forked_prefix, chain_material_ids.size(),
+            use_forked_prefix ? std::string() : fork_skip_reason_of(plan, reference_included))) {
         return result;  // B 阶段拒绝:compact.failed 已落账,链一字未动
     }
     const std::string instruction = build_instruction(plan, reference_included);
@@ -1235,7 +1346,7 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         finish_failed("compact.prompt_write_failed: " + prompt_receipt.error_code);
         return result;
     }
-    std::vector<std::string> input_ids = material_ids(plan, reference_included);
+    std::vector<std::string> input_ids = chain_material_ids;
     input_ids.push_back(prompt_receipt.id);
     // 工具配对索引按最终材料集算一次:指纹与实发材料共用,两道口径不岔
     //(prompt 不在账上,索引里天然不进配对面)。
@@ -1258,9 +1369,9 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
                                       : nlohmann::json(nullptr)},
          {"estimatedInputTokens", *prepared_tokens},
          // 材料视图与回放裁决入账:指纹吃投影、决策可追溯,dry-run/实跑/
-         // resume 对得上同一份口径。v2:工具结果配对投影(换号保真/孤儿
-         // 按文本兜底)并入同一视图口径。
-         {"materialView", "compact-material-projection-v2"},
+         // resume 对得上同一份口径。Fork 缓存复用与纯文本投影各记稳定名。
+         {"materialView",
+          use_forked_prefix ? "compact-forked-live-prefix-v1" : "compact-material-projection-v2"},
          {"replaySupport", V3CompactReplaySupportName(input.replay_support)},
          {"retainedPrefixBoundPayload", result.retained_prefix_bound_payload}});
     nlohmann::json fingerprint_messages = nlohmann::json::array();
@@ -1343,19 +1454,28 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
         }
         material.push_back(BuildCompactMaterialView(line->message, pairing));
     }
-    if (orphan_tool_results > 0) {
-        result.notes.push_back(
-            "compact.material.orphan_tool_projected: " + std::to_string(orphan_tool_results) +
-            " 条工具结果的配对声明不在材料内,按普通文本投影(不出 role:tool/"
-            "tool_call_id 形态)");
-    }
-    if (bridged_tool_results > 0) {
-        result.notes.push_back("compact.material.tool_call_id_bridged: " +
-                               std::to_string(bridged_tool_results) +
-                               " 条工具结果按 action 桥换算回 provider 号出网");
-    }
     ++result.model_calls;
-    const V3CompactModelReply reply = client.Send(special_system, material);
+    const V3CompactModelReply reply =
+        use_forked_prefix
+            ? client.SendForkedLivePrefix(chain_material_ids.size(), special_system, instruction,
+                                          material)
+            : client.Send(special_system, material);
+    if (reply.fell_back_to_projected) {
+        ++result.model_calls;
+    }
+    if (!use_forked_prefix || reply.fell_back_to_projected) {
+        if (orphan_tool_results > 0) {
+            result.notes.push_back(
+                "compact.material.orphan_tool_projected: " + std::to_string(orphan_tool_results) +
+                " 条工具结果的配对声明不在材料内,按普通文本投影(不出 role:tool/"
+                "tool_call_id 形态)");
+        }
+        if (bridged_tool_results > 0) {
+            result.notes.push_back("compact.material.tool_call_id_bridged: " +
+                                   std::to_string(bridged_tool_results) +
+                                   " 条工具结果按 action 桥换算回 provider 号出网");
+        }
+    }
     if (!reply.ok) {
         if (reply.error_code == "cancelled") {
             session->Fail(writer, CompactSession::FailKind::Cancelled, "cancelled");
@@ -1404,15 +1524,6 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
     };
 
     // 收益/容量用同一把尺先算好(§4.11:同一时点、同一估算口径)。
-    std::uint64_t system_message_tokens = 0;
-    std::string main_system_text;
-    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
-        system_message_tokens = EstimateMessageTokens(*system_line);
-        const auto content_it = system_line->message.find("content");
-        if (content_it != system_line->message.end() && content_it->is_string()) {
-            main_system_text = content_it->get<std::string>();
-        }
-    }
     const std::uint64_t tokens_before = system_message_tokens + plan.RemovedTokens() +
                                         plan.RetainedTokens();
     const std::uint64_t summary_tokens = EstimateUtf8Div4(reply.text);
@@ -1715,6 +1826,137 @@ V3CompactRunResult RunV3Compact(trajectory::v3::V3Writer& writer,
 
 std::uint64_t EstimateV3TokensUtf8Div4(std::string_view utf8) {
     return EstimateUtf8Div4(utf8);
+}
+
+namespace {
+
+std::string FormatMaterialMessageSection(const nlohmann::json& body, std::size_t index) {
+    const std::string role = body.is_object() ? body.value("role", std::string("user"))
+                                              : std::string("user");
+    std::string out = "[消息 " + std::to_string(index) + " | ";
+    if (role == "tool") {
+        out += "tool_result";
+        const std::string tool_call_id = body.value("tool_call_id", std::string());
+        if (!tool_call_id.empty()) {
+            out += " id=" + tool_call_id;
+        }
+        if (body.value("is_error", false)) {
+            out += " error";
+        }
+        out += "]\n";
+        out += ToolResultBodyText(body.contains("content") ? body["content"] : nlohmann::json());
+        return out;
+    }
+
+    out += role + "]";
+    auto append_piece = [&out](const std::string& piece) {
+        if (piece.empty()) {
+            return;
+        }
+        out += "\n" + piece;
+    };
+
+    if (body.is_object() && body.contains("content")) {
+        const auto& content = body["content"];
+        if (content.is_string()) {
+            append_piece(content.get<std::string>());
+        } else if (content.is_array()) {
+            for (const auto& part : content) {
+                if (!part.is_object()) {
+                    continue;
+                }
+                const std::string type = part.value("type", std::string());
+                if (type == "text" && part.contains("text") && part["text"].is_string()) {
+                    append_piece(part["text"].get<std::string>());
+                } else if (type == "thinking" && part.contains("text") && part["text"].is_string()) {
+                    const std::string text = part["text"].get<std::string>();
+                    if (!NormalizeWhitespace(text).empty()) {
+                        append_piece("[历史思考记录]\n" + text);
+                    }
+                } else if (type == "tool_use") {
+                    const std::string id = part.value("id", std::string());
+                    const std::string name = part.value("name", std::string("unknown"));
+                    const std::string args =
+                        part.contains("input") ? part["input"].dump() : std::string("{}");
+                    append_piece("[工具调用 " + name + (id.empty() ? "" : " (id=" + id + ")") +
+                                 "]\n参数: " + args);
+                } else if (type == "tool_result") {
+                    const std::string use_id = part.value("tool_use_id", std::string());
+                    const bool is_error = part.value("is_error", false);
+                    const std::string result_text = ToolResultBodyText(
+                        part.contains("content") ? part["content"] : nlohmann::json());
+                    append_piece("[工具结果" + (use_id.empty() ? "" : " " + use_id) +
+                                 (is_error ? " (error)" : "") + "]\n" + result_text);
+                } else if (type == "image" || type == "audio" || type == "video" || type == "file") {
+                    append_piece("[" + type + " 载荷已省略]");
+                }
+            }
+        }
+    }
+
+    if (body.is_object() && body.contains("tool_calls") && body["tool_calls"].is_array()) {
+        for (const auto& call : body["tool_calls"]) {
+            if (!call.is_object()) {
+                continue;
+            }
+            const std::string id = call.value("id", std::string());
+            std::string name = "unknown";
+            std::string args = "{}";
+            if (call.contains("function") && call["function"].is_object()) {
+                name = call["function"].value("name", std::string("unknown"));
+                args = call["function"].value("arguments", std::string("{}"));
+            }
+            append_piece("[工具调用 " + name + (id.empty() ? "" : " (id=" + id + ")") +
+                         "]\n参数: " + args);
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::string SerializeV3CompactMaterialPrompt(const std::vector<nlohmann::json>& messages) {
+    if (messages.empty()) {
+        return {};
+    }
+    const bool has_trailing_instruction =
+        messages.size() >= 2 && messages.back().is_object() &&
+        messages.back().value("role", std::string()) == "user" &&
+        messages.back().contains("content") && messages.back()["content"].is_string();
+    const std::size_t material_count =
+        has_trailing_instruction ? messages.size() - 1 : messages.size();
+
+    std::string prompt = "<conversation_material>\n";
+    for (std::size_t i = 0; i < material_count; ++i) {
+        if (i > 0) {
+            prompt += "\n\n";
+        }
+        prompt += FormatMaterialMessageSection(messages[i], i + 1);
+    }
+    prompt += "\n</conversation_material>";
+    if (has_trailing_instruction) {
+        prompt += "\n\n" + messages.back()["content"].get<std::string>();
+    }
+    return prompt;
+}
+
+std::uint64_t EstimateV3CurrentChainTokens(const trajectory::v3::V3Writer& writer) {
+    auto ledger_or = trajectory::v3::ReadV3Ledger(writer.path());
+    if (!ledger_or.has_value()) {
+        return 0;
+    }
+    const auto& ledger = *ledger_or;
+    std::uint64_t total = 0;
+    if (const MessageLine* system_line = ledger.FindMessage(writer.context().system_message_ref)) {
+        total += EstimateMessageTokens(*system_line);
+    }
+    const auto& chain = writer.context().chain;
+    for (std::size_t i = 1; i < chain.size(); ++i) {
+        if (const MessageLine* line = ledger.FindMessage(chain[i].message_ref)) {
+            total += EstimateMessageTokens(*line);
+        }
+    }
+    return total;
 }
 
 }  // namespace lubancode::runtime

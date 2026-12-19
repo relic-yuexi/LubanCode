@@ -578,6 +578,7 @@ NodeExecResult LlmExecutor::ExecuteWithPrompt(const NodeExecRequest& request, co
         binding.backend = options_.backend;
         binding.model = options_.model;
         binding.reasoning_effort = options_.reasoning_effort;
+        binding.reasoning = options_.reasoning;
     }
     if (binding.backend == nullptr) {
         result.error_code = "not_configured";
@@ -595,6 +596,7 @@ NodeExecResult LlmExecutor::ExecuteWithPrompt(const NodeExecRequest& request, co
     agent::SampleRequest sample;
     sample.model = binding.model;
     sample.reasoning_effort = binding.reasoning_effort;
+    sample.reasoning = binding.reasoning;
     sample.system = prompt_text;
     if (options_.max_output_tokens > 0) {
         sample.max_tokens = static_cast<int>(options_.max_output_tokens);

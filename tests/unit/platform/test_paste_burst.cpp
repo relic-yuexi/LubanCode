@@ -192,3 +192,24 @@ TEST_CASE("paste burst × 代理跨批:孤立低代理打头的大批原样折�
     CHECK(carry.text == batch);  // 原样带过,孤立低代理由转码层替换成 U+FFFD
     CHECK_FALSE(carry.pending_high.has_value());
 }
+
+TEST_CASE("clipboard prefix match: 首行匹配与先打字后粘贴匹配") {
+    using lubancode::platform::MatchMultilineClipboardPrefix;
+
+    const std::wstring clipboard = L"first line\nsecond line\n";
+    {
+        const auto m = MatchMultilineClipboardPrefix(clipboard, L"first line\n");
+        REQUIRE(m.has_value());
+        CHECK(m->clipboard_prefix_len == 11);
+        CHECK(m->typed_prefix_len == 0);
+    }
+    {
+        const auto m = MatchMultilineClipboardPrefix(clipboard, L"check: first line\nsecond");
+        REQUIRE(m.has_value());
+        CHECK(m->typed_prefix_len == 7);
+        CHECK(m->clipboard_prefix_len == 17);
+    }
+    CHECK_FALSE(MatchMultilineClipboardPrefix(L"single line", L"single line").has_value());
+    CHECK_FALSE(MatchMultilineClipboardPrefix(L"\nsecond", L"typed\n").has_value());
+    CHECK_FALSE(MatchMultilineClipboardPrefix(clipboard, L"other\n").has_value());
+}

@@ -678,3 +678,76 @@ TEST_CASE("FD-08 对账: 同一 deferred_tools 段两路同判,分家只在政�
     CHECK_FALSE(providers_capability(R"({"mode":"native_reference","junk":1})").has_value());
     CHECK(models_capability(R"({"mode":"native_reference","junk":1})").has_value());
 }
+
+TEST_CASE("FindByProviderAndSlug 与 MergeUserAndBuiltinModelCatalog: 自定义反代点号 Claude 与落痕不丢方言") {
+    config::ModelCatalog builtin;
+    config::ModelCatalogEntry sonnet55;
+    sonnet55.provider_id = "anthropic";
+    sonnet55.slug = "claude-sonnet-5-5";
+    sonnet55.display_name = "Claude Sonnet 5.5";
+    sonnet55.default_think = "medium";
+    sonnet55.context_window_tokens = 1000000;
+    sonnet55.max_output_tokens = 128000;
+    sonnet55.supported_think_levels = {{"low", ""}, {"medium", ""}, {"high", ""}, {"none", ""}};
+    sonnet55.reasoning.supports_effort = true;
+    sonnet55.reasoning.supports_toggle = true;
+    sonnet55.reasoning.supported_efforts = {"low", "medium", "high", "none"};
+    sonnet55.reasoning.wire_dialect = "effort";
+    sonnet55.reasoning.dialect.toggle = "thinking_type";
+    sonnet55.reasoning.dialect.toggle_on = "adaptive";
+    sonnet55.reasoning.dialect.toggle_off = "disabled";
+    sonnet55.reasoning.dialect.effort_path = "output_config.effort";
+    sonnet55.deferred_tools.declared = true;
+    sonnet55.deferred_tools.tool_reference = true;
+    sonnet55.deferred_tools.server_tool_search = "regex";
+
+    // OpenRouter 聚合池同名条目未声明 reasoning,不应把推理方言截胡成空。
+    config::ModelCatalogEntry openrouter_bare;
+    openrouter_bare.provider_id = "openrouter";
+    openrouter_bare.slug = "anthropic/claude-sonnet-5.5";
+    openrouter_bare.display_name = "Claude Sonnet 5.5";
+
+    builtin.models = {sonnet55, openrouter_bare};
+
+    // FindBySlug 仍保持严格精确匹配,不做隐式归一化。
+    CHECK(builtin.FindBySlug("claude-sonnet-5.5") == nullptr);
+
+    // FindByProviderAndSlug 对自定义反代(kiro)的点号/厂商前缀/日期后缀写法都能命中 Claude 5.5 方言。
+    for (const char* variant : {"claude-sonnet-5.5", "anthropic/claude-sonnet-5.5",
+                                "claude-sonnet-5-5-20261004"}) {
+        CAPTURE(variant);
+        const auto* found = builtin.FindByProviderAndSlug("kiro", variant);
+        REQUIRE(found != nullptr);
+        CHECK(found->reasoning.dialect.effort_path == "output_config.effort");
+    }
+    // 非 Claude 模型名绝不误归一。
+    CHECK(builtin.FindByProviderAndSlug("kiro", "gpt-5.5") == nullptr);
+
+    // RememberModelChoiceInCatalog 落的最小落痕条目合并后:补齐推理方言与窗口,
+    // 不抹掉 anthropic 原厂条目,也不跨家冒领 deferred_tools。
+    const auto user = config::ParseModelCatalogJson(
+        R"({"models":[)"
+        R"({"slug":"claude-sonnet-5.5","provider_id":"kiro","display_name":"claude-sonnet-5.5"},)"
+        R"({"slug":"claude-sonnet-5-5","provider_id":"custom","default_think":"low"})"
+        R"(]})",
+        "models.json");
+    const auto merged = config::MergeUserAndBuiltinModelCatalog(user, builtin);
+
+    const auto* kiro_entry = merged.FindByProviderAndSlug("kiro", "claude-sonnet-5.5");
+    REQUIRE(kiro_entry != nullptr);
+    CHECK(kiro_entry->provider_id == "kiro");
+    CHECK(kiro_entry->default_think == "medium");
+    CHECK(kiro_entry->context_window_tokens == std::size_t{1000000});
+    CHECK(kiro_entry->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK_FALSE(kiro_entry->deferred_tools.declared);
+
+    const auto* custom_entry = merged.FindByProviderAndSlug("custom", "claude-sonnet-5-5");
+    REQUIRE(custom_entry != nullptr);
+    CHECK(custom_entry->default_think == "low");  // 用户显式写的值不被内置默认冲掉
+    CHECK(custom_entry->reasoning.dialect.effort_path == "output_config.effort");
+
+    const auto* anthropic_entry = merged.FindByProviderAndSlug("anthropic", "claude-sonnet-5-5");
+    REQUIRE(anthropic_entry != nullptr);
+    CHECK(anthropic_entry->provider_id == "anthropic");
+    CHECK(anthropic_entry->deferred_tools.declared);  // 原厂条目仍在,未被别家落痕挤掉
+}

@@ -105,7 +105,8 @@ bool SessionTitleRefiner::Start(Inputs&& inputs) {
          bypass_hook = std::move(bypass_hook), execution_hook = std::move(execution_hook),
 #endif
          backend = std::move(inputs.backend), model = std::move(inputs.model),
-         effort = std::move(inputs.effort), first_query = std::move(inputs.first_query),
+         effort = std::move(inputs.effort), reasoning = std::move(inputs.reasoning),
+         first_query = std::move(inputs.first_query),
          bypass = std::move(bypass), timeout_secs = inputs.timeout_secs]() mutable noexcept {
             auto fail = [&]() noexcept {
                 outcome.ok = false;
@@ -120,7 +121,7 @@ bool SessionTitleRefiner::Start(Inputs&& inputs) {
 #endif
                 outcome.refinement_invoked = true;
                 const auto title = RefineSessionTitle(*backend, model, effort, first_query,
-                    timeout_secs, &shared->cancel, &outcome.accounting, bypass.get());
+                    timeout_secs, &shared->cancel, &outcome.accounting, bypass.get(), reasoning);
 #ifdef LUBANCODE_PRIVATE_MEMORY_WORKER_TEST_HOOKS
                 if (execution_hook) execution_hook(testing::TitleWorkerPhase::AfterRefinement);
 #endif

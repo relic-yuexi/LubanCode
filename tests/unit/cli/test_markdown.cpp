@@ -75,6 +75,8 @@ TEST_CASE("DetectMarkdownStructure: 各类结构逐一命中") {
     CHECK(DetectMarkdownStructure("这里有 **重点** 一处"));
     CHECK(DetectMarkdownStructure("行内 `code` 一段"));
     CHECK(DetectMarkdownStructure("  - 缩进的列表也算"));
+    CHECK(DetectMarkdownStructure("*💭 174 tokens*"));
+    CHECK(DetectMarkdownStructure("一段 *斜体* 正文"));
 }
 
 TEST_CASE("DetectMarkdownStructure: 纯文本不命中") {
@@ -85,6 +87,9 @@ TEST_CASE("DetectMarkdownStructure: 纯文本不命中") {
     CHECK_FALSE(DetectMarkdownStructure("管道符 | 一个不算表格"));
     CHECK_FALSE(DetectMarkdownStructure("一个反引号 ` 不算行内码"));
     CHECK_FALSE(DetectMarkdownStructure("孤零零的 ** 不算粗体"));
+    CHECK_FALSE(DetectMarkdownStructure("3 * 4 * 5 乘法不算斜体"));
+    CHECK_FALSE(DetectMarkdownStructure("转义 \\*字面\\* 不算斜体"));
+    CHECK_FALSE(DetectMarkdownStructure("孤零零的 ** 后再加一个 * 不算斜体"));
     // #号后面没空格(比如 #include)不算标题。
     CHECK_FALSE(DetectMarkdownStructure("#include <vector> 这样的行"));
     // 单行 |xx| 不足两行,不算表格。

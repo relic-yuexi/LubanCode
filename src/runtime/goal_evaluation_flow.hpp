@@ -44,6 +44,7 @@ struct GoalEvaluationFlowOptions {
     std::string provider;         // 进账用
     std::string wire;             // 进账用
     std::string reasoning_effort; // 空 = 不带
+    api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的推理档案
     int timeout_secs = 120;
     std::int64_t max_tokens = 4096;
 };

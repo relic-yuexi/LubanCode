@@ -284,6 +284,7 @@ std::vector<std::string> RenderTurnView(const lubancode::runtime::TurnView& view
         }
         const std::string text =
             lubancode::cli::FormatTurnFooterText(view.metrics.wall_duration_ms, tone) +
+            lubancode::cli::FormatRetryNote(view.metrics.retry_count) +
             lubancode::cli::FormatApprovalWaitNote(view.metrics.approval_wait_ms);
         lines.push_back(lubancode::cli::BuildTurnFooterLine(text, width, options.plain));
     }

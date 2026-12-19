@@ -66,13 +66,13 @@ std::expected<ReleaseInfo, std::string> FetchLatestRelease(int connect_timeout_m
 std::expected<ReleaseInfo, std::string> FetchNewestPrerelease(int connect_timeout_ms,
                                                               int request_timeout_secs);
 
-// 在 Release 里按平台精确挑资产(windows-x64 / linux-x64 / macos-arm64)。
+// 在 Release 里按平台精确挑资产(windows-x64 / linux-x64 / macos-arm64 / macos-x64)。
 // 名字对不上明确报错,不猜。
 std::expected<ReleaseAssetInfo, std::string> PickAssetForPlatform(const ReleaseInfo& release,
                                                                   const std::string& platform);
 
-// tag/版本串 -> EXE 探针期望的版本号:剥 v 前缀再剥 '-尾巴'(release.yml
-// 的口径:预发布 tag 的 EXE 印正式版本号)。已核过合法性的版本串专用。
+// tag/版本串 -> EXE 探针期望的版本号:剥 v 前缀及可选 '+build' 构建元数据,
+// 保留 '-beta.N' 等预发布后缀(对齐 release.yml 注入完整版本号的口径)。
 std::string ExeVersionFromTag(std::string_view tag);
 
 }  // namespace lubancode::config

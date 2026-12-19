@@ -53,6 +53,7 @@ import datetime
 import hashlib
 import json
 import os
+import platform
 import shutil
 import socket
 import stat
@@ -1076,6 +1077,8 @@ def detect_platform():
         return "windows-x64"
     if sys.platform.startswith("linux"):
         return "linux-x64"
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        return "macos-x64"
     return "macos-arm64"
 
 

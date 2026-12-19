@@ -403,16 +403,75 @@
   }
 
   // ---- 模型配置(首配流程;保存与测试分开显示,§五) ----
+  const uaPresetSelect = el('config-ua-preset');
+  const uaInput = el('config-user-agent');
+  let uaPresetsLoaded = false;
+
+  function syncUaSelectFromInput() {
+    if (!uaPresetSelect || !uaInput) return;
+    const current = uaInput.value.trim();
+    if (!current) {
+      uaPresetSelect.value = '';
+      return;
+    }
+    for (let i = 0; i < uaPresetSelect.options.length; ++i) {
+      const opt = uaPresetSelect.options[i];
+      if (opt.value && opt.value !== '__custom__' && opt.value === current) {
+        uaPresetSelect.value = opt.value;
+        return;
+      }
+    }
+    uaPresetSelect.value = '__custom__';
+  }
+
+  if (uaPresetSelect && uaInput) {
+    uaPresetSelect.addEventListener('change', function () {
+      if (uaPresetSelect.value === '') {
+        uaInput.value = '';
+      } else if (uaPresetSelect.value === '__custom__') {
+        uaInput.focus();
+      } else {
+        uaInput.value = uaPresetSelect.value;
+      }
+    });
+    uaInput.addEventListener('input', syncUaSelectFromInput);
+  }
+
+  function populateUaPresets(presets) {
+    if (!uaPresetSelect || uaPresetsLoaded || !Array.isArray(presets) || presets.length === 0) return;
+    uaPresetsLoaded = true;
+    uaPresetSelect.textContent = '';
+    const defOpt = document.createElement('option');
+    defOpt.value = '';
+    defOpt.textContent = '默认（不覆盖）';
+    uaPresetSelect.appendChild(defOpt);
+    for (let i = 0; i < presets.length; ++i) {
+      const p = presets[i];
+      if (!p || !p.value) continue;
+      const opt = document.createElement('option');
+      opt.value = String(p.value);
+      opt.textContent = String(p.name || p.id) + ' (' + String(p.value) + ')';
+      uaPresetSelect.appendChild(opt);
+    }
+    const customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = '自定义字符串…';
+    uaPresetSelect.appendChild(customOpt);
+    syncUaSelectFromInput();
+  }
+
   function refreshConfigStatus() {
     if (!channel) return;
     channel.request('config/status', {}).then(function (reply) {
       const status = reply.result || {};
+      populateUaPresets(status.userAgentPresets);
       const where = status.apiKeySource === 'inline' ? '已存配置文件(不回显)'
         : (status.apiKeySource && status.apiKeySource.indexOf('env:') === 0
           ? ('环境变量 ' + status.apiKeySource.slice(4)) : '未配置');
+      const uaSuffix = status.userAgent ? (' · UA:' + status.userAgent) : '';
       configStatusLine.textContent = status.configured
         ? ('已配置:' + (status.provider || '?') + ' · ' + (status.model || '?') +
-          ' · ' + (status.baseUrl || '') + ' · 密钥:' + where)
+          ' · ' + (status.baseUrl || '') + ' · 密钥:' + where + uaSuffix)
         : '还没配模型——填下面的表单,保存后即可聊天。';
       if (status.baseUrl && !el('config-base-url').value) {
         el('config-base-url').value = status.baseUrl;
@@ -420,7 +479,20 @@
       if (status.model && !el('config-model').value) {
         el('config-model').value = status.model;
       }
+      if (typeof status.userAgent === 'string' && uaInput && !uaInput.dataset.dirty) {
+        uaInput.value = status.userAgent;
+        syncUaSelectFromInput();
+      }
     }).catch(function () { /* 状态失败不掀 */ });
+  }
+
+  if (uaInput) {
+    uaInput.addEventListener('change', function () { uaInput.dataset.dirty = '1'; });
+  }
+  if (uaPresetSelect) {
+    uaPresetSelect.addEventListener('change', function () {
+      if (uaInput) uaInput.dataset.dirty = '1';
+    });
   }
 
   configForm.addEventListener('submit', function (event) {
@@ -432,6 +504,7 @@
       baseUrl: el('config-base-url').value.trim(),
       apiKey: el('config-api-key').value,
       model: el('config-model').value.trim(),
+      userAgent: uaInput ? uaInput.value.trim() : '',
     }).then(function (reply) {
       if (reply.error) {
         configSaveResult.textContent = '保存失败:' + (reply.error.message || '未知错误');
@@ -439,6 +512,7 @@
       }
       configSaveResult.textContent = '已保存(' + ((reply.result && reply.result.model) || '') + ')';
       el('config-api-key').value = ''; // 提交即忘,不留页面
+      if (uaInput) delete uaInput.dataset.dirty;
       refreshConfigStatus();
     }).catch(function (error) {
       configSaveResult.textContent = '保存出错:' + String(error.message || error);

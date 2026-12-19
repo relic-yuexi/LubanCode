@@ -276,6 +276,39 @@ AgentUiStateStore& AgentUiStateSlot() {
     return store;
 }
 
+void SavePageComposerDraft(int page_task_id, const LineEditorCore& editor) {
+    const AgentViewKey key = AgentViewKeyFor(CurrentAgentViewGeneration(), page_task_id);
+    AgentUiState state = AgentUiStates().Load(key);
+    const LineEditorCore::DraftSnapshot snap = editor.ExportDraft();
+    state.draft_text = snap.text;
+    state.draft_cursor_chars = snap.cursor_chars;
+    state.draft_raw_lines = snap.raw_lines;
+    state.draft_raw_row = snap.raw_row;
+    state.draft_raw_col = snap.raw_col;
+    state.draft_pasted_contents = snap.pasted_contents;
+    AgentUiStates().Save(key, std::move(state));
+}
+
+void ClearPageComposerDraft(int page_task_id) {
+    const AgentViewKey key = AgentViewKeyFor(CurrentAgentViewGeneration(), page_task_id);
+    AgentUiState state = AgentUiStates().Load(key);
+    state.ClearDraft();
+    AgentUiStates().Save(key, std::move(state));
+}
+
+void RestorePageComposerDraft(int page_task_id, LineEditorCore& editor) {
+    const AgentViewKey key = AgentViewKeyFor(CurrentAgentViewGeneration(), page_task_id);
+    const AgentUiState state = AgentUiStates().Load(key);
+    LineEditorCore::DraftSnapshot snap;
+    snap.text = state.draft_text;
+    snap.cursor_chars = state.draft_cursor_chars;
+    snap.raw_lines = state.draft_raw_lines;
+    snap.raw_row = state.draft_raw_row;
+    snap.raw_col = state.draft_raw_col;
+    snap.pasted_contents = state.draft_pasted_contents;
+    editor.ImportDraft(snap);
+}
+
 // 会话世代的提供槽(AgentViewKey 要带 session_generation,cli 不认 app 的
 // 登记簿,由会话侧递进来;空 = 0,单测/演示默认世代)。
 // [共享] composer/监听线程(组 AgentViewKey)/导出口 SetAgentViewGenerationProvider。

@@ -1016,6 +1016,36 @@ TEST_CASE("AgentLoop: 真实水位 ≥80% 该触发仍触发(双闸同开)") {
     CHECK(seen.front().projected_overflow);
 }
 
+TEST_CASE("AgentLoop: !adapter_budget 下 system 较大时 B 闸将 system 计入溢出判定且不改 working_view_tokens") {
+    FakeBackend backend;
+    backend.script = SummaryScript("回答正文,凑够字数,免得跟压缩门槛混淆。");
+    tools::ToolRegistry registry;
+    // system 占 10000 tokens(40000 ASCII),历史占 11000 tokens(44000 ASCII);
+    // 窗口 32768 的 60% 线是 19660:单看历史(11000)不够线,但加上 system(21000)
+    // 已越线,PreRequest 必须打开双闸避免紧随其后的 preflight 静默拒发。
+    agent::Agent loop(backend, registry,
+                      agent::AgentProfile{.request{.model = "test-model"},
+                                          .runtime{.max_output_tokens = 2048},
+                                          .system_prompt = std::string(40000, 's')});
+    api::Message old_user;
+    old_user.role = api::Role::User;
+    old_user.content.push_back(api::TextBlock{std::string(44000, 'm')});
+    loop.ReplaceHistory({std::move(old_user)});
+    loop.SetContextWindowTokens(32768);
+    std::vector<agent::ContextPressure> seen;
+    agent::AgentWiring wiring;
+    wiring.on_context_pressure = [&](const agent::ContextPressure& pressure) { seen.push_back(pressure); };
+    loop.SetWiring(std::move(wiring));
+
+    REQUIRE(loop.Run("新问题", agent::TurnWiring{}).has_value());
+
+    REQUIRE_FALSE(seen.empty());
+    REQUIRE(seen.front().phase == agent::ContextPressure::Phase::PreRequest);
+    CHECK(seen.front().working_view_tokens < 32768 * 60 / 100);
+    CHECK(seen.front().working_view_overflow);
+    CHECK(seen.front().projected_overflow);
+}
+
 TEST_CASE("AgentLoop: 独立存档头收编进 system,豁免轮原样照发(§〇.4 拼接规)") {
     FakeBackend backend;
     backend.script = SummaryScript("回答正文,凑够字数,免得跟压缩门槛混淆。");

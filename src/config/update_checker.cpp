@@ -296,8 +296,8 @@ std::expected<ReleaseAssetInfo, std::string> PickAssetForPlatform(const ReleaseI
 
 std::string ExeVersionFromTag(std::string_view tag) {
     if (!tag.empty() && (tag.front() == 'v' || tag.front() == 'V')) tag.remove_prefix(1);
-    const std::size_t dash = tag.find('-');
-    return std::string(tag.substr(0, dash == std::string_view::npos ? tag.size() : dash));
+    const std::size_t plus = tag.find('+');
+    return std::string(tag.substr(0, plus == std::string_view::npos ? tag.size() : plus));
 }
 
 }  // namespace lubancode::config

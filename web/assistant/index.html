@@ -150,8 +150,22 @@
             </select>
           </label>
           <label>Base URL<input id="config-base-url" type="text" placeholder="https://api.example.com" autocomplete="off" /></label>
-          <label>API Key<input id="config-api-key" type="password" placeholder="只提交不回显" autocomplete="new-password" /></label>
+          <label>API Key<input id="config-api-key" type="password" placeholder="只提交不回显（已保存时留空可保持原密钥）" autocomplete="new-password" /></label>
           <label>模型名<input id="config-model" type="text" placeholder="claude-sonnet-4 / glm-4.7 / …" autocomplete="off" /></label>
+          <label>模仿软件（User-Agent 预设）
+            <select id="config-ua-preset">
+              <option value="">默认（不覆盖）</option>
+              <option value="claude-cli/2.1.76 (external, cli)">Claude Code</option>
+              <option value="codex_cli_rs/0.98.0">Codex CLI</option>
+              <option value="KimiCLI/1.12.0">Kimi CLI</option>
+              <option value="RooCode/3.36.0">RooCode</option>
+              <option value="Cline/3.45.0">Cline</option>
+              <option value="Cursor/0.49.6">Cursor</option>
+              <option value="opencode/1.2.0">OpenCode</option>
+              <option value="__custom__">自定义字符串…</option>
+            </select>
+          </label>
+          <label>User-Agent 值（可选）<input id="config-user-agent" type="text" placeholder="留空默认，可选上方预设或填写任意 User-Agent" autocomplete="off" /></label>
           <div class="row">
             <button type="submit" id="config-save-button">保存</button>
             <button type="button" id="config-test-button">测试连接</button>

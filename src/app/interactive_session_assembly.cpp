@@ -227,6 +227,41 @@ nlohmann::json BuildRedactedConfigSnapshot(const lubancode::config::Config& conf
         {"request_timeout_secs", config.request_timeout_secs}};
 }
 
+lubancode::agent::PromptCapabilities BuildHarnessPromptCapabilities(
+    const lubancode::tools::ToolRegistry& registry) {
+    std::vector<std::string> names;
+    names.reserve(registry.All().size());
+    for (const auto& tool : registry.All()) {
+        names.push_back(tool->name());
+    }
+    lubancode::agent::PromptCapabilities caps = lubancode::agent::DerivePromptCapabilities(names);
+    // features/web.md 正文明确指导模型先用 web_search 再用 web_fetch:
+    // 与默认拼装(prompt_options.web = config.search.Configured())同口径,
+    // 只有 web_search 真在注册表里才开 web 提示段,避免只挂了 web_fetch 却教模型调 web_search。
+    caps.web = registry.Find("web_search") != nullptr;
+    return caps;
+}
+
+void AttachHarnessSnapshot(nlohmann::json& config_snapshot_redacted, const HarnessSpec& harness,
+                           const lubancode::tools::ToolRegistry& registry) {
+    if (!harness.configured) {
+        return;
+    }
+    if (!config_snapshot_redacted.is_object()) {
+        config_snapshot_redacted = nlohmann::json::object();
+    }
+    std::vector<std::string> effective_tools;
+    effective_tools.reserve(registry.All().size());
+    for (const auto& tool : registry.All()) {
+        effective_tools.push_back(tool->name());
+    }
+    std::sort(effective_tools.begin(), effective_tools.end());
+    nlohmann::json harness_json = harness.ToJson();
+    harness_json["spec_sha256"] = harness.SpecSha256();
+    harness_json["effective_tools"] = std::move(effective_tools);
+    config_snapshot_redacted["harness"] = std::move(harness_json);
+}
+
 // 窄口全指组合根装好的 ToolRuntime(stack_ 里的那份);控制器方法名沿用,
 // 方法体原样。
 lubancode::tools::ToolRegistry& TerminalSessionController::registry() { return stack_.registry(); }
@@ -301,8 +336,10 @@ lubancode::workflow::ToolExecutor::Options TerminalSessionController::BuildWorkf
     // 写前作用域闸(AGENTS.md 作用域单 P0):workflow 的工具节点由宿主会话
     // 驱动,确认账挂主 Agent 那份(已见过的 scope 不重复拦);agent 节点
     // 是独立 Agent,在 AgentExecutor 里自起一份,不走这里。
-    options.callbacks.on_scope_gate = lubancode::tools::BuildScopeGateCallback(stack_.instruction_resolver,
-                                                                               stack_.instruction_scope_state);
+    if (opts_.harness_spec.features.project_docs) {
+        options.callbacks.on_scope_gate = lubancode::tools::BuildScopeGateCallback(
+            stack_.instruction_resolver, stack_.instruction_scope_state);
+    }
     return options;
 }
 
@@ -694,8 +731,12 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
     // turn 里露面,loop_control 只在 scheduled tick 的 turn 里露面,普通轮、
     // 子代理、MCP 一概看不见(单子:动态 tool set 的 scope 语义)。状态在
     // 接线器里先造(注册要用),id 由发 turn 的那两处泵灌。
-    goal_wiring_.RegisterTools(registry());
-    loop_wiring_.RegisterTools(registry());
+    if (opts_.harness_spec.AllowsTool("goal_checkpoint")) {
+        goal_wiring_.RegisterTools(registry());
+    }
+    if (opts_.harness_spec.AllowsTool("loop_control")) {
+        loop_wiring_.RegisterTools(registry());
+    }
     // 后台子代理面板的数据源(缓存 + 修订号,面板每 100ms 拉一次)。列表走
     // 轻量全量(TaskSummaries,不截 8 只);查看态的长正文由视图切换钩子按
     // viewed_task_id 现取,整块换进上方会话视口——导航坞只放导航。
@@ -955,11 +996,13 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
     prompt_options.skills_segment = skills_segment;
     prompt_options.project_instructions = project_instructions;
     prompt_options.project_instruction_sources = project_instruction_sources;
-    prompt_options.mcp = !config.mcp_servers.empty();
-    prompt_options.web = config.search.Configured();
-    prompt_options.lsp = !config.lsp_servers.empty();
+    prompt_options.mcp = opts_.harness_spec.features.mcp && !config.mcp_servers.empty();
+    prompt_options.web = opts_.harness_spec.features.web && config.search.Configured();
+    prompt_options.lsp = opts_.harness_spec.features.lsp && !config.lsp_servers.empty();
     prompt_options.wire = lubancode::config::ProviderWireName(config.wire);
     prompt_options.prompts_dir = prompts_dir;  // 运行时模块:拼装时现读现拼
+    prompt_options.profile = opts_.harness_spec.prompt_profile;
+    prompt_options.minimal_host_framing = opts_.harness_spec.minimal_host_framing;
     // 统一 Package 封装单阶段 3:包层 Profile 根——主 Agent 点名 canonical
     // Profile("<包id>:<名>")时在包根里解析;裸名照旧走内置/用户/项目层。
     // (阶段 6:折现行快照;镜像成员在此起持有,ctx.package_mount 借它的账。)
@@ -979,18 +1022,21 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
         allowed.insert(tool_name);
     }
 
-    // 后台子代理的放行账源(修"后台审批不查放行账",2026-08):agent 工具
+    // 后台子代理的放行账源(修"后台审批不查放行账" + 审批档位继承):agent 工具
     // LaunchBackground 派工当口在主线程调它,拷一份定格快照带进任务线程。
-    // 账面与主会话 ConfirmToolUse 同一本:上面的 allow_tools 注入 + 会话内
-    // 按 a 落的 always_allowed_tools,外加 settings.local 的 allow/deny 命令
-    // 前缀。快照为什么定格在派出时刻,见 tools/agent_tool.hpp 里
-    // BackgroundPermissionLedger 的注释。闭包按 Hooks 的寿命规矩捕获引用:
-    // 控制器死后主循环不在,源不会再被调。
+    // 账面与主会话 ConfirmToolUse 同一本:当前确认档位(accept_edits/auto/yolo 等)、
+    // --yes 自动放行、上面的 allow_tools 注入 + 会话内按 a 落的 always_allowed_tools,
+    // 外加 settings.local 的 allow/deny 命令前缀。快照为什么定格在派出时刻,见
+    // tools/agent_task_coordinator.hpp 里 BackgroundPermissionLedger 的注释。闭包按
+    // Hooks 的寿命规矩捕获引用:控制器死后主循环不在,源不会再被调。
     if (auto* agent_tool = dynamic_cast<lubancode::tools::AgentTool*>(registry().Find("agent"));
         agent_tool != nullptr) {
         const lubancode::config::SettingsLocal& local_permissions = settings_local;
-        agent_tool->SetBackgroundPermissionSource([&allowed, &local_permissions]() {
+        const bool& session_auto_confirm = auto_confirm;
+        agent_tool->SetBackgroundPermissionSource([&allowed, &local_permissions, &session_auto_confirm]() {
             lubancode::tools::BackgroundPermissionLedger ledger;
+            ledger.mode = lubancode::cli::ToApprovalMode(lubancode::cli::CurrentConfirmMode());
+            ledger.auto_confirm = session_auto_confirm;
             ledger.always_allowed = allowed;
             ledger.allow_commands = local_permissions.allow_commands;
             ledger.deny_commands = local_permissions.deny_commands;
@@ -1093,6 +1139,12 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
                                        active_provider, *current_model,
                                        launch_control.has_value() ? &*launch_control : nullptr,
                                        theme);
+            if (main_agent.has_value()) {
+                main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+            }
+            if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+                agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+            }
             // resume 的历史开新账(SessionStart source=resume)。
             EmitSessionHook(lubancode::hooks::HookEvent::SessionStart,
                             nlohmann::json{{"source", "resume"}}, "resume");
@@ -1133,7 +1185,10 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
     // 线程弹 [y/N] 确认,用户点头才交给模型;点头与否都不影响传输层已经
     // 回掉的 held。
     // -----------------------------------------------------------------------
-    peer_wiring_.Start(registry());
+    if (opts_.harness_spec.AllowsTool("list_sessions") &&
+        opts_.harness_spec.AllowsTool("send_session_message")) {
+        peer_wiring_.Start(registry());
+    }
     std::function<std::optional<lubancode::api::Message>()> peer_inbox_poll = peer_wiring_.BuildInboxPoll();
     // 0.28.x:轮次边界收件点改为常驻(不再依赖 peer 是否启动)。收件链两段,
     // 排队消息在前(用户自己的话优先)、peer 来信在后,来源文案分清:
@@ -1155,6 +1210,12 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
             // 静默发目录过期的下一请求。
             if (std::optional<lubancode::api::Message> notice = TakePendingDirectoryNoticeAsMessage()) {
                 return notice;
+            }
+            // 用户已按"Esc 打断并立即送"(监听线程先置 immediate 再置 cancel_flag):
+            // 当前轮即将中止收场,绝对不能在收场前的微秒竞态里把排队消息抢进垂死轮并
+            // MarkCommitted 销账,统一留给打断收尾后的主循环会话泵送出。
+            if (SessionSteeringQueue().immediate_delivery_requested()) {
+                return std::nullopt;
             }
             // 问题二(忙碌期排队的 /context 被当普通消息送模型):取件口
             // 在队列层对 slash 条目让路——这里取到的只有普通文字,slash 留在
@@ -1314,19 +1375,25 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     // 不必退出进程；provider/技能触发的保历史重建也顺手吃到新内容。
     // P1 起走会话那只 Resolver(全局层/fallback 名单与启动同一口径),
     // 顺手带出逐 source 账;读的是同一只实例,stat 快筛直接吃缓存。
-    const lubancode::config::InstructionChain baseline =
-        stack_.instruction_resolver->ResolveForPath(std::filesystem::current_path());
-    project_instructions = baseline.content;
-    project_instruction_sources.clear();
-    for (const std::filesystem::path& source : baseline.sources) {
-        project_instruction_sources.push_back(lubancode::tools::PathToUtf8(source));
+    if (opts_.harness_spec.features.project_docs) {
+        const lubancode::config::InstructionChain baseline =
+            stack_.instruction_resolver->ResolveForPath(std::filesystem::current_path());
+        project_instructions = baseline.content;
+        project_instruction_sources.clear();
+        for (const std::filesystem::path& source : baseline.sources) {
+            project_instruction_sources.push_back(lubancode::tools::PathToUtf8(source));
+        }
+        lubancode::tools::MarkBaselineSeen(*stack_.instruction_resolver, *stack_.instruction_scope_state,
+                                           std::filesystem::current_path(), project_instructions);
+    } else {
+        project_instructions.clear();
+        project_instruction_sources.clear();
     }
     prompt_options.project_instructions = project_instructions;
     prompt_options.project_instruction_sources = project_instruction_sources;
-    // 作用域单 P0:重建时新基线重新预登记(/init 重载、AGENTS.md 手改后
-    // /clear 都走这里)。
-    lubancode::tools::MarkBaselineSeen(*stack_.instruction_resolver, *stack_.instruction_scope_state,
-                                       std::filesystem::current_path(), project_instructions);
+    if (opts_.harness_spec.configured) {
+        prompt_options.capabilities = BuildHarnessPromptCapabilities(registry());
+    }
     if (auto* agent_tool = dynamic_cast<lubancode::tools::AgentTool*>(registry().Find("agent"));
         agent_tool != nullptr) {
         agent_tool->SetProjectInstructions(project_instructions);
@@ -1343,8 +1410,11 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     // 批四·病十一其三:五层请求改写后端退役后,会话级请求策略(model/
     // effort/模型指令/魂/延迟索引)全在皮上;tool_search 的过滤谓词随重建
     // 重新灌——loaded 集合不清,已挂载的工具跨 /clear 仍然可用。
-    const lubancode::agent::AgentRuntimeProfile main_profile =
+    lubancode::agent::AgentRuntimeProfile main_profile =
         lubancode::app::BuildMainRuntimeProfile(config, &model_catalog, *current_model);
+    if (context_tracker.window_tokens() > 0) {
+        main_profile.context_window_tokens = context_tracker.window_tokens();
+    }
     lubancode::agent::AgentProfile main_agent_profile;
     main_agent_profile.provider = active_provider;
     main_agent_profile.request.model = *current_model;
@@ -1352,7 +1422,8 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     main_agent_profile.request.reasoning_history = *current_think_history;
     if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, *current_model);
         entry != nullptr) {
-        main_agent_profile.request.reasoning = entry->reasoning;
+        main_agent_profile.request.reasoning =
+            lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
     }
     main_agent_profile.runtime = main_profile;
     // Token 账本单 A1:ResolvedPromptBuilder 底账与 system_prompt 同一次
@@ -1375,6 +1446,8 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
         environment_facts.toolset = BuildToolsetSummary(registry().All());
         environment_facts.project_instruction_refs = prompt_options.project_instruction_sources;
         environment_facts.config_snapshot_redacted = BuildRedactedConfigSnapshot(config);
+        AttachHarnessSnapshot(environment_facts.config_snapshot_redacted, opts_.harness_spec,
+                              registry());
         if (!main_agent_profile.request.reasoning_effort.empty()) {
             environment_facts.model_parameters["reasoning_effort"] =
                 main_agent_profile.request.reasoning_effort;
@@ -1488,6 +1561,7 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
             lubancode::runtime::HostBorrowedExecutionResources{wrapped_backend, registry()},
             std::move(execution_profile));
     }
+    MainAgent()->context().set_structural_compression_enabled(opts_.harness_spec.features.view_fold);
     // Soul 会话冻结单 P0:同会话重建(preserve_history)继承锁定态——已锁
     // 快照的会话重建后依旧锁定(回调幂等:宿主账已置位,只是给新 Agent
     // 挂上同一道闸)。/clear 的重建前已由 ResetSoulSessionForNewSession
@@ -1506,6 +1580,7 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
         subagent_profile.tool_turn_gate = nullptr;
         subagent_profile.tool_turn_gate_denial.clear();
         agent_tool->SetAgentProfile(std::move(subagent_profile));
+        agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
         // 子代理记忆召回(存储 v2 P0-3 §6.2):派工当刻检索一次,整段冻结
         // 下发,子代理不自动扫整库;快照经落账桥进本场 Journal,relations
         // .child_run_id 指向那只孩子。关着(use=false)就不注。
@@ -1522,12 +1597,14 @@ void TerminalSessionController::RebuildLoop(bool preserve_history) {
     MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
     // 接线(批四·病十二):压力钩进 AgentWiring;inbox 由 peer 钩在底下重灌。
     lubancode::agent::AgentWiring main_wiring;
-    main_wiring.on_context_pressure = [this](const lubancode::agent::ContextPressure& pressure) {
-        // 唤醒识死记账(§4.3):应急放行累加,轮收口处判健康清零——计数
-        // 语义见 ContextExhaustionGate。
-        context_exhaustion_gate_.NotePressure(pressure);
-        lubancode::app::HandleContextPressure(pressure, MakeCompactInputs());
-    };
+    if (opts_.harness_spec.features.compact) {
+        main_wiring.on_context_pressure = [this](const lubancode::agent::ContextPressure& pressure) {
+            // 唤醒识死记账(§4.3):应急放行累加,轮收口处判健康清零——计数
+            // 语义见 ContextExhaustionGate。
+            context_exhaustion_gate_.NotePressure(pressure);
+            lubancode::app::HandleContextPressure(pressure, MakeCompactInputs());
+        };
+    }
     // Soul 会话冻结单 P0:首请求锁定那一刻的宿主善后(置位 + 持久化快照
     // blob)。回调在主线程的请求构建点被调,与命令天然串行——排队命令
     // 在轮次收口后处理,看到的已是锁定态(§5.1"排队命令按此边界判定,
@@ -1560,7 +1637,7 @@ void TerminalSessionController::SyncAgentRequestPolicy() {
     request.reasoning_history = *current_think_history;
     if (const auto* entry = model_catalog.FindByProviderAndSlug(active_provider, *current_model);
         entry != nullptr) {
-        request.reasoning = entry->reasoning;
+        request.reasoning = lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
     }
     // 动态工具 P3:原生声明随模型能力重算——/model 切到目录未声明
     // deferred_tools 的模型时,defer_loading 与服务端搜索声明一并停发
@@ -1587,6 +1664,10 @@ void TerminalSessionController::SyncAgentRequestPolicy() {
     }
     MainAgent()->SetRequestProfile(std::move(request));
     MainAgent()->SetModelInstructions(*current_model_instructions);
+    MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
+    if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+        agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+    }
     if (!MainAgent()->soul_locked()) {
         MainAgent()->SetSoulName(soul_session->name);
         MainAgent()->SetSoul(soul_session->content);
@@ -1652,6 +1733,15 @@ void TerminalSessionController::RefreshSkills() {
     // 包根来自会话钉快照(阶段 3;/package reload 后的 RefreshSkills 折
     // 现行快照):/skill 装了新散装技能照旧重扫;包内清单按现行快照那一
     // 份(reload 之外,包目录变化下回启动才见)。
+    if (!opts_.harness_spec.features.skills) {
+        skills.clear();
+        skills_segment.clear();
+        lubancode::cli::SetSessionSkillCount(0);
+        prompt_options.skills_segment.clear();
+        RefreshWorkflowCompletions();
+        RebuildLoop(/*preserve_history=*/true);
+        return;
+    }
     skills = lubancode::tools::LoadSkills(
         CurrentDirUtf8(), home_dir, official_skills_dir,
         lubancode::package::MountSkillRoots(stack_.CurrentPackageSnapshot()->mount()));
@@ -1696,7 +1786,7 @@ std::vector<std::string> TerminalSessionController::ReloadPackages() {
     lubancode::package::PackageMountInput input = BuildSessionPackageMountInput(
         config, opts_.package_dirs, current ? current->pinned_trust
                                             : lubancode::package::PackageTrustSnapshot{},
-        &warnings);
+        &warnings, opts_.harness_spec.features.hermetic);
     const lubancode::package::PackageReloadReport report =
         lubancode::package::ReloadPackageSnapshot(current, std::move(input));
     if (!report.ok) {
@@ -1816,11 +1906,17 @@ void TerminalSessionController::AssembleDispatchContext() {
     materials.model.apply_context_window = [this](std::size_t tokens) {
         // 上下文预算单 §三:目录应用走配置来路。
         context_tracker.SetWindowBudget(tokens, lubancode::cli::ContextWindowSource::Config);
+        if (main_agent.has_value()) {
+            main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+        }
+        if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+            agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+        }
     };
     materials.model.fetch_models = [this]()
         -> std::expected<std::vector<std::pair<std::string, std::string>>, std::string> {
-        const auto headers = lubancode::config::ResolveProviderHeaderTemplates(
-            config.extra_headers, config.auth_token);
+        const auto headers = lubancode::config::ResolveEffectiveProviderHeaders(
+            config.extra_headers, config.auth_token, config.user_agent);
         auto listed = lubancode::api::ListModels(config.wire, config.base_url, config.auth_token,
                                                  config.connect_timeout_ms,
                                                  config.request_timeout_secs, headers);
@@ -2135,11 +2231,13 @@ lubancode::agent::CompactOptions TerminalSessionController::BuildCompactOptions(
     // 未校验",不假装核过。cheap 与 normal 窗口不同,分块按 cheap 的窗口
     // 算(规格"预算来源")。
     const auto compact_route = model_router->RouteInfo(lubancode::agent::TaskKind::Compact);
-    if (compact_route.context_window.has_value()) {
-        options.budget.window_tokens = compact_route.context_window;
-    } else if (const auto* entry = model_catalog.FindBySlug(compact_route.model); entry != nullptr) {
-        options.budget.window_tokens = entry->context_window_tokens;
-    }
+    const bool session_window_explicit =
+        config_result.sources.context_window_tokens != lubancode::config::Source::Default ||
+        context_tracker.window_tokens() != config.context_window_tokens;
+    options.budget.window_tokens = lubancode::app::ResolveCompactWindowTokens(
+        compact_route, config, active_provider,
+        current_model != nullptr ? *current_model : std::string(),
+        context_tracker.window_tokens(), session_window_explicit, &model_catalog);
     // 预算总账(第四期):协议余量按统一公式算(协议头 + 估算误差边),
     // /context 展示的与 compact 拦截用的是同一本账,不再各写各的魔数。
     {

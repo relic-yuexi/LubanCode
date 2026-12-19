@@ -246,6 +246,22 @@ int CapTimeoutToDeadlineMs(int requested_ms, std::optional<std::int64_t> remaini
     return static_cast<int>(ceiling);
 }
 
+std::string ResolveEffectiveShell(const nlohmann::json& input, bool is_windows,
+                                  const std::optional<std::string>& posix_bash_path) {
+    if (input.is_object()) {
+        if (const auto it = input.find("shell"); it != input.end() && it->is_string()) {
+            const std::string explicit_shell = it->get<std::string>();
+            if (!explicit_shell.empty()) {
+                return explicit_shell;
+            }
+        }
+    }
+    if (is_windows) {
+        return "powershell";
+    }
+    return ChoosePosixShell(std::string(), posix_bash_path).id;
+}
+
 }  // namespace run_command_detail
 
 namespace {
@@ -363,6 +379,14 @@ bool OptionalShellAvailable(const std::string& shell_id) {
 
 }  // namespace
 
+std::string EffectiveRunCommandShell(const nlohmann::json& input) {
+#ifdef _WIN32
+    return run_command_detail::ResolveEffectiveShell(input, /*is_windows=*/true, std::nullopt);
+#else
+    return run_command_detail::ResolveEffectiveShell(input, /*is_windows=*/false, ResolveBashPath());
+#endif
+}
+
 std::string RunCommandTool::name() const {
     return "run_command";
 }
@@ -383,7 +407,9 @@ std::string RunCommandTool::description() const {
                     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
                     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
                     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-                    "查状态/读输出,stop_background 工具收尾。");
+                    "查状态/读输出,stop_background 工具收尾。"
+                    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+                    "不要在 run_command 里直接跑 grep、rg、find 或 Select-String;仅管道过滤命令输出和 git grep 例外。");
 #else
     return ToolText("run_command", "description (POSIX)",
                     "在 shell 里执行一条命令,拿到合并后的标准输出/标准错误,以及退出码。"
@@ -398,7 +424,9 @@ std::string RunCommandTool::description() const {
                     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
                     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
                     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-                    "查状态/读输出,stop_background 工具收尾。");
+                    "查状态/读输出,stop_background 工具收尾。"
+                    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+                    "不要在 run_command 里直接跑 grep、rg 或 find;仅管道过滤命令输出和 git grep 例外。");
 #endif
 }
 
@@ -791,14 +819,7 @@ Tool::Result RunCommandTool::Run(const nlohmann::json& input, const std::atomic<
 
     // 工作目录(0.27.x):不填用当前会话工作目录。shell 先取个值(完整的
     // 合法性校验在各平台分支里做),隔离两道闸要用。
-#ifdef _WIN32
-    std::string shell_value = "powershell";
-#else
-    std::string shell_value = "sh";
-#endif
-    if (auto it = input.find("shell"); it != input.end() && it->is_string()) {
-        shell_value = it->get<std::string>();
-    }
+    const std::string shell_value = EffectiveRunCommandShell(input);
 
     std::string effective_cwd;
     if (auto it = input.find("cwd"); it != input.end() && !it->is_null()) {

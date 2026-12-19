@@ -27,6 +27,7 @@
 #include "runtime/session_soul.hpp"  // SessionSoulSnapshot:Soul 会话冻结单 P0 的会话快照
 #include "runtime/worktree.hpp"
 #include "config/config.hpp"
+#include "config/model_catalog.hpp"
 #include "config/project_instructions.hpp"  // ProjectInstructionResolver:AGENTS.md 作用域解析(共用一份)
 #include "memory/project_memory.hpp"
 #include "package/mounting.hpp"  // PackageSnapshot:会话钉快照(阶段 3/6)
@@ -70,6 +71,7 @@ private:
 struct SessionStack {
     // ---- 提示词与记忆材料 ----
     lubancode::config::ConfigResult config_result;  // 会话内配置真值(唯一一份)
+    const lubancode::config::ModelCatalog model_catalog;  // 模型能力/推理档案快照
     const std::optional<std::string> home_dir;
     const std::optional<std::string> official_skills_dir;
     // Package 会话钉快照(统一封装单阶段 3;阶段 6 升成显式 PackageSnapshot
@@ -209,7 +211,7 @@ void AddEvolutionStoreSelections(lubancode::package::PackageMountInput& input);
 lubancode::package::PackageMountInput BuildSessionPackageMountInput(
     const lubancode::config::Config& config, const std::vector<std::string>& package_dirs,
     const lubancode::package::PackageTrustSnapshot& pinned_trust,
-    std::vector<std::string>* warnings = nullptr);
+    std::vector<std::string>* warnings = nullptr, bool hermetic = false);
 
 // P0-4 环境快照的取材件(§9.1):定义在 interactive_session_assembly.cpp,
 // 单发轨迹断档单起 one_shot 与交互会话共用(实现住在哪只是链接事,口径
@@ -217,5 +219,9 @@ lubancode::package::PackageMountInput BuildSessionPackageMountInput(
 lubancode::trajectory::ToolsetSummary BuildToolsetSummary(
     const std::vector<std::unique_ptr<lubancode::tools::Tool>>& tools);
 nlohmann::json BuildRedactedConfigSnapshot(const lubancode::config::Config& config);
+lubancode::agent::PromptCapabilities BuildHarnessPromptCapabilities(
+    const lubancode::tools::ToolRegistry& registry);
+void AttachHarnessSnapshot(nlohmann::json& config_snapshot_redacted, const HarnessSpec& harness,
+                           const lubancode::tools::ToolRegistry& registry);
 
 }  // namespace lubancode::app

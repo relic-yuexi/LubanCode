@@ -1779,6 +1779,189 @@ TEST_CASE("agent 工具:投递置位即 TouchTasks,面板修订号跟上,退场�
     CHECK(agent_tool.TaskRevision() == revision_after);
 }
 
+TEST_CASE("后台子代理权限档位继承:父 yolo 与 --yes 自动放行写文件与命令") {
+    for (const bool via_auto_confirm : {false, true}) {
+        CAPTURE(via_auto_confirm);
+        FakeBackend foreground_backend;
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        auto* run_ptr = new FakeTool("run_command", tools::Tool::Result{"跑完了", false}, /*needs_confirm=*/true,
+                                     tools::ApprovalClass::Command);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        sub_registry.Register(std::unique_ptr<FakeTool>(run_ptr));
+
+        auto backend = std::make_unique<FakeBackend>();
+        backend->scripts = {
+            ToolUseScript("toolu_w", "write_file"),
+            ToolUseScriptInput("toolu_c", "run_command", R"({"command":"some-mutation-cmd"})"),
+            TextOnlyScript("收工:写与命令均自动放行"),
+        };
+        tools::AgentTool agent_tool(foreground_backend, sub_registry, "/work/dir");
+        agent_tool.SetDetachedBackendFactory([&backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(backend);
+            return detached;
+        });
+        agent_tool.SetBackgroundPermissionSource([via_auto_confirm]() {
+            tools::BackgroundPermissionLedger ledger;
+            ledger.mode = via_auto_confirm ? lubancode::ApprovalMode::Default : lubancode::ApprovalMode::Yolo;
+            ledger.auto_confirm = via_auto_confirm;
+            return ledger;
+        });
+
+        REQUIRE_FALSE(agent_tool
+                          .execute(nlohmann::json{{"title", "后台全放写码"},
+                                                  {"prompt", "写文件并跑命令"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        for (int i = 0; i < 300 && agent_tool.HasRunningTasks(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE_FALSE(agent_tool.HasRunningTasks());
+
+        CHECK(write_ptr->call_count == 1);
+        CHECK(run_ptr->call_count == 1);
+        CHECK(agent_tool.TakePermissionDenialNotices().empty());
+    }
+}
+
+TEST_CASE("后台子代理权限档位继承:accept_edits 放行写文件拒命令;auto 放行写与安全命令拒未知命令与脚本块") {
+    SUBCASE("accept_edits:FileEdit 自动放行,Command 未预放行被拒") {
+        FakeBackend foreground_backend;
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        auto* run_ptr = new FakeTool("run_command", tools::Tool::Result{"跑完了", false}, /*needs_confirm=*/true,
+                                     tools::ApprovalClass::Command);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        sub_registry.Register(std::unique_ptr<FakeTool>(run_ptr));
+
+        auto backend = std::make_unique<FakeBackend>();
+        backend->scripts = {
+            ToolUseScript("toolu_w", "write_file"),
+            ToolUseScriptInput("toolu_c", "run_command", R"({"command":"git status"})"),
+            TextOnlyScript("收工:写放行命令被拒"),
+        };
+        tools::AgentTool agent_tool(foreground_backend, sub_registry, "/work/dir");
+        agent_tool.SetDetachedBackendFactory([&backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(backend);
+            return detached;
+        });
+        agent_tool.SetBackgroundPermissionSource([]() {
+            tools::BackgroundPermissionLedger ledger;
+            ledger.mode = lubancode::ApprovalMode::AcceptEdits;
+            return ledger;
+        });
+
+        REQUIRE_FALSE(agent_tool
+                          .execute(nlohmann::json{{"title", "接受编辑写活"},
+                                                  {"prompt", "改文件再跑命令"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        for (int i = 0; i < 300 && agent_tool.HasRunningTasks(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE_FALSE(agent_tool.HasRunningTasks());
+
+        CHECK(write_ptr->call_count == 1);
+        CHECK(run_ptr->call_count == 0);
+        const auto notices = agent_tool.TakePermissionDenialNotices();
+        REQUIRE(notices.size() == 1);
+        CHECK(notices[0].find("run_command") != std::string::npos);
+    }
+
+    SUBCASE("auto:FileEdit 与安全命令放行,未知命令及 allow_commands 脚本块照拒") {
+        FakeBackend foreground_backend;
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        auto* run_ptr = new FakeTool("run_command", tools::Tool::Result{"跑完了", false}, /*needs_confirm=*/true,
+                                     tools::ApprovalClass::Command);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        sub_registry.Register(std::unique_ptr<FakeTool>(run_ptr));
+
+        auto backend = std::make_unique<FakeBackend>();
+        backend->scripts = {
+            ToolUseScript("toolu_w", "write_file"),
+            ToolUseScriptInput("toolu_safe", "run_command", R"({"command":"git status --short","shell":"powershell"})"),
+            ToolUseScriptInput("toolu_unknown", "run_command", R"({"command":"some-unknown-cmd","shell":"powershell"})"),
+            ToolUseScriptInput("toolu_block", "run_command",
+                               R"({"command":"Where-Object { Remove-Item x }","shell":"powershell"})"),
+            TextOnlyScript("收工"),
+        };
+        tools::AgentTool agent_tool(foreground_backend, sub_registry, "/work/dir");
+        agent_tool.SetDetachedBackendFactory([&backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(backend);
+            return detached;
+        });
+        agent_tool.SetBackgroundPermissionSource([]() {
+            tools::BackgroundPermissionLedger ledger;
+            ledger.mode = lubancode::ApprovalMode::Auto;
+            ledger.allow_commands = {"Where-Object"};
+            return ledger;
+        });
+
+        REQUIRE_FALSE(agent_tool
+                          .execute(nlohmann::json{{"title", "自动档后台"},
+                                                  {"prompt", "写并跑三条命令"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        for (int i = 0; i < 300 && agent_tool.HasRunningTasks(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE_FALSE(agent_tool.HasRunningTasks());
+
+        CHECK(write_ptr->call_count == 1);
+        CHECK(run_ptr->call_count == 1);
+        REQUIRE(run_ptr->inputs.size() == 1);
+        CHECK(run_ptr->inputs[0].value("command", std::string()) == "git status --short");
+        CHECK(agent_tool.TakePermissionDenialNotices().size() == 2);
+    }
+}
+
+TEST_CASE("后台子代理权限档位是派出时刻定格:派出后主会话切档不影响已在跑任务") {
+    FakeBackend foreground_backend;
+    tools::ToolRegistry sub_registry;
+    auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                   tools::ApprovalClass::FileEdit);
+    sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+
+    lubancode::ApprovalMode live_mode = lubancode::ApprovalMode::Default;
+    auto backend = std::make_unique<FakeBackend>();
+    backend->scripts = {
+        ToolUseScript("toolu_late_yolo", "write_file"),
+        TextOnlyScript("受阻汇报"),
+    };
+    tools::AgentTool agent_tool(foreground_backend, sub_registry, "/work/dir");
+    agent_tool.SetDetachedBackendFactory([&backend]() {
+        tools::DetachedAgentBackend detached;
+        detached.backend = std::move(backend);
+        return detached;
+    });
+    agent_tool.SetBackgroundPermissionSource([&live_mode]() {
+        tools::BackgroundPermissionLedger ledger;
+        ledger.mode = live_mode;
+        return ledger;
+    });
+
+    REQUIRE_FALSE(agent_tool
+                      .execute(nlohmann::json{{"title", "切档定格验证"},
+                                              {"prompt", "写文件"},
+                                              {"run_in_background", true}})
+                      .is_error);
+    // 派出时是 Default,返回后再切 Yolo:已派出的任务仍按派出时快照拒绝。
+    live_mode = lubancode::ApprovalMode::Yolo;
+    for (int i = 0; i < 300 && agent_tool.HasRunningTasks(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE_FALSE(agent_tool.HasRunningTasks());
+    CHECK(write_ptr->call_count == 0);
+    CHECK(agent_tool.TakePermissionDenialNotices().size() == 1);
+}
+
 // ---------------------------------------------------------------------------
 // 统一台账(规格二):前台任务也进 TaskRecord,面板/详情/统计全认同一本账。
 // ---------------------------------------------------------------------------
@@ -2282,6 +2465,95 @@ TEST_CASE("agent 后台 hooks:没配 hooks 时后台路径不触发,行为与从
     CHECK(fake_tool_ptr->call_count == 1);
 }
 
+TEST_CASE("agent 后台 hooks:Default 档下 PermissionRequest 钩子表态 allow 放行、deny 附钩子理由") {
+    SUBCASE("PermissionRequest allow:后台需确认工具获钩子放行真执行") {
+#ifdef _WIN32
+        const std::string body =
+            R"(echo {"continue":true,"hookSpecificOutput":{"hookEventName":"PermissionRequest","permissionDecision":"allow"}})";
+#else
+        const std::string body =
+            R"(echo '{"continue":true,"hookSpecificOutput":{"hookEventName":"PermissionRequest","permissionDecision":"allow"}}')";
+#endif
+        const std::string command = WriteAgentHookScript("bg-perm-allow", body);
+        hooks::HookDispatcher dispatcher;
+        {
+            hooks::LoadedHooks loaded;
+            loaded.definitions = {MakeBackgroundHookDef(hooks::HookEvent::PermissionRequest, command)};
+            hooks::HookTrustStore trust = hooks::HookTrustStore::Load(std::nullopt).first;
+            hooks::HookContext ctx;
+            ctx.session_id = "test-session";
+            ctx.cwd = "/test";
+            dispatcher.Configure(std::move(loaded), std::move(trust), std::move(ctx));
+        }
+
+        auto detached_backend = std::make_unique<FakeBackend>();
+        detached_backend->scripts = {ToolUseScript("toolu_1", "write_file"), TextOnlyScript("钩子放行完工")};
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        tools::AgentTool bg_tool(*detached_backend, sub_registry, "/work/dir");
+        bg_tool.SetDetachedBackendFactory([&detached_backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(detached_backend);
+            return detached;
+        });
+        tools::AgentTool::Hooks hooks;
+        hooks.hook_dispatcher = &dispatcher;
+        bg_tool.SetHooks(std::move(hooks));
+
+        REQUIRE_FALSE(bg_tool
+                          .execute(nlohmann::json{{"title", "后台钩子放行"},
+                                                  {"prompt", "写文件"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        REQUIRE(WaitTaskFinished(bg_tool));
+        CHECK(write_ptr->call_count == 1);
+        CHECK(bg_tool.TakePermissionDenialNotices().empty());
+    }
+
+    SUBCASE("PermissionRequest deny:后台拒绝并把钩子理由写进回执与通知") {
+        const std::string command = WriteAgentHookScript("bg-perm-deny", "echo hook-denied-write >&2\nexit 2");
+        hooks::HookDispatcher dispatcher;
+        {
+            hooks::LoadedHooks loaded;
+            loaded.definitions = {MakeBackgroundHookDef(hooks::HookEvent::PermissionRequest, command)};
+            hooks::HookTrustStore trust = hooks::HookTrustStore::Load(std::nullopt).first;
+            hooks::HookContext ctx;
+            ctx.session_id = "test-session";
+            ctx.cwd = "/test";
+            dispatcher.Configure(std::move(loaded), std::move(trust), std::move(ctx));
+        }
+
+        auto detached_backend = std::make_unique<FakeBackend>();
+        detached_backend->scripts = {ToolUseScript("toolu_1", "write_file"), TextOnlyScript("钩子拒绝汇报")};
+        tools::ToolRegistry sub_registry;
+        auto* write_ptr = new FakeTool("write_file", tools::Tool::Result{"写了", false}, /*needs_confirm=*/true,
+                                       tools::ApprovalClass::FileEdit);
+        sub_registry.Register(std::unique_ptr<FakeTool>(write_ptr));
+        tools::AgentTool bg_tool(*detached_backend, sub_registry, "/work/dir");
+        bg_tool.SetDetachedBackendFactory([&detached_backend]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::move(detached_backend);
+            return detached;
+        });
+        tools::AgentTool::Hooks hooks;
+        hooks.hook_dispatcher = &dispatcher;
+        bg_tool.SetHooks(std::move(hooks));
+
+        REQUIRE_FALSE(bg_tool
+                          .execute(nlohmann::json{{"title", "后台钩子拒绝"},
+                                                  {"prompt", "写文件"},
+                                                  {"run_in_background", true}})
+                          .is_error);
+        REQUIRE(WaitTaskFinished(bg_tool));
+        CHECK(write_ptr->call_count == 0);
+        const auto notices = bg_tool.TakePermissionDenialNotices();
+        REQUIRE(notices.size() == 1);
+        CHECK(notices[0].find("PermissionRequest 钩子拒绝") != std::string::npos);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 病十裁决(骨架拆解批三):四段开关进皮。
 // 子代理默认与主代理同段(mcp/web/lsp/platforms 全补);真要少的皮显式关。
@@ -2320,4 +2592,170 @@ TEST_CASE("agent 病十:四段开关随皮走——默认全补,显式关就真�
         // 平台段按 wire 注了 Anthropic 的协议说明。
         CHECK(system.find("协议说明(Anthropic Messages)") != std::string::npos);
     }
+}
+
+TEST_CASE("SubagentTraceBackend 与 DetachedRequestBackend 转发 HC-08 预算与上限覆盖方法") {
+    struct SpyStats {
+        std::atomic<int> effective_limit_calls{0};
+        std::atomic<int> force_override_calls{0};
+        std::atomic<int> last_forced_tokens{0};
+    };
+
+    class ForwardingSpyBackend : public api::Backend {
+    public:
+        explicit ForwardingSpyBackend(std::shared_ptr<SpyStats> stats) : stats_(std::move(stats)) {}
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request, const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            on_event(api::MessageStart{"msg-spy", request.model});
+            on_event(api::TextDelta{"收尾结论"});
+            on_event(api::ContentBlockDone{0});
+            on_event(api::MessageDone{"end_turn", api::Usage{}});
+            return {};
+        }
+
+        std::string SerializeForDiagnostics(const api::Request& request) const override {
+            return "{\"model\":\"" + request.model + "\"}";
+        }
+
+        EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request&) const override {
+            stats_->effective_limit_calls.fetch_add(1);
+            // 模拟 provider extra_body 声明了一个超大输出上限(31000),在 32000 窗口
+            // 下触发 loop 的应急收窄并调用 ForceMaxOutputTokensOverride。
+            return {31000, /*overridden=*/true};
+        }
+
+        void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+            stats_->force_override_calls.fetch_add(1);
+            stats_->last_forced_tokens.store(tokens);
+            request.max_tokens = tokens;
+        }
+
+    private:
+        std::shared_ptr<SpyStats> stats_;
+    };
+
+    SUBCASE("前台子代理经 SubagentTraceBackend 转发 GetEffectiveOutputLimit 与 ForceMaxOutputTokensOverride") {
+        auto stats = std::make_shared<SpyStats>();
+        ForwardingSpyBackend spy(stats);
+        tools::ToolRegistry sub_registry;
+        tools::AgentTool agent_tool(spy, sub_registry, "/work/dir");
+        agent_tool.SetContextWindowTokens(32000);
+        const auto res = agent_tool.execute(nlohmann::json{{"title", "前台转发"}, {"prompt", "检查"}});
+        REQUIRE_FALSE(res.is_error);
+        CHECK(stats->effective_limit_calls.load() >= 1);
+        CHECK(stats->force_override_calls.load() >= 1);
+        CHECK(stats->last_forced_tokens.load() > 0);
+        CHECK(stats->last_forced_tokens.load() < 31000);
+    }
+
+    SUBCASE("后台子代理经 DetachedRequestBackend + SubagentTraceBackend 转发") {
+        FakeBackend fg_unused;
+        auto stats = std::make_shared<SpyStats>();
+        tools::ToolRegistry sub_registry;
+        tools::AgentTool agent_tool(fg_unused, sub_registry, "/work/dir");
+        agent_tool.SetContextWindowTokens(32000);
+        agent_tool.SetDetachedBackendFactory([stats]() {
+            tools::DetachedAgentBackend detached;
+            detached.backend = std::make_unique<ForwardingSpyBackend>(stats);
+            detached.request_profile.model = "bg-model";
+            return detached;
+        });
+        REQUIRE_FALSE(
+            agent_tool
+                .execute(nlohmann::json{{"title", "后台转发"}, {"prompt", "检查"}, {"run_in_background", true}})
+                .is_error);
+        REQUIRE(WaitTaskFinished(agent_tool));
+        CHECK(stats->effective_limit_calls.load() >= 1);
+        CHECK(stats->force_override_calls.load() >= 1);
+        CHECK(stats->last_forced_tokens.load() > 0);
+        CHECK(stats->last_forced_tokens.load() < 31000);
+    }
+}
+
+TEST_CASE("非 v3 单轮子代理退路压缩:无冷轮时按单发摘要+组级热区压缩并记检查点") {
+    class BigTool : public tools::Tool {
+    public:
+        std::string name() const override { return "scan_part"; }
+        std::string description() const override { return "returns large unique text"; }
+        nlohmann::json input_schema() const override {
+            return nlohmann::json{{"type", "object"},
+                                  {"properties", {{"idx", {{"type", "string"}}}}}};
+        }
+        Result execute(const nlohmann::json& input) override {
+            const std::string idx = input.value("idx", std::string("0"));
+            // 27000 bytes (~6750 tokens): below 8000-token hard-trim cap for
+            // 32000 window; 3 calls (~20250 tokens) cross 60% Gate B (19200).
+            return {"part-" + idx + ":" + std::string(27000, 'k' + static_cast<char>((++n_) % 10)),
+                    false};
+        }
+
+    private:
+        int n_ = 0;
+    };
+
+    class LegacyCompactBackend : public api::Backend {
+    public:
+        int compact_calls = 0;
+        int main_calls = 0;
+        std::vector<std::size_t> message_counts;
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request, const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* = nullptr) override {
+            if (request.disable_thinking && request.tools.empty()) {
+                ++compact_calls;
+                const std::string summary =
+                    "## 任务目标\n扫描三段数据并汇报。\n## 工作状态\n已完成前序分段扫描。\n"
+                    "```json\n{\"goal\":\"扫描三段数据\",\"constraints\":[],"
+                    "\"open_items\":[\"汇总结果\"],\"next_action\":\"输出结论\"}\n```\n";
+                on_event(api::MessageStart{"msg-c", request.model});
+                on_event(api::TextDelta{summary});
+                on_event(api::ContentBlockDone{0});
+                on_event(api::MessageDone{"end_turn", api::Usage{}});
+                return {};
+            }
+            ++main_calls;
+            message_counts.push_back(request.messages.size());
+            if (main_calls <= 3) {
+                const std::string id = "toolu_leg_" + std::to_string(main_calls);
+                const std::string args = "{\"idx\":\"" + std::to_string(main_calls) + "\"}";
+                on_event(api::MessageStart{"msg-m", request.model});
+                on_event(api::ToolUseStart{0, id, "scan_part"});
+                on_event(api::ToolUseInputDelta{0, args});
+                on_event(api::ContentBlockDone{0});
+                on_event(api::MessageDone{"tool_use", api::Usage{}});
+                return {};
+            }
+            on_event(api::MessageStart{"msg-done", request.model});
+            on_event(api::TextDelta{"旧路径单轮压缩完成"});
+            on_event(api::ContentBlockDone{0});
+            on_event(api::MessageDone{"end_turn", api::Usage{}});
+            return {};
+        }
+    };
+
+    LegacyCompactBackend backend;
+    tools::ToolRegistry sub_registry;
+    sub_registry.Register(std::make_unique<BigTool>());
+    tools::AgentTool agent_tool(backend, sub_registry, "/work/dir");
+    agent_tool.SetContextWindowTokens(32000);
+
+    const auto res = agent_tool.execute(nlohmann::json{{"title", "旧路单轮压"}, {"prompt", "扫描三段"}});
+    REQUIRE_FALSE(res.is_error);
+    CHECK(res.content.find("旧路径单轮压缩完成") != std::string::npos);
+    CHECK(backend.compact_calls >= 1);
+    REQUIRE(backend.main_calls == 4);
+    CHECK(backend.message_counts.back() < 7);
+
+    const auto summaries = agent_tool.TaskSummaries();
+    REQUIRE(summaries.size() == 1);
+    bool saw_checkpoint = false;
+    for (const auto& ev : agent_tool.TaskEvents(summaries[0].id)) {
+        if (ev.kind == tools::AgentTaskEventKind::CompactCheckpoint && !ev.text.empty()) {
+            saw_checkpoint = true;
+        }
+    }
+    CHECK(saw_checkpoint);
 }

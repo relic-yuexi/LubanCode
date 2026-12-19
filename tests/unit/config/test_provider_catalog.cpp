@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "api/anthropic/client.hpp"
 #include "api/chat/request.hpp"
 #include "config/provider_catalog.hpp"
 #include "embedded_provider_catalog.hpp"
@@ -93,6 +94,27 @@ TEST_CASE("ResolveProviderHeaderTemplates: 只在发请求前替换 key 占位�
         {{"x-api-key", "${LUBANCODE_API_KEY}"}, {"X-Mix", "a-${LUBANCODE_API_KEY}-b"}}, "secret");
     CHECK(headers.at("x-api-key") == "secret");
     CHECK(headers.at("X-Mix") == "a-secret-b");
+}
+
+TEST_CASE("ResolveEffectiveProviderHeaders: user_agent 预设展开、自定义串与大小写去重") {
+    // 1. user_agent 为空时保持模板展开结果原样(含 extra_headers 自带 User-Agent)
+    const auto untouched = config::ResolveEffectiveProviderHeaders(
+        {{"x-api-key", "${LUBANCODE_API_KEY}"}, {"user-agent", "legacy-ua/1.0"}}, "secret", "");
+    CHECK(untouched.at("x-api-key") == "secret");
+    CHECK(untouched.at("user-agent") == "legacy-ua/1.0");
+    CHECK(untouched.count("User-Agent") == 0);
+
+    // 2. 预设名展开并先清理小写异体键 user-agent,不留同名双键
+    const auto preset_headers = config::ResolveEffectiveProviderHeaders(
+        {{"x-api-key", "${LUBANCODE_API_KEY}"}, {"user-agent", "legacy-ua/1.0"}}, "secret", "kimi");
+    CHECK(preset_headers.at("x-api-key") == "secret");
+    CHECK(preset_headers.count("user-agent") == 0);
+    CHECK(preset_headers.at("User-Agent") == "KimiCLI/1.12.0");
+
+    // 3. 任意自定义字符串原样写入 User-Agent
+    const auto custom_headers = config::ResolveEffectiveProviderHeaders(
+        {}, "", "MyCustomIDE/3.2 (Windows NT 10.0)");
+    CHECK(custom_headers.at("User-Agent") == "MyCustomIDE/3.2 (Windows NT 10.0)");
 }
 
 TEST_CASE("内置 Claude 5 档位直接写在模型 reasoning 里") {
@@ -665,4 +687,177 @@ TEST_CASE("内置目录快照: 官方表确认的 Claude 模型带 deferred_tool
         REQUIRE_MESSAGE(model != nullptr, slug);
         CHECK_MESSAGE(!model->deferred_tools.declared, slug);
     }
+}
+
+TEST_CASE("内置 Claude 5.5 声明 adaptive output_config.effort,AdaptReasoningForWire 按协议收口") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+    const auto* anthropic = catalog->FindProvider("anthropic");
+    REQUIRE(anthropic != nullptr);
+
+    const auto* sonnet55 = anthropic->FindModel("claude-sonnet-5-5");
+    REQUIRE(sonnet55 != nullptr);
+    CHECK(sonnet55->context_window_tokens == std::size_t{1000000});
+    CHECK(sonnet55->max_output_tokens == std::size_t{128000});
+    CHECK(sonnet55->default_think == "medium");
+    CHECK(sonnet55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "none"});
+    CHECK(sonnet55->reasoning.wire_dialect == "effort");
+    CHECK(sonnet55->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(sonnet55->reasoning.dialect.toggle_on == "adaptive");
+    CHECK(sonnet55->reasoning.dialect.toggle_off == "omit");
+    CHECK(sonnet55->reasoning.dialect.verified);
+    CHECK_FALSE(sonnet55->deferred_tools.declared);
+
+    const auto* opus55 = anthropic->FindModel("claude-opus-5-5");
+    REQUIRE(opus55 != nullptr);
+    CHECK(opus55->default_think == "high");
+    CHECK(opus55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(opus55->reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(opus55->reasoning.dialect.toggle_off == "omit");
+    CHECK_FALSE(opus55->deferred_tools.declared);
+
+    // Anthropic Messages(如本地自定义 anthropic-messages 端):medium 落 adaptive + output_config.effort,
+    // 不退回旧版 thinking.budget_tokens=4096;none 档省略 thinking 与 output_config,不发 disabled。
+    api::Request anthropic_req;
+    anthropic_req.model = "claude-sonnet-5.5";
+    anthropic_req.reasoning_effort = "medium";
+    anthropic_req.reasoning = config::AdaptReasoningForWire(sonnet55->reasoning, config::Wire::Anthropic);
+    const auto anthropic_body = api::anthropic::BuildRequestJson(anthropic_req);
+    CHECK(anthropic_body["thinking"]["type"] == "adaptive");
+    CHECK_FALSE(anthropic_body["thinking"].contains("budget_tokens"));
+    CHECK(anthropic_body["output_config"]["effort"] == "medium");
+
+    anthropic_req.reasoning_effort = "none";
+    const auto anthropic_off_body = api::anthropic::BuildRequestJson(anthropic_req);
+    CHECK_FALSE(anthropic_off_body.contains("thinking"));
+    CHECK_FALSE(anthropic_off_body.contains("output_config"));
+
+    // 跨协议借用:自定义 openai-chat-completions 端跑同名 Claude 时剥掉不兼容的
+    // output_config.effort 方言,保留 supports_effort 让 chat 原生写顶层 reasoning_effort。
+    api::Request chat_req;
+    chat_req.model = "claude-sonnet-5.5";
+    chat_req.reasoning_effort = "medium";
+    chat_req.reasoning = config::AdaptReasoningForWire(sonnet55->reasoning, config::Wire::ChatCompletions);
+    CHECK(chat_req.reasoning.dialect.empty());
+    CHECK(chat_req.reasoning.supports_effort);
+    const auto chat_body = api::chat::BuildRequestJson(chat_req);
+    CHECK(chat_body["reasoning_effort"] == "medium");
+}
+
+TEST_CASE("内置目录快照: Anthropic 与百炼/OpenRouter Anthropic 预设启用 prompt_caching, 非布尔报错") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+    for (const char* id : {"anthropic", "dashscope-anthropic", "openrouter-anthropic"}) {
+        const auto* preset = catalog->FindProvider(id);
+        REQUIRE_MESSAGE(preset != nullptr, id);
+        CHECK_MESSAGE(preset->prompt_caching, id);
+        const auto derived = config::ProviderConfigFromPreset(*preset);
+        CHECK_MESSAGE(derived.prompt_caching, id);
+    }
+    const auto* vllm = catalog->FindProvider("vllm-anthropic");
+    REQUIRE(vllm != nullptr);
+    CHECK_FALSE(vllm->prompt_caching);
+
+    CHECK_FALSE(config::ParseProviderCatalogJson(R"({
+      "schema_version": 2, "revision": "2026-12-01",
+      "providers": {"d": {"name": "D", "wire": "anthropic-messages",
+        "base_url": "https://a.test", "key_env": "D_KEY", "default_model": "m",
+        "prompt_caching": "on",
+        "models": {"m": {"name": "M"}}}}})", "p").has_value());
+}
+
+TEST_CASE("provider catalog: 2026-12 补齐 Claude Haiku 5.5/Fable 5.2、GPT-6.2、Gemini 4 与多家旗舰") {
+    const auto catalog = config::ParseProviderCatalogJson(config::embedded::kProviderCatalogJson, "embedded");
+    REQUIRE(catalog.has_value());
+
+    const auto* anthropic = catalog->FindProvider("anthropic");
+    REQUIRE(anthropic != nullptr);
+    const auto* haiku55 = anthropic->FindModel("claude-haiku-5-5");
+    REQUIRE(haiku55 != nullptr);
+    CHECK(haiku55->context_window_tokens == std::size_t{1000000});
+    CHECK(haiku55->max_output_tokens == std::size_t{128000});
+    CHECK(haiku55->default_think == "medium");
+    CHECK(haiku55->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "max", "none"});
+    CHECK(haiku55->reasoning.dialect.effort_path == "output_config.effort");
+
+    const auto* fable52 = anthropic->FindModel("claude-fable-5-2");
+    REQUIRE(fable52 != nullptr);
+    CHECK(fable52->capabilities.at("off_unsupported"));
+    CHECK(fable52->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(fable52->reasoning.dialect.effort_path == "output_config.effort");
+
+    const auto* openai = catalog->FindProvider("openai");
+    REQUIRE(openai != nullptr);
+    for (const char* id : {"gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+                           "gpt-6.2-astra", "gpt-6.2-sol"}) {
+        CAPTURE(id);
+        const auto* m = openai->FindModel(id);
+        REQUIRE(m != nullptr);
+        CHECK(m->context_window_tokens == std::size_t{1050000});
+        CHECK(m->max_output_tokens == std::size_t{128000});
+        CHECK(m->reasoning.dialect.effort_path == "reasoning.effort");
+        CHECK(m->reasoning.supported_efforts ==
+              std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    }
+    // OpenRouter 的 -pro 托管变体不冒充 OpenAI 原厂独立模型 ID。
+    CHECK(openai->FindModel("gpt-6.2-sol-pro") == nullptr);
+
+    const auto* gemini = catalog->FindProvider("gemini");
+    REQUIRE(gemini != nullptr);
+    for (const char* id : {"gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon",
+                           "gemini-4-hydrogen", "gemini-4-neon"}) {
+        CAPTURE(id);
+        const auto* m = gemini->FindModel(id);
+        REQUIRE(m != nullptr);
+        CHECK(m->context_window_tokens == std::size_t{1048576});
+        CHECK(m->max_output_tokens == std::size_t{65536});
+        CHECK(m->reasoning.wire_dialect == "effort");
+    }
+
+    CHECK(catalog->FindProvider("dashscope")->FindModel("qwen4-max") != nullptr);
+    CHECK(catalog->FindProvider("deepseek")->FindModel("deepseek-v4.1-flash") != nullptr);
+    CHECK(catalog->FindProvider("grok")->FindModel("grok-4.7") != nullptr);
+    CHECK(catalog->FindProvider("minimax")->FindModel("minimax-m3.1-flash") != nullptr);
+    CHECK(catalog->FindProvider("mistral")->FindModel("mistral-large-4-0") != nullptr);
+    CHECK(catalog->FindProvider("stepfun")->FindModel("step-5") != nullptr);
+
+    const auto* openrouter = catalog->FindProvider("openrouter");
+    REQUIRE(openrouter != nullptr);
+    for (const char* id : {"amazon/ergo-1.0", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5.2",
+                           "openai/gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-pro",
+                           "google/gemini-4-carbon", "google/gemini-4-neon",
+                           "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max",
+                           "minimax/minimax-m3.1-flash", "mistralai/mistral-large-4-0",
+                           "stepfun/step-5"}) {
+        CAPTURE(id);
+        CHECK(openrouter->FindModel(id) != nullptr);
+    }
+    CHECK(openrouter->FindModel("openrouter/auto") == nullptr);
+
+    const auto* bedrock = catalog->FindProvider("bedrock");
+    REQUIRE(bedrock != nullptr);
+    CHECK(bedrock->wire == config::Wire::ChatCompletions);
+    CHECK(bedrock->key_env == "AWS_BEARER_TOKEN_BEDROCK");
+    CHECK(bedrock->default_model == "global.amazon.ergo-1.0");
+    for (const char* id : {"global.amazon.ergo-1.0", "us.amazon.ergo-1.0"}) {
+        CAPTURE(id);
+        const auto* ergo = bedrock->FindModel(id);
+        REQUIRE(ergo != nullptr);
+        CHECK(ergo->context_window_tokens == std::size_t{1048576});
+        CHECK(ergo->max_output_tokens == std::size_t{131072});
+        CHECK(ergo->capabilities.at("off_unsupported"));
+        CHECK(ergo->reasoning.supported_efforts ==
+              std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    }
+    const auto* or_ergo = openrouter->FindModel("amazon/ergo-1.0");
+    REQUIRE(or_ergo != nullptr);
+    CHECK(or_ergo->capabilities.at("off_unsupported"));
+    CHECK(or_ergo->reasoning.supported_efforts ==
+          std::vector<std::string>{"low", "medium", "high", "xhigh", "max"});
+    CHECK(catalog->FindProvider("gateway")->FindModel("amazon/ergo-1.0") != nullptr);
+    CHECK(catalog->FindProvider("huggingface")->FindModel("Amazon-FMR/Ergo") != nullptr);
 }

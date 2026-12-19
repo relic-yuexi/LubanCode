@@ -105,6 +105,25 @@ TEST_CASE("ParseSlashCommand: 单独一个 / 也算 Unknown(不是 NotSlash)") {
     CHECK(parsed.command == cli::SlashCommand::Unknown);
 }
 
+TEST_CASE("ParseSlashCommand: 以 / 开头的文件系统路径按普通正文放行(NotSlash),不误判为未知命令") {
+    CHECK(cli::ParseSlashCommand(
+              "/Users/moon/project/pxsj/true_code/mate-code-source/mate-govern/docs/"
+              "issue-chat-input-format-and-imwe-events.md 这里面有 bug，你看看")
+              .command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/home/ubuntu/repo/src/main.cpp").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/etc/hosts 帮我看下配置").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("//server/share/report.md").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/README.md 总结一下").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/.env 检查下环境变量").command == cli::SlashCommand::NotSlash);
+    CHECK(cli::ParseSlashCommand("/Users/moon/a.md\n第二行说明").command == cli::SlashCommand::NotSlash);
+
+    // 合法未知命令与中文 Workflow 别名仍保持 Unknown,交给会话层查 WorkflowCatalog。
+    const auto wf_alias = cli::ParseSlashCommand("/论文检索 关键词");
+    CHECK(wf_alias.command == cli::SlashCommand::Unknown);
+    CHECK(wf_alias.alias_word == "论文检索");
+    CHECK(wf_alias.args == "关键词");
+}
+
 TEST_CASE("ParseSlashCommand: 输入前后有空白,先剥掉再判断") {
     const auto parsed = cli::ParseSlashCommand("   /help   ");
     CHECK(parsed.command == cli::SlashCommand::Help);
@@ -501,6 +520,17 @@ TEST_CASE("ParseProviderCommand: set extra_header 缺头名字(只给了字段�
     CHECK(parsed.action == cli::ProviderCommandAction::Invalid);
 }
 
+TEST_CASE("ParseProviderCommand: set prompt_caching 走固定四词开关解析") {
+    const auto parsed = cli::ParseProviderCommand("set Bailian Prompt_Caching ON");
+    CHECK(parsed.action == cli::ProviderCommandAction::Set);
+    CHECK(parsed.name == "Bailian");
+    CHECK(parsed.field == "prompt_caching");
+    CHECK(parsed.value == "on");
+
+    const auto extra_word = cli::ParseProviderCommand("set Bailian prompt_caching on extra");
+    CHECK(extra_word.action == cli::ProviderCommandAction::Invalid);
+}
+
 // ---------------------------------------------------------------------------
 // /provider edit 解析(容错单)
 // ---------------------------------------------------------------------------
@@ -750,7 +780,7 @@ TEST_CASE("AllSlashReservedWords: 保留词覆盖帮助名单与全部隐藏词/
         CHECK_MESSAGE(reserved_set.count(word) == 1, word);
     }
     // 纯别名不进帮助面。
-    for (const char* alias : {"/quit", "/lang", "/bg"}) {
+    for (const char* alias : {"/quit", "/lang", "/bg", "/ua"}) {
         CHECK_MESSAGE(help_names.count(alias) == 0, alias);
     }
 }
@@ -836,4 +866,30 @@ TEST_CASE("ParseSlashCommand: /instructions 认词,二级解析四路分明") {
     const auto bad = cli::ParseInstructionsCommand("Frobnicate x");
     CHECK(bad.action == IA::Invalid);
     CHECK(bad.bad_word == "Frobnicate");
+}
+
+TEST_CASE("ParseSlashCommand & ParseProviderCommand: /user-agent (/ua) 与 provider user_agent 子命令") {
+    const auto full = cli::ParseSlashCommand("/user-agent claude-code");
+    CHECK(full.command == cli::SlashCommand::UserAgent);
+    CHECK(full.args == "claude-code");
+
+    const auto alias = cli::ParseSlashCommand("/UA claude-cli/2.1.76 (external, cli)");
+    CHECK(alias.command == cli::SlashCommand::UserAgent);
+    CHECK(alias.args == "claude-cli/2.1.76 (external, cli)");
+
+    const auto set_ua = cli::ParseProviderCommand("set kimi user_agent claude-cli/2.1.76 (external, cli)");
+    CHECK(set_ua.action == cli::ProviderCommandAction::Set);
+    CHECK(set_ua.name == "kimi");
+    CHECK(set_ua.field == "user_agent");
+    CHECK(set_ua.value == "claude-cli/2.1.76 (external, cli)");
+
+    const auto clear_ua = cli::ParseProviderCommand("set kimi user-agent");
+    CHECK(clear_ua.action == cli::ProviderCommandAction::Set);
+    CHECK(clear_ua.field == "user_agent");
+    CHECK(clear_ua.value.empty());
+
+    const auto add_ua = cli::ParseProviderCommand(
+        "add demo https://api.example.com/v1 chat --key sk-1 --model m1 --user-agent kimi-cli");
+    CHECK(add_ua.action == cli::ProviderCommandAction::Add);
+    CHECK(add_ua.user_agent == "kimi-cli");
 }

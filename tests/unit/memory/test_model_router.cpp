@@ -378,6 +378,11 @@ TEST_CASE("标题清洗:剥围栏/引号、压空白、按码点限长") {
     // 中文按码点截断:5 个字限 3,绝不在多字节中腰劈开。
     const std::string truncated = SanitizeTitle("一二三四五", 3);
     CHECK(truncated == "一二三");
+    // 剥离 ANSI 转义序列(含截断残留 CSI、OSC)与控制字符,不让思考渲染色码污染标题。
+    CHECK(SanitizeTitle("\x1b[2;3m💭 Thinking \x1b[0m \x1b[2") == "💭 Thinking");
+    CHECK(SanitizeTitle("\x1b[2;3m修登录超时\x1b[0m") == "修登录超时");
+    CHECK(SanitizeTitle("\x1b]0;term-title\x07真正标题") == "真正标题");
+    CHECK(SanitizeTitle(std::string("控制\x01\x02字符\x7f标题")) == "控制字符标题");
 }
 
 TEST_CASE("标题精炼:只喂首问,600 字节刀口不留下半个汉字") {
@@ -411,15 +416,27 @@ TEST_CASE("标题精炼:只喂首问,600 字节刀口不留下半个汉字") {
     // 助手回复或工具转写的尾巴。
     CHECK(sent == "本地主题线索: " + std::string(48, 'a') +
                       "\n原请求: " + std::string(599, 'a'));
-    // 单子预算:输出上限收紧到 24,reasoning 没配档位时压到最低档 low。
+    // 单子预算:输出上限收紧到 24;未显式配置档位时走 disable_thinking=true,
+    // 不让思考块吃掉 24 token 预算,也不在强制 adaptive 模型上误发旧版 budget_tokens。
     REQUIRE(backend.captured.max_tokens.has_value());
     CHECK(*backend.captured.max_tokens == lubancode::app::kTitleRefineMaxTokens);
     CHECK(backend.captured.max_tokens.value_or(0) <= 24);
-    CHECK(backend.captured.reasoning_effort == "low");
-    // 路由带档位就按配的来,不覆盖用户的显式配置。
+    CHECK(backend.captured.disable_thinking);
+    CHECK(backend.captured.reasoning_effort.empty());
+    // 路由显式带了档位就按配的来,并连同模型的 ReasoningConfig 档案一并透传。
     CaptureBackend backend2;
-    lubancode::app::RefineSessionTitle(backend2, "test-model", "minimal", text, /*timeout_secs=*/2);
-    CHECK(backend2.captured.reasoning_effort == "minimal");
+    lubancode::api::ReasoningConfig adaptive_reasoning;
+    adaptive_reasoning.wire_dialect = "effort";
+    adaptive_reasoning.dialect.toggle_on = "adaptive";
+    adaptive_reasoning.dialect.toggle_off = "omit";
+    adaptive_reasoning.dialect.effort_path = "output_config.effort";
+    lubancode::app::RefineSessionTitle(backend2, "claude-sonnet-5-5", "low", text, /*timeout_secs=*/2,
+                                       nullptr, nullptr, nullptr, adaptive_reasoning);
+    CHECK_FALSE(backend2.captured.disable_thinking);
+    CHECK(backend2.captured.reasoning_effort == "low");
+    CHECK(backend2.captured.reasoning.wire_dialect == "effort");
+    CHECK(backend2.captured.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(backend2.captured.reasoning.dialect.toggle_off == "omit");
 }
 
 TEST_CASE("本地临时标题:取首行、清空白、按码点限长") {
@@ -594,6 +611,74 @@ TEST_CASE("ModelRouterService::Sample: SampleCall 透传 output_schema 到本地
     CHECK(backend.calls == 2);  // 两发都真到了 backend
 }
 
+TEST_CASE("ModelRouterService: Route/RouteDetached/Sample 按目标端 wire 透传模型推理档案") {
+    using lubancode::app::ModelRouterService;
+    struct InspectBackend final : public lubancode::api::Backend {
+        lubancode::api::Request last_request;
+        std::expected<void, lubancode::api::Error> send_stream(
+            const lubancode::api::Request& request,
+            const std::function<void(const lubancode::api::StreamEvent&)>& on_event,
+            const std::atomic<bool>*) override {
+            last_request = request;
+            on_event(lubancode::api::TextDelta{"ok"});
+            on_event(lubancode::api::ContentBlockDone{0});
+            on_event(lubancode::api::MessageDone{"end_turn", lubancode::api::Usage{}});
+            return {};
+        }
+    } backend;
+
+    lubancode::config::ModelCatalog builtin_catalog;
+    lubancode::config::ModelCatalogEntry sonnet55;
+    sonnet55.provider_id = "anthropic";
+    sonnet55.slug = "claude-sonnet-5-5";
+    sonnet55.reasoning.supports_effort = true;
+    sonnet55.reasoning.supports_toggle = true;
+    sonnet55.reasoning.wire_dialect = "effort";
+    sonnet55.reasoning.dialect.toggle = "thinking_type";
+    sonnet55.reasoning.dialect.toggle_on = "adaptive";
+    sonnet55.reasoning.dialect.toggle_off = "omit";
+    sonnet55.reasoning.dialect.effort_path = "output_config.effort";
+    builtin_catalog.models.push_back(std::move(sonnet55));
+    auto current_model = std::make_shared<std::string>("claude-sonnet-5-5");
+    std::string active_provider = "custom-claude";
+    const auto result = MergeFromJson(R"({
+        "providers": [
+            {"name": "custom-claude", "base_url": "http://localhost:1", "wire": "anthropic", "model": "claude-sonnet-5-5"},
+            {"name": "chat-relay", "base_url": "http://localhost:2", "wire": "chat", "model": "claude-sonnet-5.5"}
+        ],
+        "active_provider": "custom-claude",
+        "model_roles": {
+            "cheap": {"provider": "custom-claude", "model": "claude-sonnet-5-5", "effort": "low"},
+            "lao": {"provider": "chat-relay", "model": "claude-sonnet-5.5", "effort": "medium"}
+        }
+    })");
+    ModelRouterService service(result, backend, current_model, active_provider, &builtin_catalog);
+
+    const auto detached = service.RouteDetached(TaskKind::SessionTitle);
+    REQUIRE(detached.backend != nullptr);
+    CHECK(detached.reasoning.wire_dialect == "effort");
+    CHECK(detached.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(detached.reasoning.dialect.toggle_on == "adaptive");
+    CHECK(detached.reasoning.dialect.toggle_off == "omit");
+
+    ModelRouterService::SampleCall call;
+    call.system = "extract";
+    lubancode::api::Message msg;
+    msg.role = lubancode::api::Role::User;
+    msg.content.push_back(lubancode::api::TextBlock{"turn"});
+    call.messages.push_back(std::move(msg));
+    const auto sampled = service.Sample(TaskKind::MemoryExtract, call);
+    REQUIRE(sampled.result.ok);
+    CHECK(backend.last_request.reasoning_effort == "low");
+    CHECK(backend.last_request.reasoning.dialect.effort_path == "output_config.effort");
+    CHECK(backend.last_request.reasoning.dialect.toggle_on == "adaptive");
+
+    const auto cross_wire = service.Route(TaskKind::Plan);
+    REQUIRE(cross_wire.backend != nullptr);
+    CHECK(cross_wire.reasoning.dialect.empty());
+    CHECK(cross_wire.reasoning.supports_effort);
+}
+
 // ---------------------------------------------------------------------------
 // HC-01(Provider 展开收口 + 角色后端缓存失效):两份合同。
 //   一、展开合同:角色路由指向另一 provider 时,派生运行配置的连接与
@@ -746,4 +831,56 @@ TEST_CASE("HC-01 缓存失效合同: 编辑/删除目标端就地弃缓存,指�
     CHECK(service.Route(TaskKind::Compact).backend == nullptr);
     auto detached = service.RouteDetached(TaskKind::SessionTitle);
     CHECK(detached.backend == nullptr);  // 独占路同样不再建
+}
+
+TEST_CASE("ResolveCompactWindowTokens: 同端同模型优先认会话/provider 显式窗口,未知默认窗口保持 nullopt") {
+    lubancode::config::Config config;
+    lubancode::config::ProviderConfig kiro;
+    kiro.name = "kiro";
+    kiro.model = "claude-sonnet-5.5";
+    kiro.context_window_tokens = 256000;
+    config.providers.push_back(kiro);
+
+    const lubancode::config::ModelCatalog catalog = lubancode::config::ParseModelCatalogJson(
+        R"({"models":[{"slug":"claude-sonnet-5-5","context_window":"1m","max_output_tokens":"128k"},
+                      {"slug":"claude-haiku-4-5","context_window":"200k"}]})",
+        "test");
+
+    // 1. cheap 回落 normal(kiro / claude-sonnet-5.5):provider 配了 256k,目录写 1M -> 认 256k。
+    lubancode::agent::ModelRoute fallback_route;
+    fallback_route.provider = "kiro";
+    fallback_route.model = "claude-sonnet-5.5";
+    fallback_route.fell_back_to_normal = true;
+    const auto resolved_same = lubancode::app::ResolveCompactWindowTokens(
+        fallback_route, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_same.has_value());
+    CHECK(*resolved_same == 256000);
+
+    // 2. model_roles.cheap 显式写了 context_window -> 显式值最优先。
+    lubancode::agent::ModelRoute explicit_route = fallback_route;
+    explicit_route.context_window = 128000;
+    const auto resolved_explicit = lubancode::app::ResolveCompactWindowTokens(
+        explicit_route, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_explicit.has_value());
+    CHECK(*resolved_explicit == 128000);
+
+    // 3. cheap 指向另一只目录内模型 -> 查目录窗口(200k)。
+    lubancode::agent::ModelRoute cheap_other;
+    cheap_other.provider = "kiro";
+    cheap_other.model = "claude-haiku-4-5";
+    const auto resolved_other = lubancode::app::ResolveCompactWindowTokens(
+        cheap_other, config, "kiro", "claude-sonnet-5.5", 256000,
+        /*session_window_explicit=*/true, &catalog);
+    REQUIRE(resolved_other.has_value());
+    CHECK(*resolved_other == 200000);
+
+    // 4. 未显式配窗口且模型不在目录 -> 保持 nullopt("窗口未知,未校验")。
+    lubancode::agent::ModelRoute unknown_route;
+    unknown_route.model = "custom-local-llm";
+    const auto resolved_unknown = lubancode::app::ResolveCompactWindowTokens(
+        unknown_route, config, "", "custom-local-llm", 256000,
+        /*session_window_explicit=*/false, &catalog);
+    CHECK_FALSE(resolved_unknown.has_value());
 }

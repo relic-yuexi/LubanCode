@@ -234,6 +234,16 @@ struct TurnUsageStats {
         return total;
     }
 
+    int retry_count() const {
+        int total = 0;
+        for (const auto& step : steps) {
+            if (step.attempts > 1) {
+                total += step.attempts - 1;
+            }
+        }
+        return total;
+    }
+
     std::optional<std::int64_t> input_tokens() const { return Sum(&StepUsageRecord::input_tokens); }
     std::optional<std::int64_t> cache_read_tokens() const { return Sum(&StepUsageRecord::cache_read_tokens); }
     std::optional<std::int64_t> cache_creation_tokens() const { return Sum(&StepUsageRecord::cache_creation_tokens); }
@@ -373,6 +383,10 @@ struct PromptGate {
 // "不可信参考资料"声明追加进消息尾部——声明原文与 RunTurn 一致。
 PromptGate ApplyUserPromptSubmit(hooks::HookDispatcher* dispatcher, const std::string& user_input,
                                  const std::string& background_notices, api::Message& message);
+
+// 后台子代理回流正文的统一包装:洗净外部编码并附"不可信参考资料"声明。
+// 轮起捎带与步间 inbox 回流共用同一格式;空串原样返回空串。
+std::string FormatBackgroundCompletionNotice(const std::string& background_notices);
 
 // ---------------------------------------------------------------------------
 // 四层生命周期单 P2:Turn/Step 层分层事件的发射口(§四矩阵)。

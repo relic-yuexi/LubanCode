@@ -37,7 +37,8 @@ struct ModelRequestAttempt {
     bool saw_stream_event = false;
     bool committed_assistant_message = false;
     std::string error_code;  // 稳定码(ReasonCodeOfError),成功时为空
-    std::chrono::milliseconds elapsed{0};  // 本逻辑请求已耗时(含退避)
+    std::chrono::milliseconds elapsed{0};     // 本逻辑请求已耗时(含退避)
+    std::chrono::milliseconds backoff_ms{0};  // Retrying 相位即将等待的退避毫秒数,其余相位为 0
 };
 
 // 尝试相位(恢复账的事件流)。
@@ -85,13 +86,16 @@ std::optional<std::size_t> ParseContextLimitFromOverflowBody(std::string_view bo
 // 恢复路(IsInputContextOverflowCode 那张表)。其余错误原样不动。
 void TagHttpContextOverflow(Error& error);
 
-// 重试阶梯:五次失败分别等 1~2s / 4~8s / 15~30s / 30~60s /
-// 60~120s,均匀抖动;单次等待不超过 2 分钟。attempt = 刚失败的
-// 那次尝试号(1 起)。
+// 重试阶梯:前五次失败分别等 1~2s / 4~8s / 15~30s / 30~60s /
+// 60~120s,后续失败钳在 60~120s,均匀抖动;单次等待不超过 2 分钟。
+// attempt = 刚失败的那次尝试号(1 起)。
 std::chrono::milliseconds BackoffMsForAttempt(int attempt);
 
-// 一条逻辑请求最多几次尝试(含首发):首发 + 5 次重试。
-constexpr int kMaxRequestAttempts = 6;
+// 一条逻辑请求最多自动重试几次(不含首发)。
+constexpr int kMaxRequestRetries = 10;
+
+// 一条逻辑请求最多几次尝试(含首发):首发 + 10 次重试。
+constexpr int kMaxRequestAttempts = 1 + kMaxRequestRetries;
 
 // 代价高的网络失败(Terminal-Bench 超时单):kind == Network,且断在流已
 // 开始之后(error.stream_started,或本次尝试见过流事件 saw_stream_event),

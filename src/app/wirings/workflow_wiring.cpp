@@ -83,7 +83,10 @@ BuildWorkflowExecutors(const WorkflowCommandContext& wf_ctx, const WorkflowExecu
         if (exec_ctx.model_catalog != nullptr) {
             if (const auto* entry = exec_ctx.model_catalog->FindByProviderAndSlug(exec_ctx.provider, exec_ctx.model);
                 entry != nullptr) {
-                workflow_parent.request.reasoning = entry->reasoning;
+                workflow_parent.request.reasoning =
+                    exec_ctx.wire.has_value()
+                        ? lubancode::config::AdaptReasoningForWire(entry->reasoning, *exec_ctx.wire)
+                        : entry->reasoning;
             }
         }
         workflow_parent.runtime = exec_ctx.agent_profile;
@@ -183,6 +186,7 @@ BuildWorkflowExecutors(const WorkflowCommandContext& wf_ctx, const WorkflowExecu
         llm_options.backend = exec_ctx.backend;
         llm_options.model = exec_ctx.model;
         llm_options.reasoning_effort = exec_ctx.effort;
+        llm_options.reasoning = custom_parent.request.reasoning;
         llm_options.resolve_binding = exec_ctx.resolve_llm_binding;
         llm_options.prompt_loader = workflow_prompt_loader;
         llm_options.event_sink = exec_ctx.event_sink;

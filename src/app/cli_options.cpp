@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 
+#include "app/harness_spec.hpp"
 #include "gateway/heartbeat.hpp"
 #include "gateway/profile.hpp"
 
@@ -1131,6 +1132,56 @@ ParsedCliArgs ParseCliArgs(const std::vector<std::string>& args) {
             options.time_budget_given = true;
             continue;
         }
+        if (arg == "--harness-profile") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                parsed.action = CliAction::BadHarness;
+                parsed.error_text =
+                    "--harness-profile 需要一个档位名: minimal、standard 或 full";
+                return parsed;
+            }
+            const std::string& value = args[++i];
+            if (!ParseHarnessPreset(value).has_value()) {
+                parsed.action = CliAction::BadHarness;
+                parsed.error_text = "--harness-profile 认不得 \"" + value +
+                                    "\":只认 minimal、standard 或 full";
+                return parsed;
+            }
+            options.harness_profile = value;
+            options.harness_profile_given = true;
+            continue;
+        }
+        if (arg == "--harness-features") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                parsed.action = CliAction::BadHarness;
+                parsed.error_text =
+                    "--harness-features 需要增减清单(如 +goal_verify,-compact)";
+                return parsed;
+            }
+            options.harness_features.push_back(args[++i]);
+            continue;
+        }
+        if (arg == "--harness-tools") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                parsed.action = CliAction::BadHarness;
+                parsed.error_text =
+                    "--harness-tools 需要工具清单(如 +search,-write_file 或 read_file,edit_file,run_command)";
+                return parsed;
+            }
+            options.harness_tools.push_back(args[++i]);
+            continue;
+        }
+        if (arg == "--hermetic") {
+            options.hermetic = true;
+            continue;
+        }
+        if (arg == "--no-hermetic") {
+            options.no_hermetic = true;
+            continue;
+        }
+        if (arg == "--print-harness") {
+            options.print_harness = true;
+            continue;
+        }
         if (arg == "--reset-system-prompt") {
             // 跟 /prompt reset 同效,只是不进交互、不二次确认(命令行参数
             // 本身就是明确意图),RunCli 打完结果就退。
@@ -1141,6 +1192,24 @@ ParsedCliArgs ParseCliArgs(const std::vector<std::string>& args) {
             options.positional += " ";
         }
         options.positional += arg;
+    }
+    // 组合校验:CLI 侧任何 --harness-* / --hermetic 旗标就地过一次纯函数解析,
+    // 未知特性名、未知工具名、--hermetic/--no-hermetic 冲突及工具/特性依赖矛盾
+    // 在纯解析层即退 BadHarness,单测直钉、不留到进会话后半路翻车。
+    {
+        HarnessResolveInput check_input;
+        if (options.harness_profile_given) {
+            check_input.cli_profile = options.harness_profile;
+        }
+        check_input.cli_feature_specs = options.harness_features;
+        check_input.cli_tool_specs = options.harness_tools;
+        check_input.cli_hermetic = options.hermetic;
+        check_input.cli_no_hermetic = options.no_hermetic;
+        if (const auto resolved = ResolveHarnessSpec(check_input); !resolved.has_value()) {
+            parsed.action = CliAction::BadHarness;
+            parsed.error_text = resolved.error();
+            return parsed;
+        }
     }
     return parsed;
 }

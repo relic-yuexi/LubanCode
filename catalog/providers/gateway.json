@@ -3896,6 +3896,49 @@
             ]
           }
         },
+        "amazon/ergo-1.0": {
+          "name": "Amazon Ergo 1.0",
+          "context_window": 1048576,
+          "max_output": 131072,
+          "default_think": "medium",
+          "capabilities": {
+            "tools": true,
+            "reasoning": true,
+            "structured_output": true,
+            "off_unsupported": true
+          },
+          "reasoning": {
+            "controls": [
+              {
+                "kind": "effort",
+                "values": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max"
+                ]
+              }
+            ],
+            "supportedEfforts": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ],
+            "dialect": {
+              "toggle": "none",
+              "verified": false
+            }
+          },
+          "evidence": {
+            "source": "https://openrouter.ai/api/v1/models; https://huggingface.co/Amazon-FMR/Ergo",
+            "checked": "2026-12-01",
+            "kind": "official-doc",
+            "note": "Amazon Ergo 1.0 1M 窗口、131072 输出，常驻思考支持 low..max。"
+          }
+        },
         "amazon/nova-2-lite": {
           "name": "Nova 2 Lite",
           "context_window": 1000000,

@@ -99,6 +99,7 @@ struct GoalEvaluationOutput {
 struct GoalEvaluatorOptions {
     std::string model;               // 空 = 会话当前模型(装配层填)
     std::string reasoning_effort;    // 空 = 不带
+    api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的推理档案
     std::string provider;            // 进账用(装配层从评估端点填;v1 旧路可空)
     std::string wire;                // 同上
     int timeout_secs = 120;          // watchdog(与外部取消组合生效)

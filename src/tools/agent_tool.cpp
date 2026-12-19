@@ -40,9 +40,11 @@
 #include "runtime/turn_runtime.hpp"    // MapPreToolDecision:PreToolUse 归并映射与主路径同一颗
 #include "tools/agent_message_tool.hpp"  // scoped agent_message(P1-1:子代理只投自己直接孩子)
 #include "tools/agent_watch_tool.hpp"  // scoped agent_watch(监督器单 P1-0:子代理只看自己直接孩子)
+#include "tools/command_safety.hpp"    // CommandHasUnquotedScriptBlock:后台 allow_commands 脚本块闸
 #include "tools/instruction_scope.hpp"  // 写前作用域闸(AGENTS.md 作用域单 P0)
 #include "tools/observation_filter.hpp"  // 观察边界(P2-5):子代理日志目录默认不可搜
 #include "tools/path_utils.hpp"
+#include "tools/run_command.hpp"        // EffectiveRunCommandShell:后台命令预放行 shell 口径
 #include "tools/subagent_env_appendix.hpp"  // 环境附录探测成文与六件套套壳(2.1/2.2)
 #include "tools/subagent_isolation.hpp"
 #include "tools/todo_tool.hpp"
@@ -319,6 +321,53 @@ public:
         api::Request patched = request;
         api::ApplyRequestProfile(patched, detached_.request_profile);
         return detached_.backend->send_stream(patched, on_event, cancel);
+    }
+
+    // HC-08 五口窄转发:后台子代理通过本壳访问独立 client,补齐五口保证
+    // adapter_budget、PlanToolBatchBudget、WireMessageMap 与 extra_body
+    // 输出上限覆盖与主会话同口径生效。
+    std::string SerializeForDiagnostics(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::SerializeForDiagnostics(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->SerializeForDiagnostics(patched);
+    }
+
+    api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::PrepareWireRequest(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->PrepareWireRequest(patched);
+    }
+
+    std::optional<api::WireMessageMap> BuildWireMessageMap(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::BuildWireMessageMap(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->BuildWireMessageMap(patched);
+    }
+
+    EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request& request) const override {
+        if (detached_.backend == nullptr) {
+            return Backend::GetEffectiveOutputLimit(request);
+        }
+        api::Request patched = request;
+        api::ApplyRequestProfile(patched, detached_.request_profile);
+        return detached_.backend->GetEffectiveOutputLimit(patched);
+    }
+
+    void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+        if (detached_.backend == nullptr) {
+            Backend::ForceMaxOutputTokensOverride(request, tokens);
+            return;
+        }
+        detached_.backend->ForceMaxOutputTokensOverride(request, tokens);
     }
 
 private:
@@ -791,6 +840,28 @@ public:
         return result;
     }
 
+    // HC-08 五口窄转发:与 SpinnerBackend / RebuildableBackend 同口径,不让
+    // 诊断追踪壳吞掉叶 client 的序列化、映射与输出上限覆盖能力。
+    std::string SerializeForDiagnostics(const api::Request& request) const override {
+        return inner_.SerializeForDiagnostics(request);
+    }
+
+    api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+        return inner_.PrepareWireRequest(request);
+    }
+
+    std::optional<api::WireMessageMap> BuildWireMessageMap(const api::Request& request) const override {
+        return inner_.BuildWireMessageMap(request);
+    }
+
+    EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request& request) const override {
+        return inner_.GetEffectiveOutputLimit(request);
+    }
+
+    void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+        inner_.ForceMaxOutputTokensOverride(request, tokens);
+    }
+
 private:
     void LogLine(const std::string& body) {
         if (!log_.is_open()) {
@@ -888,7 +959,8 @@ std::string BuildAgentToolDescription() {
                     "执行模式看 execution_mode(缺省 auto):交互会话里探索、生成、写代码、调研这类独立任务用缺省 auto "
                     "即可——后台独立跑,完成后结论自动交回,主对话还能继续干别的;不要为了拿结果习惯性写 foreground,"
                     "后台结果一样会回流,只有紧接着的下一步非等这份结果不可才显式写 foreground。管道/单发场景 auto "
-                    "等价前台(阻塞等结论)。后台任务不能弹权限确认,未预先放行的操作会被拒绝。子代理看不见当前对话历史,"
+                    "等价前台(阻塞等结论)。后台任务继承派出时的自动放行档位(如 accept_edits/auto/yolo)与预放行规则,"
+                    "但不能弹权限确认,仍需交互确认的操作会被拒绝。子代理看不见当前对话历史,"
                     "prompt 必须自包含。");
 }
 
@@ -954,11 +1026,13 @@ nlohmann::json BuildAgentToolInputSchema(const AgentRunState& state) {
     }
     std::string mode_description =
         ToolText("agent", "param.execution_mode",
-                 "执行模式,缺省 auto。auto:交互会话里默认后台独立跑(结论完成后自动交回主对话,"
-                 "主对话可继续干别的)——不要习惯性写 foreground,只有下一步非等这份结果不可才显式写;"
-                 "管道/单发场景 auto 等价前台(阻塞等结论)。"
-                 "background:立刻返回任务编号,后台独立跑;background 任务不能弹权限确认,"
-                 "未预先放行的操作会被拒绝。foreground:本次调用阻塞等子代理结论。"
+                 "执行模式,缺省 auto。auto:交互会话里默认后台独立跑,结论完成后会在后续请求边界或下一回合自动附入主对话上下文。"
+                 "派发后台任务后若还有其他独立工作可继续推进;若只等汇总子代理结论且手头无其他工作,"
+                 "直接结束当前回复等宿主自动唤醒送回即可,不要同回合循环调 agent_watch 干等。"
+                 "只有单只任务且下一步非等它不可时才显式写 foreground(注意同批多只 foreground 会串行阻塞,"
+                 "要并发跑多只请保持 auto 或 background)。管道/单发场景 auto 等价前台(阻塞等结论)。"
+                 "background:立刻返回任务编号,后台独立跑;background 任务继承派出时的自动放行档位与预放行规则,"
+                 "但不能弹权限确认,仍需交互确认的操作会被拒绝。foreground:本次调用阻塞等子代理结论。"
                  "旧参数 run_in_background 仍认(true=background,false=foreground);"
                  "两者都给时,显式(非 auto)的 execution_mode 优先。");
     if (!background_available) {
@@ -1394,6 +1468,18 @@ Tool::Result ExecuteAgentDispatchOnRunState(const AgentDispatchRequest& dispatch
             environment = env->resolve_environment;
         } else if (state->resolve_environment) {
             environment = state->resolve_environment();
+        } else if (env != nullptr && env->background_permissions != nullptr &&
+                   env->background_permissions->mode.has_value()) {
+            agent::AgentProfileResolveEnvironment seeded;
+            seeded.parent_permission = *env->background_permissions->mode;
+            environment = std::move(seeded);
+        } else if (state->background_permission_source) {
+            const BackgroundPermissionLedger probe = state->background_permission_source();
+            if (probe.mode.has_value()) {
+                agent::AgentProfileResolveEnvironment seeded;
+                seeded.parent_permission = *probe.mode;
+                environment = std::move(seeded);
+            }
         }
     }
     std::optional<agent::ResolvedAgentProfile> resolved_storage;
@@ -1441,6 +1527,10 @@ Tool::Result ExecuteAgentDispatchOnRunState(const AgentDispatchRequest& dispatch
     std::optional<lubancode::ApprovalMode> permission_floor;
     if (resolved != nullptr) {
         permission_floor = resolved->permission;
+    } else if (env != nullptr && env->resolve_environment.has_value()) {
+        // 嵌套内置子代理(general-purpose/Explore):沿用父任务已定格收窄的档位,
+        // 防止被收窄的前台父任务派内置子代理越回主会话活档。
+        permission_floor = env->resolve_environment->parent_permission;
     }
     request.permission_floor = permission_floor;
     request.custom = custom;
@@ -1521,6 +1611,43 @@ Tool::Result AgentTool::ExecuteDispatch(const AgentDispatchRequest& dispatch, Ag
     run_state_->env_appendix = CachedEnvAppendix();
     return ExecuteAgentDispatchOnRunState(dispatch, run_state_, &fail_account);
 }
+
+namespace {
+
+// 后台/无头派工的有效权限账定格:把派出当口父会话的审批档位(accept_edits/auto/
+// yolo 等)、--yes 自动放行、总是允许工具集与命令前缀黑白名单一次定格成只读快照,
+// 并与自定义 Agent 定义求交后的 permission_floor 及祖先收窄环境求交(沿树只可
+// 相等或收窄,不变量 6/7)。两源都没配审批档时落回 Default(零档位自动放行,与旧
+// 单测一致)。
+std::shared_ptr<const BackgroundPermissionLedger> FreezeEffectiveBackgroundPermissions(
+    const AgentRunState& state, const SubagentDispatchEnv* env,
+    std::optional<lubancode::ApprovalMode> permission_floor) {
+    const bool headless = env != nullptr && env->headless;
+    BackgroundPermissionLedger snapshot;
+    if (headless && env->background_permissions != nullptr) {
+        snapshot = *env->background_permissions;
+    } else if (state.background_permission_source) {
+        snapshot = state.background_permission_source();
+    }
+    lubancode::ApprovalMode effective_mode = lubancode::ApprovalMode::Default;
+    if (env != nullptr && env->resolve_environment.has_value()) {
+        effective_mode = snapshot.mode.has_value()
+                             ? agent::IntersectPermissionModes(*snapshot.mode,
+                                                               env->resolve_environment->parent_permission)
+                             : env->resolve_environment->parent_permission;
+    } else if (snapshot.mode.has_value()) {
+        effective_mode = *snapshot.mode;
+    } else if (state.resolve_environment) {
+        effective_mode = state.resolve_environment().parent_permission;
+    }
+    if (permission_floor.has_value()) {
+        effective_mode = agent::IntersectPermissionModes(effective_mode, *permission_floor);
+    }
+    snapshot.mode = effective_mode;
+    return std::make_shared<BackgroundPermissionLedger>(std::move(snapshot));
+}
+
+}  // namespace
 
 Tool::Result ExecuteForegroundTask(const AgentDispatchPlan& request, ToolRegistry& task_registry,
                                    const AgentRunIdentity& caller,
@@ -1607,7 +1734,7 @@ Tool::Result ExecuteForegroundTask(const AgentDispatchPlan& request, ToolRegistr
     std::shared_ptr<lubancode::hooks::DetachedHookSession> headless_hooks;
     std::shared_ptr<const BackgroundPermissionLedger> headless_permissions;
     if (headless) {
-        headless_permissions = env->background_permissions;
+        headless_permissions = FreezeEffectiveBackgroundPermissions(*state, env.get(), request.permission_floor);
         if (env->hook_dispatcher != nullptr && !env->hook_dispatcher->Empty()) {
             headless_hooks = std::make_shared<lubancode::hooks::DetachedHookSession>(
                 env->hook_dispatcher, env->hook_dispatcher->context());
@@ -2159,6 +2286,27 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
         }
         child_env->headless = false;
     }
+    if (background_permissions != nullptr) {
+        child_env->background_permissions = background_permissions;
+    }
+    std::optional<lubancode::ApprovalMode> self_effective_mode = permission_floor;
+    if (background_permissions != nullptr && background_permissions->mode.has_value()) {
+        self_effective_mode = self_effective_mode.has_value()
+                                  ? agent::IntersectPermissionModes(*background_permissions->mode,
+                                                                    *self_effective_mode)
+                                  : background_permissions->mode;
+    }
+    if (self_effective_mode.has_value()) {
+        if (child_env->resolve_environment.has_value()) {
+            child_env->resolve_environment->parent_permission =
+                agent::IntersectPermissionModes(child_env->resolve_environment->parent_permission,
+                                                *self_effective_mode);
+        } else if (env != nullptr || background_permissions != nullptr) {
+            agent::AgentProfileResolveEnvironment seeded;
+            seeded.parent_permission = *self_effective_mode;
+            child_env->resolve_environment = std::move(seeded);
+        }
+    }
     child_env->run_state = state;  // AR-01:孩子的派工与执行认同一份运行账
     child_env->base_registry = &effective_registry;
     child_env->parent_in_isolation = isolation_scope != nullptr || (env != nullptr && env->parent_in_isolation);
@@ -2281,6 +2429,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
     if (task_agent_profile.request.model.empty()) {
         task_agent_profile.request.model = task_model;
     }
+    const std::string effective_model = task_agent_profile.request.model;
     // 工具可见性(病十三的方向):谓词与拒绝文案写进皮。Explore 的只读
     // 白名单是角色限制;自定义 Agent 的 tools.allow/deny 同是角色限制
     //(P2-1:library-reviewer 只给 read_file/search,写工具确实看不见)——
@@ -2344,6 +2493,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
             return key;
         };
     }
+    const std::string sub_wire_name = task_agent_profile.prompt_sections.wire;
     // 只消费孩子自己的包装与转发表。effective_registry/child_env 指向的
     // 表原址不变，底层 backend、工具原件及 MCP 仍借 caller；协调器不替
     // caller 拥有这些资源。Agent 的构造/失败清理/先销毁与主场共用。
@@ -2359,50 +2509,184 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
     }
     // 接线(批四·病十二):压力钩与收件口整份进 AgentWiring。
     agent::AgentWiring sub_wiring;
-    if (state->context_window_tokens > 0) {
-        // §2.2 滞回旗(compact 切分劈开工具原子组单):map 防线拒收过一次,
-        // 本任务不再自动重试 map 路——形状判定是确定性的,重试只会原样再拒
-        // (主会话由 CompactHysteresis.map_path_held 管,子代理没有那只活账,
-        // 这里就地立一只)。
-        auto map_hold = std::make_shared<bool>(false);
-        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, &task_model, task, map_hold](
-                                             const agent::ContextPressure& pressure) {
-            if (pressure.phase != agent::ContextPressure::Phase::PreRequest || !pressure.projected_overflow) {
-                return;  // AfterHardTrim/PreflightExceeded 是纯通报:前者安全网丢的东西压缩救不回,
-                         // 后者是最终闸的三项账(§4.4 可观测事件),这里不动作。
-            }
-            if (*map_hold) {
-                return;  // 防线拒收后的滞回:不再立刻重试 map 路
-            }
-            agent::CompactOptions options;  // 子代理没有守恒待办,双账只做结构校验
-            // 与主会话同一条双账路(四分区单·阶段 2-4):turn 分区 map +
-            // final reduce 出 UserContract/WorkState,新历史 [双账][热区原文]。
-            if (const auto compacted = agent::CompactTurnPartitioned(
-                    backend, task_model, sub_agent.History(), options,
-                    sub_agent.context().structural_options());
-                compacted.has_value()) {
-                sub_agent.ReplaceHistory(compacted->new_history);
-                if (task != nullptr) {
-                    // 消息账记一枚压缩检查点:查看态里看得到"前情进存档"的
-                    // 边界,不是只剩最终一句。
-                    std::string archive_text;
-                    for (const auto& block : compacted->archive.content) {
-                        if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
-                            archive_text += text_block->text;
-                        }
-                    }
-                    std::lock_guard<std::mutex> lock(state->coordinator->ledger().mutex);
-                    AgentTaskEvent event;
-                    event.kind = AgentTaskEventKind::CompactCheckpoint;
-                    event.text = std::move(archive_text);
-                    state->coordinator->ledger().AppendEventLocked(task, std::move(event));
+    const std::size_t sub_window_tokens = sub_agent.runtime_profile().context_window_tokens;
+    if (sub_window_tokens > 0) {
+        struct SubagentCompactState {
+            bool map_hold = false;
+            bool hysteresis_armed = false;
+            std::size_t last_post_tokens = 0;
+        };
+        auto compact_state = std::make_shared<SubagentCompactState>();
+        runtime::TrajectorySubagentBridge* trajectory_raw = trajectory.get();
+        std::size_t sub_output_reserve = 0;
+        if (sub_agent.runtime_profile().max_output_tokens.has_value() &&
+            *sub_agent.runtime_profile().max_output_tokens > 0) {
+            sub_output_reserve = static_cast<std::size_t>(*sub_agent.runtime_profile().max_output_tokens);
+            if (sub_agent.runtime_profile().max_output_tokens_source != agent::OutputBudgetSource::ConfigFile) {
+                const std::size_t cap =
+                    static_cast<std::size_t>(agent::MainSessionOutputReserveCap(sub_window_tokens));
+                if (sub_output_reserve > cap) {
+                    sub_output_reserve = cap;
                 }
-            } else if (compacted.error().message.find(agent::kMapDefenseRejectMarker) !=
-                       std::string::npos) {
-                *map_hold = true;  // 防线拒收:本任务自动路不再立刻重试 map 路
             }
-            // 压缩失败:旧历史原样不动,超大工具结果的保命索(token 轴口径)
-            // 仍在,不硬塞。
+        }
+        const std::string sub_provider = sub_agent.provider();
+        sub_wiring.on_context_pressure = [state, &sub_agent, &backend, effective_model, task, compact_state,
+                                          trajectory_raw, sub_window_tokens, sub_output_reserve, sub_provider,
+                                          sub_wire_name](const agent::ContextPressure& pressure) {
+            const bool is_pre_request =
+                pressure.phase == agent::ContextPressure::Phase::PreRequest && pressure.projected_overflow;
+            const bool is_send_overflow =
+                pressure.phase == agent::ContextPressure::Phase::SendOverflow;
+            if (!is_pre_request && !is_send_overflow) {
+                return;  // AfterHardTrim/PreflightExceeded/PreflightDegraded 是纯通报,这里不动作。
+            }
+            const std::size_t current_tokens =
+                pressure.working_view_tokens > 0
+                    ? pressure.working_view_tokens
+                    : agent::EstimateHistoryTokens(sub_agent.History());
+            if (!is_send_overflow && compact_state->hysteresis_armed &&
+                agent::ShouldSkipCompactForHysteresis(compact_state->last_post_tokens, current_tokens)) {
+                return;
+            }
+            const auto record_checkpoint = [&](std::string archive_text) {
+                if (task == nullptr) {
+                    return;
+                }
+                std::lock_guard<std::mutex> lock(state->coordinator->ledger().mutex);
+                AgentTaskEvent event;
+                event.kind = AgentTaskEventKind::CompactCheckpoint;
+                event.text = std::move(archive_text);
+                state->coordinator->ledger().AppendEventLocked(task, std::move(event));
+            };
+
+            // 主路径(v3 子账):走 RunV3Compact + allow_closed_step_compaction,
+            // 解决单轮长工具循环子代理没有冷轮导致旧 CompactTurnPartitioned
+            // 必败的问题,并保持子账 v3 链与内存 history 严格同步。
+            if (trajectory_raw != nullptr) {
+                runtime::SubagentCompactRequest req;
+                req.backend = &backend;
+                req.model = effective_model;
+                req.provider = sub_provider;
+                req.wire = sub_wire_name;
+                req.prompts_dir = state->prompts_dir;
+                req.window_tokens = sub_window_tokens;
+                req.output_reserve_tokens = sub_output_reserve;
+                req.reason = is_send_overflow ? "context_overflow" : "pre_send_overflow";
+                req.reasoning = sub_agent.request_profile().reasoning;
+                const runtime::SubagentCompactOutcome v3_outcome = trajectory_raw->CompactV3(req);
+                if (v3_outcome.supported) {
+                    if (v3_outcome.applied) {
+                        sub_agent.ReplaceHistory(v3_outcome.new_history);
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = static_cast<std::size_t>(v3_outcome.tokens_after);
+                        compact_state->map_hold = false;
+                        platform::LogSink::Instance().Info(
+                            "agent_tool",
+                            "[subagent-compact] v3 compact 成功: " +
+                                std::to_string(v3_outcome.tokens_before) + " -> " +
+                                std::to_string(v3_outcome.tokens_after) + " tokens (window=" +
+                                std::to_string(sub_window_tokens) + ")");
+                        record_checkpoint(v3_outcome.archive_text);
+                    } else {
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = current_tokens;
+                        platform::LogSink::Instance().Warn(
+                            "agent_tool",
+                            "[subagent-compact] v3 compact 未生效: terminal=" +
+                                v3_outcome.terminal_kind + " reason=" + v3_outcome.reason +
+                                " window=" + std::to_string(sub_window_tokens) +
+                                " projected=" + std::to_string(pressure.projected_tokens) +
+                                " working_view=" + std::to_string(pressure.working_view_tokens));
+                    }
+                    return;
+                }
+            }
+
+            // 非 v3 / 旧路径(无 v3 子账的旧调用方与单测):先试双账分区压缩;
+            // 单轮子代理无冷区时退回单轮组级压缩(保留首条派工 + 尾部工具组)。
+            if (compact_state->map_hold) {
+                return;
+            }
+            agent::CompactOptions options;
+            options.prompts_dir = state->prompts_dir;
+            options.budget.window_tokens = sub_window_tokens;
+            if (sub_window_tokens < 16384) {
+                options.budget.output_reserve_tokens = std::max<std::size_t>(512, sub_window_tokens / 4);
+                options.budget.protocol_headroom_tokens = std::min<std::size_t>(512, sub_window_tokens / 8);
+            }
+            const auto compacted = agent::CompactTurnPartitioned(
+                backend, effective_model, sub_agent.History(), options,
+                sub_agent.context().structural_options());
+            if (compacted.has_value()) {
+                sub_agent.ReplaceHistory(compacted->new_history);
+                compact_state->hysteresis_armed = true;
+                compact_state->last_post_tokens = agent::EstimateHistoryTokens(compacted->new_history);
+                compact_state->map_hold = false;
+                std::string archive_text;
+                for (const auto& block : compacted->archive.content) {
+                    if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
+                        archive_text += text_block->text;
+                    }
+                }
+                record_checkpoint(std::move(archive_text));
+                return;
+            }
+            if (compacted.error().message.find(agent::kMapDefenseRejectMarker) != std::string::npos) {
+                compact_state->map_hold = true;
+                compact_state->hysteresis_armed = true;
+                compact_state->last_post_tokens = current_tokens;
+                platform::LogSink::Instance().Warn(
+                    "agent_tool", "[subagent-compact] map 防线拒收: " + compacted.error().message);
+                return;
+            }
+            // 单轮无冷区退路:仅当 CompactTurnPartitioned 明确报没有冷区且
+            // 历史有足够多消息可按工具组收窄时,走单发摘要 + 组级热区保留。
+            if (compacted.error().message.find("没有冷区") != std::string::npos &&
+                sub_agent.History().size() > 3) {
+                agent::StructuralCompressionStats scratch_stats;
+                agent::ResultViewMemo scratch_memo;
+                const std::vector<api::Message> compressed_input = agent::CompressWorkingView(
+                    sub_agent.History(), sub_agent.context().structural_options(), scratch_stats, scratch_memo);
+                if (const auto single = agent::Compact(backend, effective_model, compressed_input, options);
+                    single.has_value()) {
+                    const std::size_t hot_budget =
+                        std::clamp<std::size_t>(sub_window_tokens / 4, 2048, 32768);
+                    const std::vector<api::Message> new_history =
+                        agent::BuildCompactedHistory(sub_agent.History(), single->archive, hot_budget);
+                    const std::size_t before_tokens = agent::EstimateHistoryTokens(sub_agent.History());
+                    const std::size_t after_tokens = agent::EstimateHistoryTokens(new_history);
+                    if (after_tokens < before_tokens) {
+                        sub_agent.ReplaceHistory(new_history);
+                        compact_state->hysteresis_armed = true;
+                        compact_state->last_post_tokens = after_tokens;
+                        platform::LogSink::Instance().Info(
+                            "agent_tool",
+                            "[subagent-compact] 单轮退路压缩成功: " + std::to_string(before_tokens) +
+                                " -> " + std::to_string(after_tokens) + " tokens");
+                        std::string archive_text;
+                        for (const auto& block : single->archive.content) {
+                            if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
+                                archive_text += text_block->text;
+                            }
+                        }
+                        record_checkpoint(std::move(archive_text));
+                        return;
+                    }
+                    platform::LogSink::Instance().Warn(
+                        "agent_tool",
+                        "[subagent-compact] 单轮退路压缩未变小(" + std::to_string(before_tokens) +
+                            " -> " + std::to_string(after_tokens) + "),历史未动");
+                } else {
+                    platform::LogSink::Instance().Warn(
+                        "agent_tool", "[subagent-compact] 单轮退路压缩失败: " + single.error().message);
+                }
+            } else {
+                platform::LogSink::Instance().Warn(
+                    "agent_tool", "[subagent-compact] 分区压缩失败: " + compacted.error().message);
+            }
+            compact_state->hysteresis_armed = true;
+            compact_state->last_post_tokens = current_tokens;
         };
     }
 
@@ -2929,32 +3213,81 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                 turn_wiring.on_tool_confirm = foreground_hooks->on_tool_confirm;
             }
         } else {
-            // 后台任务没人可问:审批先查放行账快照(修"后台审批不查放行账",
-            // 2026-08)——deny 命令前缀压过一切(与主路 EvaluatePermission 的
-            // "策略黑名单最高"同序),always_allowed 命中(settings.local 的
-            // allow_tools + 会话内按 a 落的账,派出时刻定格)或 run_command
-            // 的 allow 前缀命中即放行。账不认再问 PermissionRequest 钩子,钩
-            // 子也不放才拒。档位成分(auto/yolo 的免问)不带给后台:那是"有
-            // 人可问"时的豁免,后台的免问只有预放行一条路。需确认的操作被
-            // 拒那一刻,除了给子代理一份如实的拒绝文案,还当场推一条通知进
-            // 台账——主会话空闲拍里取走,toast + transcript 事件同拍落地。
+            // 后台任务没有终端可弹交互确认,但派出当口定格的有效自动放行档位
+            // (accept_edits / auto / yolo / --yes)与预放行账(always_allowed +
+            // allow_commands)照常继承生效:
+            //   1. EvaluatePermission 按定格后的有效档位裁定:已被档位、--yes、
+            //      always_allowed 或 PreToolUse allow 自动放行的操作直接 Allow;
+            //   2. 非 yolo/--yes 下命中 deny_commands 一律当场 Deny(黑名单最高);
+            //   3. 其余落入 Ask 的操作(仍需用户拍板):若命令命中 allow_commands
+            //      且不含未加引号的 PowerShell 脚本块则按预放行 Allow;否则若有
+            //      PermissionRequest 钩子则放进 on_tool_confirm 问钩子,无钩子直接按
+            //      无确认终端 Deny 并推台账通知。
             const std::shared_ptr<lubancode::hooks::DetachedHookSession> hooks_session =
                 background_hooks != nullptr && !background_hooks->Empty() ? background_hooks : nullptr;
+            const bool has_permission_request_hooks =
+                hooks_session != nullptr &&
+                hooks_session->HasHandlersFor(lubancode::hooks::HookEvent::PermissionRequest);
+            lubancode::ApprovalMode effective_background_mode = lubancode::ApprovalMode::Default;
+            if (background_permissions != nullptr && background_permissions->mode.has_value()) {
+                effective_background_mode =
+                    permission_floor.has_value()
+                        ? agent::IntersectPermissionModes(*background_permissions->mode, *permission_floor)
+                        : *background_permissions->mode;
+            } else if (permission_floor.has_value()) {
+                effective_background_mode = *permission_floor;
+            }
+            const bool effective_auto_confirm =
+                background_permissions != nullptr && background_permissions->auto_confirm;
             turn_wiring.on_permission_evaluate =
-                [state, task, background_permissions, &last_denial_hook_reason,
+                [state, task, background_permissions, effective_background_mode, effective_auto_confirm,
+                 has_permission_request_hooks, &last_denial_hook_reason,
                  &last_denial_by_deny_prefix](const std::string&, const std::string& name,
                                                      ApprovalClass approval_class,
                                                      const nlohmann::json& input,
                                                      const lubancode::runtime::ToolHookDecision& pre) {
                     lubancode::runtime::PermissionContext context;
-                    context.mode = lubancode::ApprovalMode::DontAsk;
+                    context.mode = effective_background_mode;
+                    context.auto_confirm = effective_auto_confirm;
                     if (background_permissions != nullptr) {
                         context.always_allowed = &background_permissions->always_allowed;
                         context.allow_commands = &background_permissions->allow_commands;
                         context.deny_commands = &background_permissions->deny_commands;
                     }
-                    const auto verdict = lubancode::runtime::EvaluatePermission(context, pre, approval_class,
-                                                                                name, input);
+                    auto verdict = lubancode::runtime::EvaluatePermission(context, pre, approval_class,
+                                                                          name, input);
+                    if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Allow) {
+                        return verdict;
+                    }
+                    if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Ask &&
+                        !verdict.deny_hit) {
+                        if ((approval_class == ApprovalClass::Command || name == "run_command") &&
+                            background_permissions != nullptr) {
+                            std::string command;
+                            if (const auto it = input.find("command"); it != input.end() && it->is_string()) {
+                                command = it->get<std::string>();
+                            }
+                            const std::string shell = EffectiveRunCommandShell(input);
+                            const config::CommandPermission perm = config::ClassifyCommandByPermissions(
+                                command, background_permissions->allow_commands,
+                                background_permissions->deny_commands);
+                            if (perm == config::CommandPermission::Allow &&
+                                !CommandHasUnquotedScriptBlock(command, shell)) {
+                                verdict.action = lubancode::runtime::PermissionVerdict::Action::Allow;
+                                verdict.deny_hit = false;
+                                return verdict;
+                            }
+                        }
+                        if (has_permission_request_hooks) {
+                            return verdict;  // 留给 on_tool_confirm 问 PermissionRequest 钩子
+                        }
+                        verdict.action = lubancode::runtime::PermissionVerdict::Action::Deny;
+                        verdict.reason = lubancode::runtime::PermissionVerdict::Reason::NoPrompt;
+                    } else if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Ask &&
+                               verdict.deny_hit) {
+                        verdict.action = lubancode::runtime::PermissionVerdict::Action::Deny;
+                        verdict.reason = lubancode::runtime::PermissionVerdict::Reason::CommandDenied;
+                    }
                     if (verdict.action == lubancode::runtime::PermissionVerdict::Action::Deny) {
                         last_denial_hook_reason.clear();
                         last_denial_by_deny_prefix = verdict.deny_hit;
@@ -2967,6 +3300,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                     return verdict;
                 };
             turn_wiring.on_tool_confirm = [state, task, hooks_session, background_permissions,
+                                           effective_background_mode, effective_auto_confirm,
                                            &last_denial_hook_reason, &last_denial_by_deny_prefix](
                                               const std::string& /*tool_use_id*/, const std::string& name,
                                               const nlohmann::json& input) {
@@ -2979,12 +3313,14 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                             command = it->get<std::string>();
                         }
                     }
+                    const std::string shell = EffectiveRunCommandShell(input);
                     const config::CommandPermission perm =
                         name == "run_command"
                             ? config::ClassifyCommandByPermissions(command, background_permissions->allow_commands,
                                                                    background_permissions->deny_commands)
                             : config::CommandPermission::None;
-                    if (perm == config::CommandPermission::Deny) {
+                    if (perm == config::CommandPermission::Deny && !effective_auto_confirm &&
+                        effective_background_mode != lubancode::ApprovalMode::Yolo) {
                         // deny 压过 allow/钩子:主路黑名单语义原样(不许借预放
                         // 行或钩子表态绕 deny 名单)。
                         last_denial_by_deny_prefix = true;
@@ -2994,8 +3330,9 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                         return false;
                     }
                     if (background_permissions->always_allowed.count(name) != 0 ||
-                        perm == config::CommandPermission::Allow) {
-                        return true;  // 预放行:后台免问的唯一正路
+                        (perm == config::CommandPermission::Allow &&
+                         !CommandHasUnquotedScriptBlock(command, shell))) {
+                        return true;
                     }
                 }
                 if (hooks_session != nullptr) {
@@ -3042,7 +3379,7 @@ Tool::Result RunSubagentTask(const std::shared_ptr<const AgentRunState>& state, 
                     }
                 }
                 text += "重试同一操作不会成功:请停止重试,向用户如实报告受阻(后台未预放行,并非用户拒绝),"
-                        "或改走只读产出;用户可用 /permissions 预放行后重派任务。";
+                        "或改走只读产出;用户可切换审批档位(如 accept_edits/auto/yolo)或用 /permissions 预放行后重派任务。";
                 return text;
             };
         }

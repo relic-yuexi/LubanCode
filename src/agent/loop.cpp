@@ -1006,7 +1006,8 @@ tools::Tool::Result CompleteToolCall(ToolCallFrame& frame, tools::Tool::Result r
 // 阶段一合成 is_error 结果回喂。未知工具/未挂载工具不检——原路的指路文案
 // 更贴切;已判坏 JSON 的不再叠检。
 void PrecheckModelToolCall(tools::ToolRegistry& registry,
-                           const std::function<bool(const tools::Tool&)>& tool_filter, api::ToolUseBlock& call) {
+                           const std::function<bool(const tools::Tool&)>& tool_filter, api::ToolUseBlock& call,
+                           bool emit_log = true) {
     if (!call.input_error.empty()) {
         return;
     }
@@ -1014,7 +1015,14 @@ void PrecheckModelToolCall(tools::ToolRegistry& registry,
     if (tool == nullptr || (tool_filter && !tool_filter(*tool))) {
         return;
     }
-    const tools::ModelInputPrecheck precheck = tools::PrecheckModelToolInput(call.input, tool->input_schema());
+    const tools::ModelInputPrecheck precheck =
+        tools::PrecheckModelToolInput(call.input, tool->input_schema(), call.name);
+    if (emit_log) {
+        for (const std::string& entry : precheck.alias_logs) {
+            platform::LogSink::Instance().Info(
+                "loop", "[tool-input-alias] " + entry + (call.id.empty() ? std::string() : " call_id=" + call.id));
+        }
+    }
     if (precheck.error.has_value()) {
         call.input_error = "工具 " + call.name + " 的入参未通过 schema 预检,本次未执行: " + *precheck.error +
                            "\n请对照该工具的 input_schema 补齐/修正参数后重新调用。";
@@ -1572,6 +1580,45 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
     // 或者用户 ESC/Ctrl+C(cancel)收场,不靠这里的硬闸。profile_.max_steps_per_turn > 0
     // 时才是"到点就停"的老行为。
     for (int step_index = 0; profile_.max_steps_per_turn <= 0 || step_index < profile_.max_steps_per_turn; ++step_index) {
+        // 步顶取消闸(step_index > 0):上一批工具结果已在上一轮末尾完整入史配对;
+        // 若用户在批次收口或即将跨步时按下 Esc("打断并立即送"或单纯取消),必须在
+        // 拉取 inbox 前立即收场,否则会把排队消息提前注入并销账进一个即将被取消的
+        // 请求,导致排队消息随取消轮一起消失。step_index==0 的首轮 user 消息刚入史,
+        // 仍走下方请求恢复环统一补 "[用户按 ESC 打断了这条回答]" 保配对。
+        if (step_index > 0 && cancel != nullptr && cancel->load()) {
+            RunOutcome outcome{true, false, false, last_stop_reason, steps_used};
+            outcome.output_budget = budget_report;
+            return outcome;
+        }
+
+        // 成本硬线(真机实测 P2-6):时间/token 两根在步顶查——步数那根由
+        // 循环条件执法。放在 inbox 与 delivery_planner 之前:本步不发模型请求,
+        // 绝不提前消费排队消息或异步投递。
+        if (profile_.max_wall_secs > 0 || profile_.max_total_tokens > 0) {
+            const std::int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - run_started)
+                                                .count();
+            const bool over_wall = max_wall_ms > 0 && elapsed_ms >= max_wall_ms;
+            const bool over_tokens = profile_.max_total_tokens > 0 && tokens_seen >= profile_.max_total_tokens;
+            if (over_wall || over_tokens) {
+                RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
+                outcome.hit_time_budget = over_wall;
+                outcome.hit_token_budget = over_tokens;
+                outcome.output_budget = budget_report;
+                return outcome;
+            }
+        }
+        // 整场墙钟预算(one-shot 墙钟预算单):剩余不足保留余量(20 秒)就不
+        // 再发新请求——一发出去多半等不到回话就被评测侧杀进程,Close 与
+        // --output 导出全落空。按时间成本线同款收场(hit_time_budget →
+        // budget_exhausted 分型),history 里到此为止的来回照常交账。
+        if (wiring.wall_budget != nullptr && wiring.wall_budget->ShouldStopRequests()) {
+            RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
+            outcome.hit_time_budget = true;
+            outcome.output_budget = budget_report;
+            return outcome;
+        }
+
         // 回合视觉收束:step 边界。请求还没发,先报"这一拍开始了"——
         // 界面(工具批次分组)凭它知道上一批已换拍。没设回调零影响。
         if (wiring.events != nullptr) {
@@ -1712,7 +1759,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         // 逐 step 取:上一请求的样本刚记完,系数可能已更新。没接线(单测/
         // 旧路径)恒 1.0,行为与从前一字不差。
         const double token_calibration =
-            wiring.token_calibrator != nullptr && !wiring.rewrite_tool_results_for_history
+            wiring.token_calibrator != nullptr && !adapter_budget
                 ? wiring.token_calibrator->Coefficient(agent.profile_.provider, model_)
                 : 1.0;
         // 有效窗口(token 轴唯一裁剪的基准):profile 声明了用声明值,0(模型
@@ -1849,6 +1896,17 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             // 单独偏科;没接线时 1.0,双闸既有单测的数字一字不动。
             std::size_t working_view_tokens =
                 EstimateHistoryTokens(working_view.messages, token_calibration);
+            // !adapter_budget 路径下的 B 闸溢出判定须把 system 与工具定义按
+            // 同口径日常尺计入,避免 system+tools 较大时 working_view.messages
+            // 低于 60% 导致 PreRequest 不触发而紧随其后的 preflight 拒发。
+            // working_view_tokens 字段本身维持消息工作视图口径不变。
+            std::size_t real_request_tokens =
+                working_view_tokens + EstimateUtf8Tokens(request.system, token_calibration);
+            for (const auto& tool : request.tools) {
+                real_request_tokens += EstimateUtf8Tokens(tool.name, token_calibration) +
+                                       EstimateUtf8Tokens(tool.description, token_calibration) +
+                                       EstimateUtf8Tokens(tool.input_schema.dump(), token_calibration);
+            }
             if (adapter_budget) {
                 auto candidate = request;
                 candidate.messages = working_view.messages;
@@ -1859,15 +1917,18 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 if (!api::HasUnestimatedInput((**snapshot).input)) {
                     const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**snapshot).input);
                     working_view_tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
+                    real_request_tokens = working_view_tokens;
                     const auto limit = backend_.GetEffectiveOutputLimit(candidate);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
-                                             ? static_cast<std::size_t>(*limit.tokens) : estimate_output_reserve;
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
+                                             ? static_cast<std::size_t>(*limit.tokens)
+                                             : estimate_output_reserve;
                     projected = working_view_tokens + reserve + kContextPreflightHeadroomTokens;
                 } else {
                     // Text compression cannot establish a missing media/signature
                     // policy. The final adapter gate reports that specific cause.
                     projected = 0;
                     working_view_tokens = 0;
+                    real_request_tokens = 0;
                 }
             }
             const std::size_t projected_line = AutoCompactTriggerLine(window_tokens);
@@ -1878,7 +1939,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             pressure.projected_tokens = projected;
             pressure.window_tokens = window_tokens;
             pressure.working_view_tokens = working_view_tokens;
-            pressure.working_view_overflow = working_view_tokens >= real_line;
+            pressure.working_view_overflow = real_request_tokens >= real_line;
             pressure.projected_overflow = projected >= projected_line &&
                                           (adapter_budget || pressure.working_view_overflow);
             const int epoch_before = context_.cache_epoch();
@@ -2115,8 +2176,9 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**snapshot).input);
                 const auto tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
                 const auto limit = backend_.GetEffectiveOutputLimit(request);
-                const auto reserve = limit.tokens && *limit.tokens > 0
-                                         ? static_cast<std::size_t>(*limit.tokens) : estimate_output_reserve;
+                const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
+                                         ? static_cast<std::size_t>(*limit.tokens)
+                                         : estimate_output_reserve;
                 if (ExceedsContextWindow(tokens, reserve, window_tokens)) {
                     return std::unexpected(
                         "context.adapter_input_exceeds_capacity: final UTF-8 bytes/4 input + output + margin"
@@ -2126,6 +2188,15 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                         " output_reserve=" + std::to_string(reserve) +
                         " margin=" + std::to_string(kContextPreflightHeadroomTokens) +
                         " window=" + std::to_string(window_tokens) + ")");
+                }
+                const std::size_t declared_for_degrade =
+                    limit.overridden && limit.tokens && *limit.tokens > 0
+                        ? static_cast<std::size_t>(*limit.tokens)
+                        : declared_output_reserve;
+                if (ExceedsContextWindow(tokens, declared_for_degrade, window_tokens)) {
+                    const std::size_t degraded = window_tokens - tokens - kContextPreflightHeadroomTokens;
+                    request.max_tokens = static_cast<int>(degraded);
+                    backend_.ForceMaxOutputTokensOverride(request, static_cast<int>(degraded));
                 }
                 // 冻结预算快照(V3-REAL-07):adapter 路的判定预留与最终硬闸
                 // 同一枚(覆盖值优先,缺省吃封顶预留),Hook 与硬闸不再各拿
@@ -2669,7 +2740,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                                     // 收口按 inline 合成 is_error 结果(与收口时同一检)。
                                     api::ToolUseBlock done = completed;
                                     if (lenient_tool_input) {
-                                        PrecheckModelToolCall(registry_, tool_filter_, done);
+                                        PrecheckModelToolCall(registry_, tool_filter_, done, /*emit_log=*/false);
                                         if (!done.input_error.empty()) {
                                             break;
                                         }
@@ -3010,10 +3081,14 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             wiring.on_post_step_hook(report);
         }
 
-        // 防御:stop_reason 说的是 end_turn(或者干脆是空的——终止帧丢了),
-        // 消息里却攒出了 tool_use 块。信块不信帧:照 tool_use 处理,把工具跑了、
-        // 结果成对喂回去。不然历史里就留下一条没有 tool_result 配对的 tool_use,
-        // 下一轮请求直接被 API 以 400 拒掉。
+        // 防御(双向"信块不信帧"):
+        //   1) stop_reason 说的是 end_turn(或空——终止帧丢了),消息里却攒出了
+        //      tool_use 块:照 tool_use 处理,把工具跑了、结果成对喂回去,避免历史
+        //      留下无 tool_result 配对的 tool_use;
+        //   2) stop_reason 说的是 tool_use,消息里却一枚可执行 ToolUseBlock 都没有:
+        //      绝不能进入空批次工具循环再 continue 发下一轮请求,否则会话末尾停在
+        //      assistant 消息上,不支持 assistant prefill 的模型(如 Claude 4.6+/5.5)
+        //      会直接以 HTTP 400 拒绝请求。
         const api::Message& last_assistant = context_.durable_history().back();
         bool has_tool_use = false;
         for (const auto& block : last_assistant.content) {
@@ -3023,7 +3098,12 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             }
         }
 
-        if (stop_reason != "tool_use" && !has_tool_use) {
+        if (!has_tool_use) {
+            if (stop_reason == "tool_use") {
+                platform::LogSink::Instance().Warn(
+                    "loop",
+                    "stop_reason=tool_use 但响应不含可执行 tool_use 块;按无工具收口,不续发 assistant 尾消息");
+            }
             // 输出预算耗尽且正文为空(本地兼容端实测过的现场:reasoning 吃光
             // max_tokens,finish_reason=length,一个正文字都没有)。规格根因四:
             // max_tokens 是独立状态,先给一次受控续跑——只有思考、没有正文和
@@ -3510,12 +3590,18 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             if (wiring.tool_batch_gate != nullptr) {
                 wiring.tool_batch_gate->PumpBatchBoundary();
             }
+            if (batch_calls.empty()) {
+                RunOutcome outcome{false, false, false, stop_reason, steps_used};
+                outcome.output_budget = budget_report;
+                return outcome;
+            }
             continue;  // 下一步循环:不带空消息发请求
         }
         std::string batch_capacity_error;
         const auto action_error = wiring.action_failure_reason ? wiring.action_failure_reason() : std::string{};
         const auto action_receipt_error = wiring.action_receipt_failure_reason ? wiring.action_receipt_failure_reason() : std::string{};
         if (!action_receipt_error.empty()) { side_effect_indeterminate = true; side_effect_error = action_receipt_error; }
+        bool unestimated_from_tool_result = false;
         api::Request batch_request = request;
         bool batch_measured = false;
         if (wiring.rewrite_tool_results_for_history) {
@@ -3562,6 +3648,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             batch_measured = input && input->has_value();
             if (batch_measured) {
                 if (unestimated_result_media || api::HasUnestimatedInput((**input).input)) {
+                    unestimated_from_tool_result = unestimated_result_media;
                     // 安全诊断同最终闸:结构与计数,不带字段值。
                     batch_capacity_error = "tool_batch.unestimated_media_or_reasoning (" +
                                            api::DiagnoseUnestimatedInput((**input).input).Summary() + ")";
@@ -3569,7 +3656,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**input).input);
                     const auto fixed_bytes = measured.at("inputUtf8Bytes").get<std::size_t>();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
                                              : estimate_output_reserve;
                     std::size_t input_tokens = window_tokens;
@@ -3624,7 +3711,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**input).input);
                     const auto tokens = measured.at("estimatedInputTokens").get<std::size_t>();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
-                    const auto reserve = limit.tokens && *limit.tokens > 0
+                    const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
                                              : estimate_output_reserve;
                     if (ExceedsContextWindow(tokens, reserve, window_tokens)) {
@@ -3697,7 +3784,13 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         }
 
         if (!batch_capacity_error.empty()) {
-            const auto error = "新工具结果整批预算未通过；结果已交持久化，不重跑、不发超限请求: " + batch_capacity_error;
+            const char* prefix =
+                (batch_capacity_error.find("tool_batch.unestimated_media_or_reasoning") !=
+                     std::string::npos &&
+                 !unestimated_from_tool_result)
+                    ? "会话历史或当前轮推理/媒体载荷超出可估算边界；工具结果已交持久化，不重跑、不发超限请求: "
+                    : "新工具结果整批预算未通过；结果已交持久化，不重跑、不发超限请求: ";
+            const auto error = std::string(prefix) + batch_capacity_error;
             if (side_effect_indeterminate) return stop_unknown(error);
             return std::unexpected(error);
         }
@@ -3705,8 +3798,10 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             return stop_unknown();
         }
         if (!action_error.empty()) return std::unexpected(action_error);
-        if (interrupted) {
-            return RunOutcome{true, false, false, last_stop_reason, steps_used};
+        if (interrupted || (cancel != nullptr && cancel->load())) {
+            RunOutcome outcome{true, false, false, last_stop_reason, steps_used};
+            outcome.output_budget = budget_report;
+            return outcome;
         }
     }
 

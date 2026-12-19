@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+#include "app/harness_spec.hpp"
+
 namespace lubancode::cli {
 struct Theme;
 }
@@ -54,6 +56,8 @@ struct InteractiveSessionOptions {
     // /package 只读面从这里拿 dev 层扫描根。放尾部:cli_app 的位置式聚合
     // 初始化不必跟着改。
     std::vector<std::string> package_dirs;
+    // 分层 Harness 与消融规格(缺省 configured=false,日常交互零改动)。
+    HarnessSpec harness_spec;
 };
 
 // 没带位置参数时的交互会话:读一行、问一句,exit/quit 或 EOF 退出。

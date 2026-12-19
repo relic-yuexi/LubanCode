@@ -351,6 +351,17 @@ TEST_CASE("事件解析: summary 抽诊断字段,begin/end 忽略") {
     CHECK(end.kind == ParsedGrepEvent::Kind::Other);
 }
 
+TEST_CASE("事件解析: context 行按 Context 事件解析并标 is_context") {
+    const ParsedGrepEvent ctx = ParseGrepEventLine(
+        "{\"type\":\"context\",\"data\":{\"path\":{\"text\":\".\\\\src\\\\a.cpp\"},"
+        "\"lines\":{\"text\":\"surrounding line\\r\\n\"},\"line_number\":11,\"submatches\":[]}}");
+    REQUIRE(ctx.kind == ParsedGrepEvent::Kind::Context);
+    CHECK(ctx.hit.is_context);
+    CHECK(ctx.hit.path == "src/a.cpp");
+    CHECK(ctx.hit.line_number == 11);
+    CHECK(ctx.hit.text == "surrounding line");
+}
+
 TEST_CASE("事件解析: 坏 JSON / 缺字段不吞掉装作无命中") {
     CHECK(ParseGrepEventLine("this is not json").kind == ParsedGrepEvent::Kind::Invalid);
     CHECK(ParseGrepEventLine("{").kind == ParsedGrepEvent::Kind::Invalid);

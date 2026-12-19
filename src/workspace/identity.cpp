@@ -2,7 +2,6 @@
 // 与单子 §四;本文件是生产里唯一算 workspace_key 的地方。
 #include "workspace/identity.hpp"
 
-#include <cctype>
 #include <fstream>
 #include <sstream>
 
@@ -57,6 +56,10 @@ bool RegularFile(const fs::path& path) {
     return fs::is_regular_file(path, ec) && !ec;
 }
 
+// workspace_key 须通过 trajectory/telemetry 的单段名校验([A-Za-z0-9._-]):
+// 只保留 ASCII 字母/数字与 '_'/'-',其余字节(含中文等非 ASCII UTF-8 字节、
+// 空格与分隔符)折为 '-';全非 ASCII 目录名回退 "project",唯一性仍由完整
+// UTF-8 路径的 SHA-256 尾 16 位保证,display_name 与目录门牌保留原中文名。
 std::string SafeName(std::string_view value, std::size_t max_bytes) {
     std::string out;
     out.reserve(value.size() < max_bytes ? value.size() : max_bytes);
@@ -65,7 +68,10 @@ std::string SafeName(std::string_view value, std::size_t max_bytes) {
         if (out.size() >= max_bytes) {
             break;
         }
-        if (byte >= 0x80 || std::isalnum(byte) != 0 || byte == '_' || byte == '-') {
+        const bool is_ascii_alnum = (byte >= '0' && byte <= '9') ||
+                                    (byte >= 'a' && byte <= 'z') ||
+                                    (byte >= 'A' && byte <= 'Z');
+        if (is_ascii_alnum || byte == '_' || byte == '-') {
             out.push_back(static_cast<char>(byte));
             dash = false;
         } else if (!dash && !out.empty()) {

@@ -16,8 +16,9 @@ std::unique_ptr<lubancode::api::Backend> BuildBackend(const lubancode::config::C
     // M11:连接超时 / 流式空闲读超时用 Config 里实际生效的值(四级合并结果,
     // 没配就是内置默认值),不是每次都硬编码默认值。request_hard_timeout_secs
     // (cpr 并发挂死单)同样从配置来:每枚流式请求的硬墙钟,挂死兜底。
-    const auto headers = lubancode::config::ResolveProviderHeaderTemplates(config.extra_headers,
-                                                                            config.auth_token);
+    const auto headers = lubancode::config::ResolveEffectiveProviderHeaders(config.extra_headers,
+                                                                            config.auth_token,
+                                                                            config.user_agent);
     if (config.wire == lubancode::config::Wire::Responses) {
         return std::make_unique<lubancode::api::responses::ResponsesBackend>(
             config.base_url, config.auth_token, config.connect_timeout_ms, config.stream_idle_timeout_secs,
@@ -49,7 +50,8 @@ std::unique_ptr<lubancode::api::Backend> BuildBackend(const lubancode::config::C
     }
     return std::make_unique<lubancode::api::anthropic::AnthropicBackend>(
         config.base_url, config.auth_token, config.connect_timeout_ms, config.stream_idle_timeout_secs,
-        config.native_web_search, config.extra_body, headers, config.request_hard_timeout_secs);
+        config.native_web_search, config.extra_body, headers, config.request_hard_timeout_secs,
+        config.prompt_caching);
 }
 
 RebuildableBackend::RebuildableBackend(const lubancode::config::Config& config) { Rebuild(config); }

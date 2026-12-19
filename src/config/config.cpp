@@ -10,6 +10,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -260,7 +261,108 @@ std::expected<void, std::string> ValidateProviderConfig(const ProviderConfig& pr
     if (provider.context_window_tokens == 0) {
         return std::unexpected("context_window 得是正整数");
     }
+    if (const auto ua_valid = ValidateUserAgentValue(provider.user_agent); !ua_valid.has_value()) {
+        return std::unexpected(ua_valid.error());
+    }
     return {};
+}
+
+namespace {
+
+std::string TrimAsciiView(std::string_view raw) {
+    std::size_t begin = 0;
+    while (begin < raw.size() && (raw[begin] == ' ' || raw[begin] == '\t')) {
+        ++begin;
+    }
+    std::size_t end = raw.size();
+    while (end > begin && (raw[end - 1] == ' ' || raw[end - 1] == '\t')) {
+        --end;
+    }
+    return std::string(raw.substr(begin, end - begin));
+}
+
+std::string LowerAsciiView(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (const char c : raw) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+}  // namespace
+
+const std::vector<UserAgentPreset>& UserAgentPresets() {
+    static const std::vector<UserAgentPreset> kPresets = {
+        {"claude-code", "Claude Code", "claude-cli/2.1.76 (external, cli)", {"claude", "claude-cli"}},
+        {"codex", "Codex CLI", "codex_cli_rs/0.98.0", {"codex-cli", "codex_cli_rs"}},
+        {"kimi-cli", "Kimi CLI", "KimiCLI/1.12.0", {"kimi", "kimicli"}},
+        {"roocode", "RooCode", "RooCode/3.36.0", {"roo", "roo-code"}},
+        {"cline", "Cline", "Cline/3.45.0", {}},
+        {"cursor", "Cursor", "Cursor/0.49.6", {}},
+        {"opencode", "OpenCode", "opencode/1.2.0", {"open-code"}},
+    };
+    return kPresets;
+}
+
+const UserAgentPreset* FindUserAgentPreset(std::string_view token) {
+    const std::string key = LowerAsciiView(TrimAsciiView(token));
+    if (key.empty()) {
+        return nullptr;
+    }
+    for (const UserAgentPreset& preset : UserAgentPresets()) {
+        if (LowerAsciiView(preset.id) == key) {
+            return &preset;
+        }
+        for (const std::string& alias : preset.aliases) {
+            if (LowerAsciiView(alias) == key) {
+                return &preset;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const UserAgentPreset* MatchUserAgentPresetByValue(std::string_view ua_value) {
+    const std::string trimmed = TrimAsciiView(ua_value);
+    if (trimmed.empty()) {
+        return nullptr;
+    }
+    if (const UserAgentPreset* by_id = FindUserAgentPreset(trimmed); by_id != nullptr) {
+        return by_id;
+    }
+    for (const UserAgentPreset& preset : UserAgentPresets()) {
+        if (preset.value == trimmed) {
+            return &preset;
+        }
+    }
+    return nullptr;
+}
+
+std::expected<void, std::string> ValidateUserAgentValue(std::string_view raw) {
+    for (const char ch : raw) {
+        const unsigned char uc = static_cast<unsigned char>(ch);
+        if ((uc < 0x20 && uc != '\t') || uc == 0x7F) {
+            return std::unexpected("user_agent 不能包含换行或控制字符");
+        }
+    }
+    return {};
+}
+
+bool IsClearUserAgentToken(std::string_view raw) {
+    const std::string lower = LowerAsciiView(TrimAsciiView(raw));
+    return lower.empty() || lower == "default" || lower == "off" || lower == "none" || lower == "clear";
+}
+
+std::string ResolveUserAgentValue(std::string_view raw) {
+    const std::string trimmed = TrimAsciiView(raw);
+    if (IsClearUserAgentToken(trimmed)) {
+        return std::string();
+    }
+    if (const UserAgentPreset* preset = FindUserAgentPreset(trimmed); preset != nullptr) {
+        return preset->value;
+    }
+    return trimmed;
 }
 
 std::expected<ProviderAuthMode, std::string> ParseProviderAuthMode(const std::string& raw) {
@@ -401,12 +503,14 @@ void ApplyProviderToRuntimeConfig(Config& config, const ProviderConfig& provider
     config.model = provider.model;
     config.context_window_tokens = provider.context_window_tokens;
     config.native_web_search = provider.native_web_search;
+    config.prompt_caching = provider.prompt_caching;
     config.stream_usage = provider.stream_usage;
     config.reasoning_replay = provider.reasoning_replay;
     config.reasoning_delta_field = provider.reasoning_delta_field;
     config.reasoning_replay_field = provider.reasoning_replay_field;
     config.extra_body = provider.extra_body;
     config.extra_headers = provider.extra_headers;
+    config.user_agent = provider.user_agent;
     config.provider_think_levels = provider.supported_think_levels;
     config.think_param = provider.think_param;
     config.think_passthrough = provider.think_passthrough;
@@ -431,6 +535,7 @@ std::string ProviderConnectionFingerprint(const ProviderConfig& provider) {
     fingerprint["model"] = provider.model;
     fingerprint["context_window_tokens"] = provider.context_window_tokens;
     fingerprint["native_web_search"] = provider.native_web_search;
+    fingerprint["prompt_caching"] = provider.prompt_caching;
     fingerprint["stream_usage"] = provider.stream_usage;
     fingerprint["stream_usage_declared"] = provider.stream_usage_declared;
     fingerprint["reasoning_replay"] = provider.reasoning_replay;
@@ -438,6 +543,7 @@ std::string ProviderConnectionFingerprint(const ProviderConfig& provider) {
     fingerprint["reasoning_replay_field"] = provider.reasoning_replay_field;
     fingerprint["extra_body"] = provider.extra_body;
     fingerprint["extra_headers"] = provider.extra_headers;
+    fingerprint["user_agent"] = provider.user_agent;
     fingerprint["supported_think_levels"] = provider.supported_think_levels;
     fingerprint["think_param"] = provider.think_param;
     fingerprint["think_passthrough"] = provider.think_passthrough;
@@ -505,8 +611,13 @@ bool ApplyConfiguredActiveProvider(ConfigResult& result) {
         result.config.extra_headers = provider->extra_headers;
         result.sources.extra_headers = source;
     }
+    if (!environment_unbound && !provider->user_agent.empty() && can_override(result.sources.user_agent)) {
+        result.config.user_agent = provider->user_agent;
+        result.sources.user_agent = source;
+    }
     if (!environment_unbound) {
         result.config.native_web_search = provider->native_web_search;
+        result.config.prompt_caching = provider->prompt_caching;
         result.config.stream_usage = provider->stream_usage;
         result.config.reasoning_replay = provider->reasoning_replay;
         result.config.reasoning_delta_field = provider->reasoning_delta_field;
@@ -523,6 +634,7 @@ bool ApplyConfiguredActiveProvider(ConfigResult& result) {
         // 这枚 ConfigResult 也可能被调用方重复套用。既已脱钩，旧 provider
         // 的镜像值须当场倒干净，不能仗着“启动时多半是默认值”碰运气。
         result.config.native_web_search = false;
+        result.config.prompt_caching = false;
         result.config.stream_usage = false;
         result.config.reasoning_replay.clear();
         result.config.reasoning_delta_field.clear();
@@ -541,6 +653,16 @@ bool SetProviderNativeWebSearch(std::vector<ProviderConfig>& providers, const st
     for (ProviderConfig& provider : providers) {
         if (provider.name == name) {
             provider.native_web_search = enabled;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SetProviderPromptCaching(std::vector<ProviderConfig>& providers, const std::string& name, bool enabled) {
+    for (ProviderConfig& provider : providers) {
+        if (provider.name == name) {
+            provider.prompt_caching = enabled;
             return true;
         }
     }
@@ -578,6 +700,20 @@ bool SetProviderExtraHeader(std::vector<ProviderConfig>& providers, const std::s
             } else {
                 provider.extra_headers[header_name] = value;
             }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SetProviderUserAgent(std::vector<ProviderConfig>& providers, const std::string& name,
+                          const std::string& user_agent) {
+    if (!ValidateUserAgentValue(user_agent).has_value()) {
+        return false;
+    }
+    for (ProviderConfig& provider : providers) {
+        if (provider.name == name) {
+            provider.user_agent = user_agent;
             return true;
         }
     }
@@ -1353,6 +1489,12 @@ std::expected<std::vector<ProviderConfig>, std::string> ParseProvidersConfig(
             }
             provider.native_web_search = item["native_web_search"].get<bool>();
         }
+        if (item.contains("prompt_caching")) {
+            if (!item["prompt_caching"].is_boolean()) {
+                return std::unexpected(prefix + " 里的 prompt_caching 字段必须是布尔值");
+            }
+            provider.prompt_caching = item["prompt_caching"].get<bool>();
+        }
         if (item.contains("stream_usage")) {
             if (!item["stream_usage"].is_boolean()) {
                 return std::unexpected(prefix + " 里的 stream_usage 字段必须是布尔值");
@@ -1453,6 +1595,15 @@ std::expected<std::vector<ProviderConfig>, std::string> ParseProvidersConfig(
                     return std::unexpected(prefix + " 里的 extra_headers." + it.key() + " 的值必须是字符串");
                 }
                 provider.extra_headers.emplace(it.key(), it.value().get<std::string>());
+            }
+        }
+        if (item.contains("user_agent")) {
+            if (!item["user_agent"].is_string()) {
+                return std::unexpected(prefix + " 里的 user_agent 字段必须是字符串");
+            }
+            provider.user_agent = item["user_agent"].get<std::string>();
+            if (const auto ua_valid = ValidateUserAgentValue(provider.user_agent); !ua_valid.has_value()) {
+                return std::unexpected(prefix + ": " + ua_valid.error());
             }
         }
 
@@ -2393,6 +2544,17 @@ std::expected<FileConfig, std::string> ParseFileConfigJson(const std::string& js
             return std::unexpected(extra_headers_result.error());
         }
         config.extra_headers = std::move(*extra_headers_result);
+    }
+    if (parsed.contains("user_agent")) {
+        if (!parsed["user_agent"].is_string()) {
+            return std::unexpected("配置文件 " + file_path_for_error + " 里的 user_agent 字段必须是字符串");
+        }
+        std::string ua = parsed["user_agent"].get<std::string>();
+        if (const auto ua_valid = ValidateUserAgentValue(ua); !ua_valid.has_value()) {
+            return std::unexpected("配置文件 " + file_path_for_error + " 里的 user_agent 字段不合法: " +
+                                   ua_valid.error());
+        }
+        config.user_agent = std::move(ua);
     }
     if (parsed.contains("providers")) {
         auto providers_result = ParseProvidersConfig(parsed["providers"], file_path_for_error);
@@ -3523,6 +3685,27 @@ std::expected<ConfigResult, std::string> MergeConfig(const LubancodeEnvValues& l
         result.sources.extra_headers = Source::GlobalConfigFile;
     }
 
+    // user_agent:LUBAN_USER_AGENT > LUBANCODE_USER_AGENT > 项目级 > 全局 > 默认空。
+    if (lubancode_env.luban_user_agent.has_value()) {
+        if (const auto ua_valid = ValidateUserAgentValue(*lubancode_env.luban_user_agent); !ua_valid.has_value()) {
+            return std::unexpected("环境变量 LUBAN_USER_AGENT: " + ua_valid.error());
+        }
+        result.config.user_agent = *lubancode_env.luban_user_agent;
+        result.sources.user_agent = Source::LubanEnv;
+    } else if (lubancode_env.user_agent.has_value()) {
+        if (const auto ua_valid = ValidateUserAgentValue(*lubancode_env.user_agent); !ua_valid.has_value()) {
+            return std::unexpected("环境变量 LUBANCODE_USER_AGENT: " + ua_valid.error());
+        }
+        result.config.user_agent = *lubancode_env.user_agent;
+        result.sources.user_agent = Source::LubancodeEnv;
+    } else if (const auto p = pick(&FileConfig::user_agent); p.value != nullptr) {
+        result.config.user_agent = *p.value;
+        result.sources.user_agent = p.source;
+    } else {
+        result.config.user_agent.clear();
+        result.sources.user_agent = Source::Default;
+    }
+
     if (project_file.has_value() && project_file->providers.has_value()) {
         result.config.providers = *project_file->providers;
         result.sources.providers = Source::ProjectConfigFile;
@@ -3669,6 +3852,9 @@ std::expected<std::string, std::string> SaveConfigFile(const Config& config) {
     }
     if (!config.language.empty()) {
         j["language"] = config.language;  // i18n:向导选过语言才写,空 = 跟系统,不落字段
+    }
+    if (!config.user_agent.empty()) {
+        j["user_agent"] = config.user_agent;
     }
 
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -3881,6 +4067,23 @@ std::expected<void, std::string> UpdateLanguageInConfigFile(const std::string& f
     return UpdateStringFieldInConfigFile(file_path, "language", language);
 }
 
+std::expected<void, std::string> UpdateUserAgentInConfigFile(const std::string& file_path,
+                                                             const std::string& user_agent) {
+    if (const auto ua_valid = ValidateUserAgentValue(user_agent); !ua_valid.has_value()) {
+        return std::unexpected(ua_valid.error());
+    }
+    auto root = ReadConfigObjectForUpdate(file_path);
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+    if (user_agent.empty()) {
+        root->erase("user_agent");
+    } else {
+        (*root)["user_agent"] = user_agent;
+    }
+    return WriteConfigObject(file_path, *root);
+}
+
 namespace {
 
 nlohmann::json ProvidersToJson(const std::vector<ProviderConfig>& providers) {
@@ -3915,6 +4118,9 @@ nlohmann::json ProvidersToJson(const std::vector<ProviderConfig>& providers) {
         // 回后不多出这个键。
         if (provider.native_web_search) {
             item["native_web_search"] = provider.native_web_search;
+        }
+        if (provider.prompt_caching) {
+            item["prompt_caching"] = provider.prompt_caching;
         }
         // stream_usage:declared 就落键——显式 false 是一份有效声明,写回不许
         // 降级成"未声明"(见 ProviderConfig::stream_usage_declared)。
@@ -3952,6 +4158,9 @@ nlohmann::json ProvidersToJson(const std::vector<ProviderConfig>& providers) {
         }
         if (!provider.extra_headers.empty()) {
             item["extra_headers"] = provider.extra_headers;
+        }
+        if (!provider.user_agent.empty()) {
+            item["user_agent"] = provider.user_agent;
         }
         out.push_back(std::move(item));
     }
@@ -4116,6 +4325,27 @@ std::expected<ProviderCommitReceipt, std::string> SetProviderNativeWebSearchInGl
     return UpdateProvidersInConfigFile(path, *providers);
 }
 
+std::expected<ProviderCommitReceipt, std::string> SetProviderPromptCachingInGlobalConfig(
+    const std::string& name, bool enabled) {
+    const auto config_path = GlobalConfigFilePath();
+    if (!config_path.has_value()) {
+        return std::unexpected("找不到用户主目录,也没设 LUBANCODE_HOME,没法更新 provider 配置");
+    }
+    const std::string path = *config_path;
+    auto root = ReadConfigObjectForUpdate(path);
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+    auto providers = ProvidersInConfigObject(*root, path);
+    if (!providers.has_value()) {
+        return std::unexpected(providers.error());
+    }
+    if (!SetProviderPromptCaching(*providers, name, enabled)) {
+        return std::unexpected("provider 不存在: " + name);
+    }
+    return UpdateProvidersInConfigFile(path, *providers);
+}
+
 std::expected<ProviderCommitReceipt, std::string> SetProviderExtraBodyInGlobalConfig(
     const std::string& name, const nlohmann::json& body) {
     const auto config_path = GlobalConfigFilePath();
@@ -4174,6 +4404,30 @@ std::expected<ProviderCommitReceipt, std::string> SetProviderExtraHeaderInGlobal
         return std::unexpected(providers.error());
     }
     if (!SetProviderExtraHeader(*providers, name, header_name, value)) {
+        return std::unexpected("provider 不存在: " + name);
+    }
+    return UpdateProvidersInConfigFile(path, *providers);
+}
+
+std::expected<ProviderCommitReceipt, std::string> SetProviderUserAgentInGlobalConfig(
+    const std::string& name, const std::string& user_agent) {
+    if (const auto ua_valid = ValidateUserAgentValue(user_agent); !ua_valid.has_value()) {
+        return std::unexpected(ua_valid.error());
+    }
+    const auto config_path = GlobalConfigFilePath();
+    if (!config_path.has_value()) {
+        return std::unexpected("找不到用户主目录,也没设 LUBANCODE_HOME,没法更新 provider 配置");
+    }
+    const std::string path = *config_path;
+    auto root = ReadConfigObjectForUpdate(path);
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+    auto providers = ProvidersInConfigObject(*root, path);
+    if (!providers.has_value()) {
+        return std::unexpected(providers.error());
+    }
+    if (!SetProviderUserAgent(*providers, name, user_agent)) {
         return std::unexpected("provider 不存在: " + name);
     }
     return UpdateProvidersInConfigFile(path, *providers);
@@ -4278,10 +4532,12 @@ std::expected<ConfigResult, std::string> LoadFromEnv() {
     lubancode_env.luban_base_url = GetEnv("LUBAN_BASE_URL");
     lubancode_env.luban_api_key = GetEnv("LUBAN_API_KEY");
     lubancode_env.luban_model = GetEnv("LUBAN_MODEL");
+    lubancode_env.luban_user_agent = GetEnv("LUBAN_USER_AGENT");
     lubancode_env.wire = GetEnv("LUBANCODE_WIRE");
     lubancode_env.base_url = GetEnv("LUBANCODE_BASE_URL");
     lubancode_env.api_key = GetEnv("LUBANCODE_API_KEY");
     lubancode_env.model = GetEnv("LUBANCODE_MODEL");
+    lubancode_env.user_agent = GetEnv("LUBANCODE_USER_AGENT");
     lubancode_env.theme = GetEnv("LUBANCODE_THEME");
     lubancode_env.language = GetEnv("LUBANCODE_LANG");
     lubancode_env.system_prompt_file = GetEnv("LUBANCODE_SYSTEM_PROMPT_FILE");

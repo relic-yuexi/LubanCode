@@ -83,7 +83,7 @@
 
 `settings.local.json`、会话“总是允许”和确认档可改变实际确认行为。详见[配置手册](configuration.md#七settingslocaljson项目级本地权限)。
 
-后台代理的写操作须预放行：后台子代理没有可弹确认的终端，`needs_confirm` 的工具（`write_file`、`edit_file`、`run_command` 等）一律当场拒绝——主会话导航坞会立刻弹一条 toast 并在 transcript 记事件（含 `/permissions` 预放行的出路），但重试仍会被拒。要让后台代理干活，先在 `/permissions`（写进 `settings.local.json` 的 allow）预放行对应工具，或让它前台跑。
+后台子代理的权限继承与无终端边界：后台子代理在派出时刻继承父会话的自动放行档位（如 `accept_edits`、`auto`、`yolo` 或 `--yes`）与预放行规则（若自定义 Agent 声明了更严的 `permissions.mode`，按能力集合求交收窄），已被有效档位或规则自动放行的工具（如 `yolo` 或 `accept_edits` 下的 `write_file`、`edit_file`）可直接执行。由于后台子代理没有可弹交互确认的终端，仍需用户临时拍板的 `needs_confirm` 操作（如 `default` 模式下未预放行的写文件或命令）会被当场拒绝，主会话导航坞会推送一条通知并在 transcript 记录事件。若要在后台执行此类操作，可切换主会话审批档位、在 `/permissions`（写入 `settings.local.json` 的 allow）预放行对应工具，或改用前台模式运行。
 
 ## 文件工具
 

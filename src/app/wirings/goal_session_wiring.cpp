@@ -764,6 +764,7 @@ bool GoalSessionWiring::CloseV3IterationFromTurn(const std::string& goal_id,
         evaluation_backend = routed.backend;
         flow_options.model = routed.route.model;
         flow_options.reasoning_effort = routed.route.effort;
+        flow_options.reasoning = routed.reasoning;
         if (!routed.route.provider.empty()) flow_options.provider = routed.route.provider;
         if (host_.config != nullptr && flow_options.provider != host_.evaluation_provider) {
             if (const auto* provider = lubancode::config::FindProvider(
@@ -1041,6 +1042,7 @@ void GoalSessionWiring::CloseIteration(const std::string& turn_id, bool turn_fai
         if (!routed_info.model.empty()) {
             evaluator_options.model = routed_info.model;
             evaluator_options.reasoning_effort = routed_info.effort;
+            evaluator_options.reasoning = host_.model_router->ResolveRouteReasoning(routed_info);
         }
     }
     const auto evaluation =

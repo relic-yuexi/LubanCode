@@ -11,6 +11,8 @@
 #include <functional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -41,6 +43,16 @@ struct ToolConfirmRequest {
 // 管道模式内部自己短路,输出照旧是稳定纯文本。
 void ShowAutomaticToolDiff(ToolDisplay& display, const std::string& tool_use_id, const std::string& name,
                            const nlohmann::json& input);
+
+// 生成确认框的参数详情行(纯函数,零终端 IO):
+//   - console_width > 0 且非 plain 主题时:整框左缩进两列(与上方 "  ⎿ 待确认"、
+//     下方菜单项左列对齐),框宽上限留足右侧安全列防止触碰终端末列硬折行,长命令/
+//     多行参数在框内按词/路径边界软折行并保持左右竖线闭合;
+//   - console_width <= 0(管道/非控制台)或 plain 主题下退回无缩进纯文本。
+// effective_shell_override 仅供单测显式注入宿主默认 shell,生产留空即按本机平台取。
+std::vector<std::string> FormatToolConfirmDetails(const std::string& name, const nlohmann::json& input,
+                                                  const Theme& theme, int console_width = 0,
+                                                  std::string_view effective_shell_override = {});
 
 // 真要问用户(判断半边已裁定要问,钩子也没替用户表态):铺参数详情或
 // 留存 diff、起三档菜单(真控制台)或 [y/a/N] 读一行(管道)、答完收画面。

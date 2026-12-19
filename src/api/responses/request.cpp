@@ -1,5 +1,6 @@
 #include "api/responses/request.hpp"
 
+#include <algorithm>
 #include <type_traits>
 #include <variant>
 
@@ -119,7 +120,7 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
     body["store"] = false;  // 无状态:历史全靠自己带,跟 Anthropic 后端行为一致
     // store:false 的 reasoning 只有带上加密内容才回传得回去(Codex 同款)。
     // 仅在会回传思考时索取;extra_body 里写了 include 则整个以用户为准。
-    if (!request.reasoning_effort.empty() && ShouldReplayThinking(request)) {
+    if (!request.disable_thinking && !request.reasoning_effort.empty() && ShouldReplayThinking(request)) {
         body["include"] = json::array({"reasoning.encrypted_content"});
     }
     // 会话级缓存分组键:兼容中转常拿它派生上游会话身份(session_id /
@@ -162,7 +163,7 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
     //     有 effort 档可落:落顶层布尔(旧开关路径)。
     //   - 没方言:legacy(实测 MiniMax-M3 responses 端点四档全透传,
     //     HTTP 200、reasoning_tokens 随档位递增,不做档位限制/回退)。
-    if (!request.reasoning_effort.empty()) {
+    if (!request.disable_thinking && !request.reasoning_effort.empty()) {
         const auto& dialect = request.reasoning.dialect;
         const bool off = ReasoningEffortIsOff(request.reasoning_effort, request.reasoning);
         const bool effort_ok = request.reasoning.empty() || request.reasoning.supports_effort;
@@ -337,6 +338,23 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
     // api::MergeExtraBody,provider 级先、variant 级后)。
     MergeExtraBody(body, extra_body);
     MergeExtraBody(body, request.extra_body);
+    if (request.disable_thinking) {
+        body.erase("reasoning");
+        body.erase("thinking");
+        body.erase("enable_thinking");
+        if (body.contains("include") && body["include"].is_array()) {
+            auto& inc = body["include"];
+            inc.erase(std::remove_if(inc.begin(), inc.end(),
+                                     [](const json& item) {
+                                         return item.is_string() &&
+                                                item.get<std::string>() == "reasoning.encrypted_content";
+                                     }),
+                      inc.end());
+            if (inc.empty()) {
+                body.erase("include");
+            }
+        }
+    }
     // FD-02:extra_body 覆盖了消息容器(input)= 拍平对照不可得:出门的
     // 数组已换,映射不能还指替换前那套下标,也不能对着用户数组补造
     // 映射。置空 container 作不可得标记(Backend::PrepareWireRequest 侧

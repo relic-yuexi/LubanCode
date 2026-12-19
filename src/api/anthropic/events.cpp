@@ -15,6 +15,42 @@ namespace {
 
 using nlohmann::json;
 
+// 读可选字符串字段:缺席或显式 null 回 fallback;在场且非字符串(数字/数组/对象)
+// 仍由 get<std::string>() 抛 type_error,维持"字段类型错按坏帧跳过"合同。
+std::string NullableStringOr(const json& obj, const char* key, std::string_view fallback = {}) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->is_null()) {
+        return std::string(fallback);
+    }
+    return it->get<std::string>();
+}
+
+// 从 usage 对象读一枚整数字段(缓存用量按 Wire 归一单 C4 的判型规矩):
+//   缺席     -> nullopt,不置 seen——"没报"与"报零"从这里分家;
+//   在场合法 -> 取值并置 seen(显式零一样置);
+//   在场类型错/负数 -> 记人话进 anomaly(矛盾点名,不吞帧不崩),值不取
+//   (消费端见 seen=true 而 anomaly 非空便知"报了但读不出/自相矛盾")。
+// const json 只走 find/contains,绝不用 operator[] 查不存在键(那是 UB)。
+std::optional<std::int64_t> ReadUsageInt(const json& usage, const char* key, bool* seen,
+                                         std::string* anomaly) {
+    const auto it = usage.find(key);
+    if (it == usage.end()) {
+        return std::nullopt;
+    }
+    *seen = true;
+    if (!it->is_number_integer()) {
+        if (anomaly != nullptr && anomaly->empty()) {
+            *anomaly = std::string("usage.") + key + " 类型不是整数";
+        }
+        return std::nullopt;
+    }
+    const std::int64_t value = it->get<std::int64_t>();
+    if (value < 0 && anomaly != nullptr && anomaly->empty()) {
+        *anomaly = std::string("usage.") + key + " 为负(" + std::to_string(value) + ")";
+    }
+    return value;
+}
+
 std::optional<StreamEvent> HandleMessageStart(const json& data) {
     MessageStart event;
     if (auto it = data.find("message"); it != data.end() && it->is_object()) {
@@ -78,11 +114,20 @@ std::optional<StreamEvent> HandleContentBlockStart(const json& data, bool parse_
     }
     ToolUseStart event;
     event.index = data.value("index", 0);
-    event.id = it->value("id", "");
-    event.name = it->value("name", "");
-    // PTC 的调用方标识(§7.2 "对应 id / caller / error"):wire 给了就带上,
-    // 没给是空串——绝大多数请求都没有。
-    event.caller = it->value("caller", "");
+    event.id = NullableStringOr(*it, "id");
+    event.name = NullableStringOr(*it, "name");
+    // PTC 的调用方标识(§7.2):官方 Messages 流式响应在普通直呼上也会返回
+    // 对象 {"type":"direct"}(沙箱调用为 {"type":"code_execution_*","tool_id":...},
+    // 部分兼容端为 null 或缺席)。不能用 it->value("caller", ""),否则遇到对象/null
+    // 会抛 json::type_error 导致整帧 content_block_start 被当坏帧静默吞掉。
+    if (const auto caller_it = it->find("caller"); caller_it != it->end() && !caller_it->is_null()) {
+        if (!caller_it->is_object() && !caller_it->is_string()) {
+            (void)caller_it->get<std::string>();  // 非法类型按坏帧跳过
+        }
+        if (HasReplayableToolCaller(*caller_it)) {
+            event.caller = *caller_it;
+        }
+    }
     return event;
 }
 
@@ -131,7 +176,7 @@ std::optional<StreamEvent> HandleMessageDelta(const json& data) {
     // 合并(开头快照 + 后续覆盖)是有状态 EventParser::Consume 的活。
     MessageDone event;
     if (auto it = data.find("delta"); it != data.end() && it->is_object()) {
-        event.stop_reason = it->value("stop_reason", "");
+        event.stop_reason = NullableStringOr(*it, "stop_reason");
     }
     if (const auto* usage=usage_wire::Find(data,{"usage"});usage && usage->is_object()) {
         auto snapshot=usage_wire::Anthropic(*usage);
@@ -145,8 +190,11 @@ std::optional<StreamEvent> HandleMessageDelta(const json& data) {
 std::optional<StreamEvent> HandleError(const json& data) {
     StreamError event;
     if (auto it = data.find("error"); it != data.end() && it->is_object()) {
-        event.message = it->value("message", "未知错误");
-        event.code = it->value("code", it->value("type", std::string()));
+        event.message = NullableStringOr(*it, "message", "未知错误");
+        event.code = NullableStringOr(*it, "code");
+        if (event.code.empty()) {
+            event.code = NullableStringOr(*it, "type");
+        }
     } else {
         event.message = "未知错误";
     }

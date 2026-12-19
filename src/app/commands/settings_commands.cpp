@@ -21,6 +21,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "api/models.hpp"
@@ -187,6 +188,13 @@ lubancode::cli::WizardIO MakeInteractiveWizardIO(const lubancode::cli::Theme& th
     io.read_line = []() -> std::optional<std::string> { return lubancode::cli::ReadLine(""); };
     io.fetch_models = [](lubancode::config::Wire wire, const std::string& base_url, const std::string& api_key) {
         return lubancode::api::ListModels(wire, base_url, api_key);
+    };
+    io.fetch_models_with_headers = [](lubancode::config::Wire wire, const std::string& base_url,
+                                      const std::string& api_key,
+                                      const std::map<std::string, std::string>& extra_headers) {
+        return lubancode::api::ListModels(wire, base_url, api_key,
+                                          lubancode::config::kDefaultConnectTimeoutMs,
+                                          lubancode::config::kDefaultRequestTimeoutSecs, extra_headers);
     };
     io.interactive = lubancode::platform::StdinIsInteractive() &&
                      lubancode::platform::ProbeStdoutConsole().is_console;
@@ -982,6 +990,9 @@ void PrintProviderList(const std::vector<lubancode::config::ProviderConfig>& pro
         if (provider.native_web_search) {
             extra += tr("cmd.provider.extra_web_search");
         }
+        if (provider.prompt_caching) {
+            extra += tr("cmd.provider.extra_prompt_caching");
+        }
         // extra_body/extra_headers 只提示"配了几键",绝不把 JSON 原文糊到
         // 屏幕上——那玩意可能一大坨,也可能藏着不方便随手示人的字段值。
         if (!provider.extra_body.empty()) {
@@ -989,6 +1000,11 @@ void PrintProviderList(const std::vector<lubancode::config::ProviderConfig>& pro
         }
         if (!provider.extra_headers.empty()) {
             extra += trf("cmd.provider.extra_headers_hint", provider.extra_headers.size());
+        }
+        if (!provider.user_agent.empty()) {
+            const auto* preset = lubancode::config::MatchUserAgentPresetByValue(provider.user_agent);
+            extra += trf("cmd.provider.extra_user_agent",
+                         preset != nullptr ? preset->id : provider.user_agent);
         }
         TermOut() << trf("cmd.provider.line", provider.name, lubancode::config::ProviderWireName(provider.wire),
                           provider.base_url, model, provider.context_window_tokens, auth_display, extra, current)
@@ -1406,6 +1422,13 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                 }
                 window = *parsed_window;
             }
+            if (!command.user_agent.empty()) {
+                const auto ua_valid = lubancode::config::ValidateUserAgentValue(command.user_agent);
+                if (!ua_valid.has_value()) {
+                    TermOut() << trf("cmd.provider.add_failed", ua_valid.error()) << "\n";
+                    return;
+                }
+            }
             lubancode::config::ProviderConfig provider{
                 .name = command.name,
                 .base_url = command.base_url,
@@ -1415,6 +1438,7 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                 .model = command.model,
                 .model_reasoning_effort = command.effort,
                 .context_window_tokens = window,
+                .user_agent = lubancode::config::ResolveUserAgentValue(command.user_agent),
             };
             const auto valid = lubancode::config::ValidateProviderConfig(provider);
             if (!valid.has_value()) {
@@ -1625,6 +1649,34 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                 }
                 return;
             }
+            if (command.field == "prompt_caching") {
+                const auto enabled = lubancode::config::ParseBoolToggle(command.value);
+                if (!enabled.has_value()) {
+                    TermOut() << trf("cmd.provider.set_failed", enabled.error()) << "\n";
+                    return;
+                }
+                if (lubancode::config::FindProvider(config.providers, command.name) == nullptr) {
+                    TermOut() << trf("cmd.provider.not_found", command.name) << "\n";
+                    return;
+                }
+                const auto saved =
+                    lubancode::config::SetProviderPromptCachingInGlobalConfig(command.name, *enabled);
+                if (!PublishCommittedProviderConfig(
+                        saved,
+                        [&] { lubancode::config::SetProviderPromptCaching(config.providers, command.name, *enabled); })) {
+                    TermOut() << trf("cmd.provider.set_failed", saved.error()) << "\n";
+                    return;
+                }
+                TermOut() << trf("cmd.provider.set_ok", command.name, command.field, *enabled ? "on" : "off",
+                                 saved->path)
+                          << "\n";
+                if (active_provider == command.name) {
+                    config.prompt_caching = *enabled;
+                    real_backend.Rebuild(config);
+                    TermOut() << trf("cmd.provider.set_active_applied", command.name) << "\n";
+                }
+                return;
+            }
             if (command.field == "extra_body") {
                 // command.value 是原始文本;空串或者 "{}" 都当"清空"处理——
                 // 跟 native_web_search 不一样,这里没有"合不合法的值"这一说,
@@ -1701,6 +1753,36 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                     } else {
                         config.extra_headers[command.header_name] = command.value;
                     }
+                    real_backend.Rebuild(config);
+                    TermOut() << trf("cmd.provider.set_active_applied", command.name) << "\n";
+                }
+                return;
+            }
+            if (command.field == "user_agent") {
+                const auto ua_valid = lubancode::config::ValidateUserAgentValue(command.value);
+                if (!ua_valid.has_value()) {
+                    TermOut() << trf("cmd.provider.set_failed", ua_valid.error()) << "\n";
+                    return;
+                }
+                if (lubancode::config::FindProvider(config.providers, command.name) == nullptr) {
+                    TermOut() << trf("cmd.provider.not_found", command.name) << "\n";
+                    return;
+                }
+                const std::string resolved_ua = lubancode::config::ResolveUserAgentValue(command.value);
+                const auto saved =
+                    lubancode::config::SetProviderUserAgentInGlobalConfig(command.name, resolved_ua);
+                if (!PublishCommittedProviderConfig(saved, [&] {
+                        lubancode::config::SetProviderUserAgent(config.providers, command.name, resolved_ua);
+                    })) {
+                    TermOut() << trf("cmd.provider.set_failed", saved.error()) << "\n";
+                    return;
+                }
+                TermOut() << trf("cmd.provider.set_ok", command.name, command.field,
+                                 resolved_ua.empty() ? tr("provider_wizard.user_agent.unset") : resolved_ua,
+                                 saved->path)
+                          << "\n";
+                if (active_provider == command.name) {
+                    config.user_agent = resolved_ua;
                     real_backend.Rebuild(config);
                     TermOut() << trf("cmd.provider.set_active_applied", command.name) << "\n";
                 }
@@ -1976,6 +2058,191 @@ void HandleLanguageCommand(const std::string& args, std::optional<std::string>& 
     }
 }
 
+namespace {
+
+std::string FormatUserAgentSummary(std::string_view raw) {
+    const std::string effective = lubancode::config::ResolveUserAgentValue(raw);
+    if (effective.empty()) {
+        return std::string();
+    }
+    if (const auto* preset = lubancode::config::MatchUserAgentPresetByValue(effective); preset != nullptr) {
+        return preset->name + " (" + preset->value + ")";
+    }
+    return effective;
+}
+
+void PrintUserAgentStatusAndPresets(const lubancode::config::ConfigResult& config_result) {
+    const std::string summary = FormatUserAgentSummary(config_result.config.user_agent);
+    if (summary.empty()) {
+        TermOut() << tr("cmd.ua.current_default") << "\n";
+    } else {
+        TermOut() << trf("cmd.ua.current_value", summary) << "  ["
+                  << lubancode::config::ToString(config_result.sources.user_agent) << "]\n";
+    }
+    TermOut() << tr("cmd.ua.presets_header") << "\n";
+    for (const auto& preset : lubancode::config::UserAgentPresets()) {
+        std::string aliases;
+        for (std::size_t i = 0; i < preset.aliases.size(); ++i) {
+            aliases += (i == 0 ? " (" : ", ") + preset.aliases[i];
+        }
+        if (!aliases.empty()) {
+            aliases += ")";
+        }
+        TermOut() << "  - " << preset.id << aliases << " : " << preset.name << " -> " << preset.value << "\n";
+    }
+}
+
+}  // namespace
+
+void HandleUserAgentCommand(const std::string& raw_args, lubancode::config::ConfigResult& config_result,
+                            std::string& active_provider, RebuildableBackend& real_backend,
+                            std::optional<std::string>& config_file_path,
+                            const lubancode::cli::Theme& theme) {
+    auto& config = config_result.config;
+    const auto apply_and_persist = [&](const std::string& resolved_ua) {
+        if (!active_provider.empty() &&
+            lubancode::config::FindProvider(config.providers, active_provider) != nullptr) {
+            const auto saved =
+                lubancode::config::SetProviderUserAgentInGlobalConfig(active_provider, resolved_ua);
+            if (!PublishCommittedProviderConfig(saved, [&] {
+                    lubancode::config::SetProviderUserAgent(config.providers, active_provider, resolved_ua);
+                })) {
+                TermOut() << trf("cmd.ua.invalid", saved.error()) << "\n";
+                return;
+            }
+            config.user_agent = resolved_ua;
+            config_result.sources.user_agent = lubancode::config::Source::GlobalConfigFile;
+            real_backend.Rebuild(config);
+            if (resolved_ua.empty()) {
+                TermOut() << trf("cmd.ua.cleared_provider", active_provider, saved->path) << "\n";
+            } else {
+                TermOut() << trf("cmd.ua.saved_provider", active_provider,
+                                 FormatUserAgentSummary(resolved_ua), saved->path)
+                          << "\n";
+            }
+            return;
+        }
+
+        const std::string target_path =
+            config_file_path.has_value()
+                ? *config_file_path
+                : lubancode::config::GlobalConfigFilePath().value_or(std::string());
+        if (!target_path.empty()) {
+            const auto written = lubancode::config::UpdateUserAgentInConfigFile(target_path, resolved_ua);
+            if (!written.has_value()) {
+                TermOut() << trf("cmd.ua.invalid", written.error()) << "\n";
+                return;
+            }
+            config_file_path = target_path;
+            config.user_agent = resolved_ua;
+            config_result.sources.user_agent =
+                (config_result.project_config_file_path.has_value() &&
+                 *config_result.project_config_file_path == target_path)
+                    ? lubancode::config::Source::ProjectConfigFile
+                    : lubancode::config::Source::GlobalConfigFile;
+            real_backend.Rebuild(config);
+            if (resolved_ua.empty()) {
+                TermOut() << trf("cmd.ua.cleared_config", target_path) << "\n";
+            } else {
+                TermOut() << trf("cmd.ua.saved_config", FormatUserAgentSummary(resolved_ua), target_path) << "\n";
+            }
+            return;
+        }
+
+        config.user_agent = resolved_ua;
+        real_backend.Rebuild(config);
+        if (resolved_ua.empty()) {
+            TermOut() << tr("cmd.ua.cleared_session_only") << "\n";
+        } else {
+            TermOut() << trf("cmd.ua.session_only", FormatUserAgentSummary(resolved_ua)) << "\n";
+        }
+    };
+
+    const std::string trimmed = TrimAscii(raw_args);
+    std::string lower = trimmed;
+    for (char& ch : lower) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+
+    if (trimmed.empty()) {
+        const bool interactive_menu = lubancode::platform::StdinIsInteractive() &&
+                                      lubancode::platform::ProbeStdoutConsole().is_console;
+        if (!interactive_menu) {
+            PrintUserAgentStatusAndPresets(config_result);
+            return;
+        }
+        const std::string summary = FormatUserAgentSummary(config.user_agent);
+        TermOut() << (summary.empty() ? tr("cmd.ua.current_default")
+                                      : trf("cmd.ua.current_value", summary))
+                  << "\n";
+        const auto& presets = lubancode::config::UserAgentPresets();
+        std::vector<lubancode::cli::ChoiceMenuItem> items;
+        items.reserve(presets.size() + 2);
+        items.push_back({tr("provider_wizard.user_agent.opt_default"),
+                         tr("provider_wizard.user_agent.desc_default")});
+        for (const auto& preset : presets) {
+            items.push_back({preset.name, preset.value});
+        }
+        items.push_back({tr("provider_wizard.user_agent.opt_custom"),
+                         tr("provider_wizard.user_agent.desc_custom")});
+
+        std::size_t default_idx = 0;
+        const std::string effective = lubancode::config::ResolveUserAgentValue(config.user_agent);
+        if (!effective.empty()) {
+            default_idx = items.size() - 1;
+            if (const auto* matched = lubancode::config::MatchUserAgentPresetByValue(effective);
+                matched != nullptr) {
+                for (std::size_t i = 0; i < presets.size(); ++i) {
+                    if (presets[i].id == matched->id) {
+                        default_idx = i + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        lubancode::cli::ChoiceMenuOptions opts;
+        opts.hint = tr("cmd.ua.menu_hint");
+        opts.initial_cursor = default_idx;
+        const auto selected = lubancode::cli::ReadChoiceMenu(items, opts, theme);
+        if (!selected.has_value() || selected->selected_indices.empty()) {
+            TermOut() << tr("cmd.ua.cancelled") << "\n";
+            return;
+        }
+        const std::size_t pick = selected->selected_indices.front();
+        if (pick == 0) {
+            apply_and_persist(std::string());
+            return;
+        }
+        if (pick <= presets.size()) {
+            apply_and_persist(presets[pick - 1].value);
+            return;
+        }
+        const std::optional<std::string> line =
+            lubancode::cli::ReadLine(tr("cmd.ua.custom_prompt"), theme, /*esc_rejects=*/true);
+        if (!line.has_value() || TrimAscii(*line).empty()) {
+            TermOut() << tr("cmd.ua.cancelled") << "\n";
+            return;
+        }
+        if (const auto valid = lubancode::config::ValidateUserAgentValue(*line); !valid.has_value()) {
+            TermOut() << trf("cmd.ua.invalid", valid.error()) << "\n";
+            return;
+        }
+        apply_and_persist(lubancode::config::ResolveUserAgentValue(*line));
+        return;
+    }
+
+    if (lower == "list") {
+        PrintUserAgentStatusAndPresets(config_result);
+        return;
+    }
+
+    if (const auto valid = lubancode::config::ValidateUserAgentValue(trimmed); !valid.has_value()) {
+        TermOut() << trf("cmd.ua.invalid", valid.error()) << "\n";
+        return;
+    }
+    apply_and_persist(lubancode::config::ResolveUserAgentValue(trimmed));
+}
+
 // --config、/config 共用:打印最终生效的配置和每个字段的来源。session_model
 // 有值时(/config 场景)额外打一行"本会话实际在用的 model"——/model 切换
 // 只影响会话内存,不一定跟 config.model(四级合并出来的那份)一致。
@@ -2044,6 +2311,12 @@ void PrintConfigDiagnostics(const lubancode::config::ConfigResult& result,
     TermOut() << "  active_provider    = "
               << (config.active_provider.empty() ? tr("config.not_set") : config.active_provider) << "  ["
               << lubancode::config::ToString(sources.active_provider) << "]\n";
+    {
+        const std::string ua_display = FormatUserAgentSummary(config.user_agent);
+        TermOut() << "  user_agent         = "
+                  << (ua_display.empty() ? tr("provider_wizard.user_agent.unset") : ua_display) << "  ["
+                  << lubancode::config::ToString(sources.user_agent) << "]\n";
+    }
     if (lubancode::config::EnvironmentOverridesActiveProvider(config, sources, config.active_provider)) {
         TermOut() << "  provider_binding   = env override / unbound\n";
     }
@@ -2505,6 +2778,13 @@ CommandFlow HandleSlashProvider(const SettingsCommandContext& ctx, const lubanco
     return CommandFlow::Continue;
 }
 
+CommandFlow HandleSlashUserAgent(const SettingsCommandContext& ctx,
+                                 const lubancode::cli::ParsedSlashCommand& parsed) {
+    HandleUserAgentCommand(parsed.args, *ctx.config_result, *ctx.active_provider, *ctx.real_backend,
+                           *ctx.config_file_path, *ctx.theme);
+    return CommandFlow::Continue;
+}
+
 CommandFlow HandleSlashConfig(const SettingsCommandContext& ctx, const lubancode::cli::ParsedSlashCommand& parsed) {
     (void)parsed;
     PrintConfigDiagnostics(*ctx.config_result, *ctx.current_model, ctx.model_catalog, ctx.settings_local);
@@ -2605,10 +2885,17 @@ CommandFlow HandleSlashThink(const SettingsCommandContext& ctx, const lubancode:
         const config::ProviderPreset* preset = catalog.FindProvider(*ctx.active_provider);
         const config::ProviderCatalogModel* model =
             preset != nullptr ? preset->FindModel(*ctx.current_model) : nullptr;
-        if (model != nullptr && !model->reasoning.dialect.empty()) {
+        const lubancode::api::ReasoningConfig effective_reasoning =
+            model != nullptr
+                ? lubancode::config::AdaptReasoningForWire(model->reasoning, ctx.config->wire)
+                : (entry != nullptr
+                       ? lubancode::config::AdaptReasoningForWire(entry->reasoning, ctx.config->wire)
+                       : lubancode::api::ReasoningConfig{});
+        const bool dialect_verified = model != nullptr && effective_reasoning.dialect.verified;
+        if (!effective_reasoning.dialect.empty()) {
             TermOut() << "落线形状: "
-                      << lubancode::config::DescribeReasoningDialect(model->reasoning.dialect)
-                      << (model->reasoning.dialect.verified ? "  [已验证]" : "  [未验证]")
+                      << lubancode::config::DescribeReasoningDialect(effective_reasoning.dialect)
+                      << (dialect_verified ? "  [已验证]" : "  [未验证]")
                       << "\n";
         } else {
             TermOut() << "落线形状: 目录未声明方言,走兼容形状(未验证)。\n";
@@ -2628,19 +2915,22 @@ CommandFlow HandleSlashThink(const SettingsCommandContext& ctx, const lubancode:
         };
         const bool replay_enabled =
             *ctx.current_think_history != lubancode::api::ReasoningHistoryMode::Disabled &&
-            !lubancode::api::ReasoningEffortIsOff(*ctx.current_think,
-                entry != nullptr ? entry->reasoning : lubancode::api::ReasoningConfig{});
-        const std::string field = model != nullptr && !model->reasoning.dialect.replay_field.empty()
-                                      ? model->reasoning.dialect.replay_field
-                                      : ctx.config->reasoning_replay_field;
+            !lubancode::api::ReasoningEffortIsOff(*ctx.current_think, effective_reasoning);
+        std::string field = !effective_reasoning.dialect.replay_field.empty()
+                                ? effective_reasoning.dialect.replay_field
+                                : ctx.config->reasoning_replay_field;
+        if (field.empty() && ctx.config->wire == lubancode::config::Wire::Anthropic) {
+            field = "thinking";
+        } else if (field.empty() && ctx.config->wire == lubancode::config::Wire::GoogleGenerateContent) {
+            field = "thought";
+        }
         TermOut() << replay_line(replay_enabled ? "always" : "off", field, "用户开关") << "\n";
         // P1:跨轮保留选择一行(验收:本轮开关/effort/replay/history mode
         // 分别可见)。模型能力行顺带说明这个选择在这个模型上是什么身份。
-        const lubancode::api::ReasoningConfig empty_reasoning;
         TermOut() << "历史保留: "
                   << ThinkHistoryModeName(*ctx.current_think_history)
                   << "\n";
-        TermOut() << ThinkHistorySupportLine(entry != nullptr ? entry->reasoning : empty_reasoning) << "\n";
+        TermOut() << ThinkHistorySupportLine(effective_reasoning) << "\n";
     }
     // 五层后端退役(批四):effort 的即时生效改走皮上的 request 档案,
     // 下一份请求带上新档位。

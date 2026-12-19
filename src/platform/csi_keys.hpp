@@ -56,8 +56,9 @@ inline KeyInput MapCsiToKey(const std::string& params, char final_byte) {
             break;
         case '~':
             // VT 风格:1~/7~ = Home,4~/8~ = End,3~ = Delete,5~/6~ =
-            // PageUp/PageDown;200~ 是 bracketed paste 的开头,由 IO 层
-            // 先拦,这里不认。
+            // PageUp/PageDown;xterm modifyOtherKeys:27;2;13~ = Shift+Enter,
+            // 27;3;13~ = Alt/Option+Enter,27;4;13~ = Shift+Alt+Enter;
+            // 200~ 是 bracketed paste 的开头,由 IO 层先拦,这里不认。
             if (params == "1" || params == "7") {
                 out.kind = KeyInput::Kind::Home;
             } else if (params == "4" || params == "8") {
@@ -68,6 +69,18 @@ inline KeyInput MapCsiToKey(const std::string& params, char final_byte) {
                 out.kind = KeyInput::Kind::PageUp;
             } else if (params == "6") {
                 out.kind = KeyInput::Kind::PageDown;
+            } else if (params == "27;2;13" || params == "27;3;13" || params == "27;4;13") {
+                out.kind = KeyInput::Kind::NewLine;
+            }
+            break;
+        case 'u':
+            // Kitty 键盘协议 / CSI u(iTerm2、Ghostty、Kitty、WezTerm、VS Code
+            // 终端在扩展模式下发这个):13;2u = Shift+Enter,13;3u = Alt/Option+Enter,
+            // 13;4u = Shift+Alt+Enter;裸 13u = Enter。
+            if (params == "13;2" || params == "13;3" || params == "13;4") {
+                out.kind = KeyInput::Kind::NewLine;
+            } else if (params == "13") {
+                out.kind = KeyInput::Kind::Enter;
             }
             break;
         default:

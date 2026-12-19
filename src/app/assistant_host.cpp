@@ -491,13 +491,20 @@ nlohmann::json BuildConfigStatus(const config::ConfigResult& config_result) {
                                    : std::string("LUBAN_API_KEY"));
     }
     const bool key_configured = !config.auth_token.empty();
+    nlohmann::json presets = nlohmann::json::array();
+    for (const auto& preset : config::UserAgentPresets()) {
+        presets.push_back(
+            nlohmann::json{{"id", preset.id}, {"name", preset.name}, {"value", preset.value}});
+    }
     return nlohmann::json{{"configured", configured},
                           {"provider", config.active_provider},
                           {"model", config.model},
                           {"wire", config::ProviderWireName(config.wire)},
                           {"baseUrl", config.base_url},
                           {"apiKeyConfigured", key_configured},
-                          {"apiKeySource", key_source}};
+                          {"apiKeySource", key_source},
+                          {"userAgent", config::ResolveUserAgentValue(config.user_agent)},
+                          {"userAgentPresets", std::move(presets)}};
 }
 
 void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
@@ -563,11 +570,15 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                 }
                 return std::string();
             };
-            config::ProviderConfig provider;
-            provider.name = read_string("name");
-            if (provider.name.empty()) {
-                provider.name = "assistant";
+            const config::ConfigResult snapshot = config_state->Snapshot();
+            std::string target_name = read_string("name");
+            if (target_name.empty()) {
+                target_name = "assistant";
             }
+            const config::ProviderConfig* existing =
+                config::FindProvider(snapshot.config.providers, target_name);
+            config::ProviderConfig provider = existing != nullptr ? *existing : config::ProviderConfig{};
+            provider.name = target_name;
             provider.base_url = read_string("baseUrl");
             provider.model = read_string("model");
             const std::string wire_name = read_string("wire");
@@ -581,6 +592,19 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                 }
                 provider.wire = *wire;
             }
+            if (params.contains("userAgent")) {
+                if (!params["userAgent"].is_string()) {
+                    return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                                 "config/model/set: userAgent 须是字符串");
+                }
+                const std::string raw_ua = params["userAgent"].get<std::string>();
+                const auto ua_valid = config::ValidateUserAgentValue(raw_ua);
+                if (!ua_valid.has_value()) {
+                    return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                                 "config/model/set: " + ua_valid.error());
+                }
+                provider.user_agent = config::ResolveUserAgentValue(raw_ua);
+            }
             const std::string api_key = read_string("apiKey");
             const std::string key_env = read_string("keyEnv");
             if (!api_key.empty()) {
@@ -589,7 +613,7 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
             } else if (!key_env.empty()) {
                 provider.auth = config::ProviderAuthMode::Env;
                 provider.key_env = key_env;
-            } else {
+            } else if (existing == nullptr) {
                 return app_server::MakeError(request.id, app_server::kErrInvalidParams,
                                              "config/model/set: apiKey 与 keyEnv 至少给一个");
             }
@@ -598,9 +622,7 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                                              "config/model/set: baseUrl 与 model 都要有");
             }
             // 保存:同名已存在走 Replace(再配置),否则 Add;然后置 active。
-            const config::ConfigResult snapshot = config_state->Snapshot();
-            const bool exists =
-                config::FindProvider(snapshot.config.providers, provider.name) != nullptr;
+            const bool exists = existing != nullptr;
             auto saved = exists ? config::ReplaceProviderInGlobalConfig(provider.name, provider)
                                 : config::AddProviderToGlobalConfig(provider);
             if (!saved.has_value()) {
@@ -630,6 +652,7 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
             result["saved"] = true;
             result["provider"] = provider.name;
             result["model"] = provider.model;
+            result["userAgent"] = provider.user_agent;
             result["savedTo"] = saved->path;
             // HC-07:已替换未确认耐久照实带上(换名已生效,断电耐久没确认),
             // 不冒充全绿也不冒充没写成。

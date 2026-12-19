@@ -315,6 +315,7 @@ void TerminalSessionController::StartTitleRefinement(const std::string& first_qu
     inputs.backend = std::move(detached.backend);
     inputs.model = std::move(detached.route.model);
     inputs.effort = std::move(detached.route.effort);
+    inputs.reasoning = std::move(detached.reasoning);
     inputs.first_query = first_query;
     inputs.generation = titles_.generation();
     // Token 账本单 A1:精炼请求的旁路桥材料(purpose=title_refine)。
@@ -812,6 +813,21 @@ CommandFlow TerminalSessionController::ProcessLine(const std::string& content, b
 // 在 commands/command_registry;这里只把会话材料装进 SlashDispatchContext
 // (构造尾一次配齐)递过去。
 CommandFlow TerminalSessionController::DispatchSlashCommand(const lubancode::cli::ParsedSlashCommand& parsed) {
+    // 真控制台下,收框后的 UserPrompt 块与命令回执之间按间距表留一口气
+    // (与 turn_runner 的 UserPrompt -> Thinking 间距同口径),避免回执紧贴输入块。
+    // Clear/Exit 自带清屏或退出语义,管道/重定向维持紧凑纯文本,都不额外插空行。
+    if (spinner_enabled &&
+        parsed.command != lubancode::cli::SlashCommand::Clear &&
+        parsed.command != lubancode::cli::SlashCommand::Exit) {
+        std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+        for (int g = 0;
+             g < lubancode::cli::GapBetween(lubancode::cli::BlockRole::UserPrompt,
+                                            lubancode::cli::BlockRole::SystemNotice);
+             ++g) {
+            TermOut() << "\n";
+        }
+        TermOut().flush();
+    }
     // P0-2:统一过 TrajectoryCommandExecutor(flag 开的会话记 command
     // lifecycle;flag 关零变透传)。
     const CommandFlow flow =
@@ -822,6 +838,7 @@ CommandFlow TerminalSessionController::DispatchSlashCommand(const lubancode::cli
     if (parsed.command == lubancode::cli::SlashCommand::Clear ||
         parsed.command == lubancode::cli::SlashCommand::Resume) {
         view_registry_.BeginNewSession();
+        lubancode::cli::AgentUiStates().DropGeneration(view_registry_.session_generation() - 1);
         // P3 生命周期(§六"退出后回调不得串账"):旧世代的悬账随换代收口
         // ——审批通道里绑过世代的请求按拒收口(future 不悬死工具线程),
         // 全局通知区清板(旧会话的系统侧提醒不带到新会话的屏上)。
@@ -924,9 +941,6 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     // 落账失败(已阻断)时这里如实带过,后续 V3RequestPrepared 会拦住
     // 请求,不会带着过期目录静默发出去。
     DeliverPendingDirectoryNoticeNow();
-    // P3 取消闸(§五.4):新一轮开跑,上一轮的取消账翻篇——闸只压"取消后
-    // 的第一圈泵"。
-    last_turn_cancelled_ = false;
     // 终端老路只吃文本(渠道的媒体投影不进终端);取首个 TextBlock。
     std::string content;
     for (const auto& block : ingress.message.content) {
@@ -957,16 +971,24 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // KickoffTitleRefinementNow 立即起飞(发车即起飞),v2 场留到收口后
         // 的空闲边界。完工由空闲唤醒收货,不等用户再敲一行。
         BeginSessionTitle(content);
-        // 窗口同步(0.27.x):/context、/model 改的是 tracker 的窗口,loop 的
-        // mid-turn 评估用同一份,发轮前对齐一次。
+        // 窗口同步(0.27.x):/context、/model 改的是 tracker 的窗口,loop 与
+        // 子代理的 mid-turn 评估用同一份,发轮前对齐一次。
         MainAgent()->SetContextWindowTokens(context_tracker.window_tokens());
+        if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+            agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+        }
         // 自动压缩:发真正的用户输入前,占用超过触发线(窗口×80% − 4k 压缩
         // 指令 − 8k 摘要预留,§〇.1 用户定案)就先压一压。失败只警告不拦
         // ——超大工具结果的保命索(token 轴口径)还在,不会真的爆掉;
         // 工具循环中途的溢出由 loop 的压力通报(HandleContextPressure)另走
         // mid-turn 路。
-        if (context_tracker.ShouldAutoCompact()) {
+        if (opts_.harness_spec.features.compact && context_tracker.ShouldAutoCompact()) {
             lubancode::app::TryRunCompact(/*midturn=*/false, MakeCompactInputs());
+        }
+    } else {
+        main_agent->SetContextWindowTokens(context_tracker.window_tokens());
+        if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+            agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
         }
     }
     // 人在聚焦查看画面里直接敲了正文发送:视为离开聚焦态(新一轮输出
@@ -1085,6 +1107,14 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     turn.allow_commands = settings_local.allow_commands;
     turn.deny_commands = settings_local.deny_commands;
     turn.completion_agent = session_agent_tool();
+    turn.before_drain_completions = [this, origin](bool mid_turn) {
+        // 空闲回流轮(BackgroundCompletion, mid_turn=false)在起轮前已喂过一遭
+        // goal 账,这里不双计;用户/排队轮捎带(mid_turn=false)与任意轮的步间
+        // 回流(mid_turn=true)都在 Drain 置位前补记 goal 证据与 usage 账。
+        if (mid_turn || origin != memory::QueryOrigin::BackgroundCompletion) {
+            goal_wiring_.NoteSubagentCompletion();
+        }
+    };
     turn.recorder = is_user_turn ? record_wiring_.recorder() : nullptr;
     turn.silent = silent;
     turn.turn_events = &turn_events;
@@ -1126,8 +1156,10 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // 写前作用域闸(AGENTS.md 作用域单 P0):主 Agent 的账在会话栈上,
         // Resolver 三路共用同一只。嵌套 AGENTS.md 首次写入前拦下注入,重试
         // 放行;root->cwd 基线已预登记,同 scope 不重复拦。
-        turn.scope_gate = lubancode::tools::BuildScopeGateCallback(stack_.instruction_resolver,
-                                                                   stack_.instruction_scope_state);
+        if (opts_.harness_spec.features.project_docs) {
+            turn.scope_gate = lubancode::tools::BuildScopeGateCallback(stack_.instruction_resolver,
+                                                                       stack_.instruction_scope_state);
+        }
         turn.approval_observer = [this](bool asked, bool allowed) {
             loop_wiring_.NotePermissionWait(asked, allowed);
         };
@@ -1179,16 +1211,31 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
     // 唤醒识死(§4.3):本轮一次应急都没走过的才算健康——连续计数清零;
     // 走过的保留累计,后台回流据此暂停自动续轮(语义见 ContextExhaustionGate)。
     context_exhaustion_gate_.NoteTurnFinished();
-    // P3 steer/followup 显式化(§五.5):Turn 终局仍未消费的 steer 不许悄悄
-    // 改道成 followup——打过期标注、向用户明示、轨迹落 NoteQueueExpired,
-    // 条目保持 Queued 等用户去留(取回改写再排,或删除)。取消账同时记下
-    // (§五.4:取消后默认不自动续轮,泵会看这枚旗)。goal 侧的 Esc 停止
-    // 意图(§4.67 G3)也从这一拍取值:goal 泵的 start_turn 出参吃它。
-    last_turn_cancelled_ = turn_result.cancelled;
+    // 取消与轮末收尾处置:
+    //   1) goal 侧的 Esc 停止意图(§4.67 G3)从这一拍取值;
+    //   2) 若本轮在未请求"Esc 打断并立即送"(immediate_delivery_requested)的
+    //      情况下被取消(如工具审批框里取消/PreStep 否决),把尚未消费的非 slash
+    //      排队条目打上暂停标注留在队里,避免空闲唤醒误触发自动续轮,也不堵死
+    //      子代理回流;若用户正是按"Esc 打断并立即送"打断本轮,则不暂停,紧接
+    //      着由轮末会话泵立即送出;
+    //   3) 仅编程面显式指定 deadline==NextStep 的 steer 在本轮正常收尾仍未消费
+    //      时打过期标注;用户正常忙碌排队(TurnEnd)直接由轮末会话泵自动发送。
     if (cancelled_out != nullptr) {
         *cancelled_out = turn_result.cancelled;
     }
-    {
+    const bool immediate_requested = SessionSteeringQueue().immediate_delivery_requested();
+    if (immediate_requested) {
+        // 本轮已收口(无论是被"Esc 打断并立即送"中断,还是恰在按下 Esc 的毫秒间隙自然完成):
+        // 消费掉本次立即送标志,避免下一轮流式期间队列标题一直卡在"正在打断并送达"或跨轮污染。
+        SessionSteeringQueue().ClearImmediateDelivery();
+    }
+    if (turn_result.cancelled && !immediate_requested) {
+        const std::vector<lubancode::cli::QueueId> held =
+            SessionSteeringQueue().HoldUnconsumedOnCancel("previous_turn_cancelled");
+        if (!held.empty()) {
+            TermOut() << theme.stats << tr("queue.followup_suppressed") << theme.reset << "\n";
+        }
+    } else if (!turn_result.cancelled) {
         const std::vector<lubancode::cli::QueueId> expired =
             SessionSteeringQueue().MarkExpiredUnconsumedSteers("turn_end_no_next_step");
         if (!expired.empty()) {
@@ -1385,6 +1432,34 @@ void TerminalSessionController::Run() {
                 notice.command = t.command;
                 notice_sink().Emit(notice);
             }
+            // 同时把完成事实作为用户侧消息送给模型,否则 agent 感知不到后台
+            // 命令已结束,只能干等或反复轮询。附退出状态与日志尾部,免得
+            // 模型再多调一次 background_output。走回流同款来源(检索整轮跳过)。
+            std::string message = "后台命令已完成(系统通知,非用户键入):\n";
+            for (const auto& t : finished) {
+                message += "- 任务 " + t.task_id + " [" +
+                           lubancode::tools::BackgroundTaskStatusLabel(t.status) + "]";
+                if (t.exit.exit_code) {
+                    message += " 退出码 " + std::to_string(*t.exit.exit_code);
+                } else if (t.exit.signal) {
+                    message += " 信号 " + std::to_string(*t.exit.signal);
+                }
+                message += "\n  命令: " + t.command + "\n";
+                std::string tail =
+                    lubancode::tools::BackgroundTaskRegistry::Instance().ReadOutput(t.task_id, 20);
+                constexpr std::size_t kMaxTail = 2000;
+                if (tail.size() > kMaxTail) {
+                    tail = "...(前部省略)\n" + tail.substr(tail.size() - kMaxTail);
+                }
+                if (!tail.empty()) {
+                    message += "  输出尾部:\n" + tail + "\n";
+                }
+            }
+            message += "请据此继续推进手头任务;如需完整日志可调用 background_output。";
+            RunSessionTurn(message, TurnSource::Incoming, /*autosend_failed=*/nullptr,
+                           /*silent=*/lubancode::cli::CurrentAgentViewedTaskId() != 0,
+                           memory::QueryOrigin::BackgroundCompletion);
+            continue;
         }
 
         // 记忆提交回执收账(记忆误报修复单 §五 C):"已入库"只认
@@ -1410,44 +1485,19 @@ void TerminalSessionController::Run() {
 
         // 0.28.x 会话泵:把流式期间排下的消息送上路。子代理目标先转投任务
         // inbox(SendTaskMessage 那套,共用面板定向介入的通道);main 目标取
-        // 队头自动发送——泵的取件范围是排队的 slash(本地命令,轮末必达)
-        // 与显式 followup 条目(§五.4:PostTurn 后作为新 Turn 的种子)。
-        // 未消费的 steer 不在泵的范围里:Turn 终局它们已被打上过期标注
-        // (RunSessionTurn 尾),不许悄悄改道成 followup(§五.5)。
-        //
-        // P3 取消闸(§五.4):上一轮是被打断收场的,默认不自动启动
-        // followup 轮——明示一句,不替用户拿主意;排队的 slash 是本地命令,
-        // 不算"轮",照常执行。
+        // 队头自动发送——本轮没再调工具自然收尾,或用户按了"Esc 打断并立即送"
+        // 的场合,排队消息紧接着成为下一次请求的用户输入(slash 本地命令照常
+        // 本地执行)。已暂停/过期的条目已在条目自身标明原因,ClaimFirstAuto-
+        // Sendable 自动跳过。
         //
         // 状态机(路径一):ClaimFirstAutoSendable 把条目翻成 Claimed(留队
         // 窗口态)→ 成功收场 MarkCommittedOne(committed);以请求失败收场
         // 则 ReturnToFront 原样还回队首并带"已试过一次"的账(returned)——
         // 同一条最多自动重试一次,再失败留队列等用户手动(Shift+← 取回改写
-        // 再排、或删掉),错误文案旁明写一句"没送达,已回队",不再无声吞掉。
+        // 按 Enter 重发、或删掉),错误文案旁明写一句"没送达,已回队",不再无声吞掉。
         PumpSteeringToSubagents();
-        // P3 取消闸只管"取消后的第一圈泵":取走即清,后续圈不再压、不刷屏。
-        const bool suppress_followup_this_cycle = last_turn_cancelled_;
-        last_turn_cancelled_ = false;
-        bool pump_followup_suppressed = false;
-        if (suppress_followup_this_cycle) {
-            // 只压 followup/slash 里的"模型轮"那半:slash 照常,普通文字
-            // (followup)压下并明示。用快照判有没有可压的,避免空转打印。
-            const auto snapshot = SessionSteeringQueue().Snapshot();
-            for (const auto& item : snapshot) {
-                if (item.target.is_main() && item.state == lubancode::cli::QueueItemState::Queued &&
-                    item.expiry_note.empty() && !lubancode::cli::IsQueuedSlashText(item.text)) {
-                    pump_followup_suppressed = true;
-                    break;
-                }
-            }
-        }
-        if (pump_followup_suppressed) {
-            TermOut() << theme.stats << tr("queue.followup_suppressed") << theme.reset << "\n";
-        }
-        std::optional<lubancode::cli::QueuedMessage> head;
-        if (!pump_followup_suppressed) {
-            head = SessionSteeringQueue().ClaimFirstAutoSendable(lubancode::cli::MessageTarget::Main());
-        }
+        const std::optional<lubancode::cli::QueuedMessage> head =
+            SessionSteeringQueue().ClaimFirstAutoSendable(lubancode::cli::MessageTarget::Main());
         if (head.has_value()) {
             TermOut() << theme.prompt << "> " << theme.reset << head->text << "\n";
             peer_wiring_.SetStatus("busy");
@@ -1645,7 +1695,8 @@ void TerminalSessionController::Run() {
         // 自己的 inbox,在"当前工具收尾、下一次请求未发"的边界注入它的
         // history——不经 main,不串台。slash 命令仍走会话主路(/exit 这类
         // 会话级动作不该被子代理视角扣下)。终态明确拒收,不改投 main。
-        if (composer_target.has_value() && !content.empty() && content.front() != '/' &&
+        if (composer_target.has_value() && !content.empty() &&
+            lubancode::cli::ParseSlashCommand(content).command == lubancode::cli::SlashCommand::NotSlash &&
             session_agent_tool() != nullptr) {
             const lubancode::tools::TaskMessageStatus status =
                 session_agent_tool()->SendTaskMessage(*composer_target, content);
@@ -1681,6 +1732,7 @@ void TerminalSessionController::Run() {
     lubancode::cli::SessionApprovalChannel().DenyAllPending();
     lubancode::cli::SessionApprovalChannel().ClearServer();
     lubancode::cli::SessionGlobalNotices().Clear();
+    lubancode::cli::AgentUiStates().Clear();
     lubancode::cli::SetAgentViewSwitchHook(nullptr);
     lubancode::cli::SetViewSwitchGuard(nullptr);
     lubancode::cli::SetUiDispatchEntrance(nullptr);

@@ -22,6 +22,18 @@ Only effective with mode=grep: filter the files to search by name or path; omit 
 
 Only effective with mode=grep: when true, pattern is matched literally with no regex metacharacters; defaults to false, meaning pattern is parsed as Rust regex
 
+## param.ignore_case
+
+Only effective with mode=grep: when true, perform case-insensitive matching (like grep -i / rg -i); defaults to false
+
+## param.context_lines
+
+Only effective with mode=grep and output_mode=content: number of context lines to include before and after each match (0 to 10, like grep -C); context lines are formatted as file-line-content; defaults to 0
+
+## param.output_mode
+
+Only effective with mode=grep: controls output format. "content" (default) prints matching lines as file:line:content; "files_with_matches" (like grep -l) prints only matching file paths; "count" (like grep -c) prints file:count per matching file
+
 ## param.max_results
 
-Declare up front how many results you want (a soft request that can only lower the cap): the search stops once reached and notes the truncation; defaults to the hard cap of 100. grep counts matched lines, glob counts files
+Declare up front how many results you want (a soft request that can only lower the cap): the search stops once reached and notes the truncation; defaults to the hard cap of 100. grep content counts matched lines; files_with_matches, count, and glob count files

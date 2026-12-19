@@ -64,6 +64,7 @@ using lubancode::tools::SanitizeUserIncludeGlob;
 using lubancode::tools::SearchBackendError;
 using lubancode::tools::SearchBackendErrorInfo;
 using lubancode::tools::SearchMode;
+using lubancode::tools::SearchOutputMode;
 using lubancode::tools::SearchPolicy;
 using lubancode::tools::SearchRequest;
 using lubancode::tools::SearchTool;
@@ -598,6 +599,45 @@ TEST_CASE("grep argv: fixed_strings 与用户 glob/宿主排除的次序") {
         "--", "a.b", ".",
     };
     CHECK(argv.args == expected);
+}
+
+TEST_CASE("grep argv: ignore_case、context_lines 与 output_mode") {
+    {
+        SearchRequest request = GrepRequest("needle", Utf8ToPath("/p"));
+        request.ignore_case = true;
+        request.context_lines = 2;
+        const RipgrepInvocation argv = BuildGrepArgv(request, SearchPolicy{}, kFakeExe);
+        const std::vector<std::string> expected = {
+            "--no-config", "--json", "--line-buffered", "--color=never", "--hidden",
+            "--engine=default", "--no-multiline", "--ignore-case", "--context=2",
+            "--", "needle", ".",
+        };
+        CHECK(argv.args == expected);
+    }
+    {
+        SearchRequest request = GrepRequest("needle", Utf8ToPath("/p"));
+        request.output_mode = SearchOutputMode::FilesWithMatches;
+        request.context_lines = 3;  // 非 content 模式不传 --context
+        const RipgrepInvocation argv = BuildGrepArgv(request, SearchPolicy{}, kFakeExe);
+        const std::vector<std::string> expected = {
+            "--no-config", "--json", "--line-buffered", "--color=never", "--hidden",
+            "--engine=default", "--no-multiline", "--max-count=1",
+            "--", "needle", ".",
+        };
+        CHECK(argv.args == expected);
+    }
+    {
+        SearchRequest request = GrepRequest("needle", Utf8ToPath("/p"));
+        request.output_mode = SearchOutputMode::Count;
+        request.context_lines = 3;  // 非 content 模式不传 --context
+        const RipgrepInvocation argv = BuildGrepArgv(request, SearchPolicy{}, kFakeExe);
+        const std::vector<std::string> expected = {
+            "--no-config", "--json", "--line-buffered", "--color=never", "--hidden",
+            "--engine=default", "--no-multiline",
+            "--", "needle", ".",
+        };
+        CHECK(argv.args == expected);
+    }
 }
 
 // ---------------------------------------------------------------------------

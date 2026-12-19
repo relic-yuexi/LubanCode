@@ -71,6 +71,7 @@ public:
 private:
     struct State;
     std::shared_ptr<State> state_;
+    std::thread accept_thread_;
     int port_ = 0;
     std::thread listener_thread_;
 };

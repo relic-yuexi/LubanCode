@@ -32,6 +32,7 @@
 #include "agent/sample_model.hpp"
 #include "api/backend.hpp"
 #include "config/config.hpp"
+#include "config/model_catalog.hpp"
 
 namespace lubancode::app {
 
@@ -40,10 +41,13 @@ public:
     // config_result:完整配置与来源(/model roles 的"来源"列用)。main_
     // backend:会话的裸 backend(RebuildableBackend),同 provider 路由复用
     // 它的引用;调用方保证存活期覆盖本服务。current_model:/model 切换改的
-    // 就是这块内存(shared_ptr),normal 角色跟着会话模型走。
+    // 就是这块内存(shared_ptr),normal 角色跟着会话模型走。model_catalog
+    // 可选:给了就按会话已合入用户 models.json 的目录查推理档案;空则首次查
+    // 询时懒载一份默认目录,保单测与独立调用方同享方言收口。
     ModelRouterService(const lubancode::config::ConfigResult& config_result,
                        lubancode::api::Backend& main_backend, std::shared_ptr<std::string> current_model,
-                       const std::string& active_provider);
+                       const std::string& active_provider,
+                       const lubancode::config::ModelCatalog* model_catalog = nullptr);
 
     // 一次路由的结果。backend 为空 = 跨 provider 名字找不到条目(或会话
     // 模型为空),调用方应跳过该后台任务并 RecordFallback/告警,不许拿
@@ -51,6 +55,7 @@ public:
     struct Routed {
         lubancode::agent::ModelRoute route;
         lubancode::api::Backend* backend = nullptr;
+        lubancode::api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的模型推理档案
     };
 
     // 独占请求专用:按同一路由另造一只裸 backend,不与主会话或别的调用
@@ -58,6 +63,7 @@ public:
     struct DetachedRouted {
         lubancode::agent::ModelRoute route;
         std::unique_ptr<lubancode::api::Backend> backend;
+        lubancode::api::ReasoningConfig reasoning;  // 按目标端 wire 收口后的模型推理档案
     };
 
     // 每次 Route() 现折路由表:配置与会话模型都可能中途变(三级来源、
@@ -70,6 +76,11 @@ public:
 
     // 同上,但只问"该用谁",不要 backend(诊断、/model roles、预算计算用)。
     lubancode::agent::ModelRoute RouteInfo(lubancode::agent::TaskKind kind) const;
+
+    // 按路由的目标 provider/wire 与模型目录解析推理档案(与主回合同一口
+    // AdaptReasoningForWire),供旁路 SampleModel 请求保持一致方言。
+    lubancode::api::ReasoningConfig ResolveRouteReasoning(
+        const lubancode::agent::ModelRoute& route) const;
 
     // Sample 一站(批一·病四):按 TaskKind 路由 → agent::SampleModel 采样
     // → ledger 记账(角色按 DefaultRoleForTask)。model/effort 从路由来,
@@ -123,6 +134,8 @@ private:
     };
     mutable std::map<std::string, ProviderBackendEntry> provider_backends_;
     mutable lubancode::agent::ModelUsageLedger ledger_;
+    const lubancode::config::ModelCatalog* model_catalog_ = nullptr;
+    mutable std::optional<lubancode::config::ModelCatalog> fallback_catalog_;
 };
 
 // 把 ConfigResult 的三角色配置折成三份 ModelRoleSpec(顺序 normal/cheap/
@@ -148,5 +161,20 @@ std::optional<lubancode::config::Config> DeriveProviderRuntimeConfig(lubancode::
 // (会话模型都还没有)来源列明说"未定"。列宽按内容自适应(至少与表头
 // 同宽),空格对齐,返回的行不带换行符。
 std::vector<std::string> FormatModelRolesTable(const lubancode::agent::ModelRouteTable& table);
+
+// 解析 compact 路由的上下文窗口预算:
+//   1. model_roles 显式声明 context_window 优先;
+//   2. 路由与主会话同端同模型且会话窗口由配置/provider/用户显式指定时,
+//      沿用会话有效窗口(避免 provider 配 256k 而目录写 1M 造成双账不一致);
+//   3. 跨端路由命中目标 provider 默认模型时认该 provider 的 context_window;
+//   4. 否则回退模型目录条目;全缺席给 nullopt("窗口未知,未校验")。
+std::optional<std::size_t> ResolveCompactWindowTokens(
+    const lubancode::agent::ModelRoute& compact_route,
+    const lubancode::config::Config& config,
+    const std::string& active_provider,
+    const std::string& session_model,
+    std::size_t session_window_tokens,
+    bool session_window_explicit,
+    const lubancode::config::ModelCatalog* catalog);
 
 }  // namespace lubancode::app

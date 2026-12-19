@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -75,6 +76,7 @@ struct ProviderPreset {
     std::string default_model;
     std::string model_reasoning_effort;
     bool native_web_search = false;
+    bool prompt_caching = false;
     // stream_usage:该端支持 Chat 流式的 stream_options.include_usage(在
     // [DONE] 前多回一只完整 usage chunk)。有些兼容端不认 stream_options,
     // 所以按 provider 声明,默认不发;DeepSeek 等家置真。
@@ -135,11 +137,26 @@ std::expected<ProviderCatalogRefresh, std::string> RefreshProviderCatalog(
 // 返回空串(调用方自行打"兼容形状"那条)。
 std::string DescribeReasoningDialect(const lubancode::api::ReasoningWireDialect& dialect);
 
+// 跨 provider 借用目录推理档案时按当前连接 wire 收口:方言与当前 wire
+// 相容则原样保留(如自定义 anthropic-messages 端借用 Claude 的
+// output_config.effort);不相容则剥掉跨协议方言与 wire_dialect,只保留
+// 抽象档位能力(supports_effort / supported_efforts / declined),交给目标
+// wire 走自家原生字段(如 chat 的 reasoning_effort、responses 的 reasoning.effort)。
+lubancode::api::ReasoningConfig AdaptReasoningForWire(lubancode::api::ReasoningConfig reasoning,
+                                                      Wire wire);
+
 // 从预设生一条本地 provider 配置。目录只给默认值，落盘后用户仍可自由改。
 ProviderConfig ProviderConfigFromPreset(const ProviderPreset& preset);
 
 // extra_headers 可写 ${LUBANCODE_API_KEY}，真正发请求前才替换，不把密钥写进目录。
 std::map<std::string, std::string> ResolveProviderHeaderTemplates(
     const std::map<std::string, std::string>& headers, const std::string& api_key);
+
+// 组装出站额外 HTTP 头:先展开 extra_headers 里的密钥占位符,再在 user_agent
+// 非空时写入归一化后的 User-Agent(预设名自动展开为对应软件 UA,并先清理同名的
+// 大小写异体键如 user-agent)。user_agent 为空时原样返回模板展开结果。
+std::map<std::string, std::string> ResolveEffectiveProviderHeaders(
+    const std::map<std::string, std::string>& headers, const std::string& api_key,
+    std::string_view user_agent = {});
 
 }  // namespace lubancode::config

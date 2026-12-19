@@ -131,7 +131,8 @@ bool TurnMemoryExtractor::Start(Inputs&& inputs) {
          work_hook = std::move(work_hook), bypass_hook = std::move(bypass_hook),
 #endif
          backend = std::move(inputs.backend), model = std::move(inputs.model),
-         effort = std::move(inputs.effort), system_prompt = std::move(inputs.system_prompt),
+         effort = std::move(inputs.effort), reasoning = std::move(inputs.reasoning),
+         system_prompt = std::move(inputs.system_prompt),
          transcript = std::move(inputs.transcript), bypass = std::move(bypass)]() mutable noexcept {
             auto fail = [&]() noexcept {
                 outcome.ok = false;
@@ -151,7 +152,7 @@ bool TurnMemoryExtractor::Start(Inputs&& inputs) {
                 auto extraction =
                     RunMemoryExtraction(*backend, model, system_prompt, transcript,
                                         kMemoryExtractTimeoutSecs, effort, &outcome.accounting,
-                                        bypass.get(), &shared->cancel);
+                                        bypass.get(), &shared->cancel, reasoning);
                 outcome.extract_wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                               std::chrono::steady_clock::now() - extract_started)
                                               .count();

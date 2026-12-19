@@ -21,9 +21,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <functional>
 #include <future>
 #include <memory>
@@ -31,6 +33,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -44,6 +47,8 @@
 #include "cli/agent_view_state.hpp"
 #include "cli/approval_channel.hpp"  // P3:换代把悬着的审批按拒收口
 #include "cli/console_input.hpp"  // StdoutWriteMutex:换页打印的锁纪律与生产一致
+#include "cli/live_transcript.hpp"
+#include "cli/queue_model.hpp"
 #include "cli/terminal_port.hpp"
 #include "cli/theme.hpp"
 #include "cli/tool_display.hpp"
@@ -52,6 +57,7 @@
 #include "platform/console.hpp"
 #include "runtime/id_authority.hpp"
 #include "runtime/turn_collector.hpp"
+#include "runtime/turn_event_adapter.hpp"
 #include "runtime/turn_runtime.hpp"
 #include "runtime/turn_view.hpp"
 #include "tools/tool.hpp"
@@ -75,6 +81,7 @@ public:
     int cursor_x = 0;
     int cursor_y = 0;
     int viewport_y = 0;
+    std::atomic<bool> fail_screen_info{false};
     std::mutex mutex;  // 泵消费线程与测试线程都可能落笔
 
     std::string Raw() {
@@ -253,6 +260,11 @@ private:
             case 'D':
                 cursor_x -= std::max(1, std::atoi(body.c_str()));
                 break;
+            case 'X': {
+                const int count = body.empty() ? 1 : std::max(1, std::atoi(body.c_str()));
+                ClearRange(cursor_x, cursor_y, count);
+                break;
+            }
             case 'K': {
                 const int mode = body.empty() ? 0 : std::atoi(body.c_str());
                 if (mode == 0) {
@@ -281,6 +293,9 @@ private:
         cli::TermPort().Redirect(&buffer_->stream(), &buffer_->stream());
         platform::ConsoleTestHooks hooks;
         hooks.get_screen_info = [this]() -> std::optional<platform::ScreenInfo> {
+            if (fail_screen_info.load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
             std::lock_guard<std::mutex> lock(mutex);
             platform::ScreenInfo info;
             info.width = kWidth;
@@ -1045,4 +1060,426 @@ TEST_CASE("P3 生命周期: 换代收口——旧令牌失配不写新会话,审
         registry.DetachMainTurn();
         channel.ClearServer();
     }
+}
+
+TEST_CASE("流式底栏回归: GetScreenInfo 瞬时返回 nullopt 时绝不把后续流式正文打进 > 输入框") {
+    VirtualScreen screen;
+    cli::Theme theme;  // plain 主题便于直接按字符断言每行落点
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingNow", 0);
+
+    // 第一笔正文上屏后,RedrawStreamFooterLocked 会把物理光标停进下方 `> ` 输入行。
+    tracker.OnDelta("LeadPart ");
+    CHECK(screen.RowText(0).value_or("") == "LeadPart");
+    {
+        std::lock_guard<std::mutex> lock(screen.mutex);
+        CHECK(screen.cursor_y > 0);  // 物理光标此刻停在下方底栏输入框内
+    }
+    CHECK(screen.VisibleText().find("ThinkingNow") != std::string::npos);
+
+    // 模拟 POSIX DSR 超时或输入锁瞬时忙导致 GetScreenInfo 返回 nullopt:
+    // 第二笔正文必须先按账擦净底栏并把物理光标拨回 (body_x, body_y) 续写,
+    // 绝不能留在 `> ` 输入框里把正文塞成 `> TailInBodyBox`!
+    screen.fail_screen_info.store(true, std::memory_order_release);
+    tracker.OnDelta("TailInBodyBox\n");
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+    screen.fail_screen_info.store(false, std::memory_order_release);
+
+    const std::string visible = screen.VisibleText();
+    CHECK(screen.RowText(0).value_or("") == "LeadPart TailInBodyBox");
+    CHECK(visible.find("> TailInBodyBox") == std::string::npos);
+    CHECK(visible.find("ThinkingNow") == std::string::npos);
+}
+
+TEST_CASE("忙闲草稿交接回归: 模型回复期间在输入框敲的草稿(未按回车)在回复结束后原样保留并可继续编辑提交") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() {
+            std::cout.rdbuf(buf);
+            cli::AgentUiStates().Clear();
+            cli::SessionSteeringQueue().TakeAllForDisposal();
+        }
+    } restore_cout{saved_cout};
+
+    cli::AgentUiStates().Clear();
+    cli::SessionSteeringQueue().TakeAllForDisposal();
+
+    std::mutex key_mutex;
+    std::condition_variable key_cv;
+    std::deque<std::optional<platform::KeyInput>> key_queue;
+
+    // 在 VirtualScreen 的屏幕替身基础上补挂逐键输入替身。
+    {
+        platform::ConsoleTestHooks hooks = *platform::detail::ConsoleTestHooksIfAny();
+        hooks.stdin_is_interactive = []() { return true; };
+        hooks.override_raw_input = true;
+        hooks.wait_for_key_event = [&](int timeout_ms) -> bool {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_queue.empty()) {
+                return true;
+            }
+            if (timeout_ms <= 0) {
+                return false;
+            }
+            return key_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                   [&]() { return !key_queue.empty(); });
+        };
+        hooks.read_one_key = [&]() -> std::optional<platform::KeyInput> {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                 [&]() { return !key_queue.empty(); })) {
+                return std::nullopt;
+            }
+            auto next = std::move(key_queue.front());
+            key_queue.pop_front();
+            key_cv.notify_all();
+            return next;
+        };
+        platform::SetConsoleTestHooks(std::move(hooks));
+    }
+
+    const auto push_ascii = [&](std::string_view text) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        for (const char ch : text) {
+            platform::KeyInput k;
+            k.kind = platform::KeyInput::Kind::Char;
+            k.ch = static_cast<char32_t>(static_cast<unsigned char>(ch));
+            key_queue.push_back(k);
+        }
+        key_cv.notify_all();
+    };
+    const auto push_key = [&](platform::KeyInput::Kind kind) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        platform::KeyInput k;
+        k.kind = kind;
+        key_queue.push_back(k);
+        key_cv.notify_all();
+    };
+    const auto wait_queue_drained = [&]() {
+        std::unique_lock<std::mutex> lock(key_mutex);
+        REQUIRE(key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                [&]() { return key_queue.empty(); }));
+    };
+
+    cli::Theme theme;
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+    std::atomic<bool> cancel{false};
+
+    // 阶段 1:模型正在流式回复,用户在底部输入框敲 "macDraftTail" 并将光标左移 4 格(停在 Tail 前),不按回车。
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingNow", 0);
+    {
+        cli::TurnInputListener listener(cancel, theme);
+        tracker.OnDelta("Model reply line 1\n");
+        push_ascii("macDraftTail");
+        for (int i = 0; i < 4; ++i) {
+            push_key(platform::KeyInput::Kind::Left);
+        }
+        wait_queue_drained();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (screen.VisibleText().find("macDraftTail") == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(screen.VisibleText().find("macDraftTail") != std::string::npos);
+
+        // 模型继续输出并收口:停止监听线程、拆掉流式底栏。
+        tracker.OnDelta("Model reply line 2\n");
+        listener.Stop();
+    }
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    // 阶段 2:切回空闲输入框 ReadLine(composer=true)——未提交草稿与原光标位必须保留,
+    // 紧接着敲 "-OK-" 应精确插在 macDraft 与 Tail 之间,回车提交完整句子。
+    std::thread user_finish([&]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (screen.VisibleText().find("> macDraftTail") == std::string::npos &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        push_ascii("-OK-");
+        push_key(platform::KeyInput::Kind::Enter);
+    });
+    const std::optional<std::string> submitted =
+        cli::ReadLine("> ", theme, /*esc_rejects=*/false, /*composer=*/true);
+    user_finish.join();
+
+    REQUIRE(submitted.has_value());
+    CHECK(*submitted == "macDraft-OK-Tail");
+
+    // 阶段 3:提交成功后草稿账已清零,下一轮空闲输入框不得把已发出的旧草稿复活。
+    {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        key_queue.push_back(std::nullopt);  // EOF 立即收口查验初始状态
+        key_cv.notify_all();
+    }
+    const std::optional<std::string> next_idle =
+        cli::ReadLine("> ", theme, /*esc_rejects=*/false, /*composer=*/true);
+    CHECK_FALSE(next_idle.has_value());
+    CHECK(cli::AgentUiStates().Load(cli::AgentViewKeyFor(0, 0)).draft_text.empty());
+}
+
+TEST_CASE("Esc 打断立即送回归: 忙碌排队多条后按 Esc 不清空队列,连按 Esc 不残留且在途 Claimed 不重显在底栏") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() {
+            std::cout.rdbuf(buf);
+            cli::AgentUiStates().Clear();
+            cli::SessionSteeringQueue().TakeAllForDisposal();
+        }
+    } restore_cout{saved_cout};
+
+    cli::AgentUiStates().Clear();
+    cli::SessionSteeringQueue().TakeAllForDisposal();
+
+    std::mutex key_mutex;
+    std::condition_variable key_cv;
+    std::deque<std::optional<platform::KeyInput>> key_queue;
+
+    {
+        platform::ConsoleTestHooks hooks = *platform::detail::ConsoleTestHooksIfAny();
+        hooks.stdin_is_interactive = []() { return true; };
+        hooks.override_raw_input = true;
+        hooks.wait_for_key_event = [&](int timeout_ms) -> bool {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_queue.empty()) {
+                return true;
+            }
+            if (timeout_ms <= 0) {
+                return false;
+            }
+            return key_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                                   [&]() { return !key_queue.empty(); });
+        };
+        hooks.read_one_key = [&]() -> std::optional<platform::KeyInput> {
+            std::unique_lock<std::mutex> lock(key_mutex);
+            if (!key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                 [&]() { return !key_queue.empty(); })) {
+                return std::nullopt;
+            }
+            auto next = std::move(key_queue.front());
+            key_queue.pop_front();
+            key_cv.notify_all();
+            return next;
+        };
+        platform::SetConsoleTestHooks(std::move(hooks));
+    }
+
+    const auto push_ascii = [&](std::string_view text) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        for (const char ch : text) {
+            platform::KeyInput k;
+            k.kind = platform::KeyInput::Kind::Char;
+            k.ch = static_cast<char32_t>(static_cast<unsigned char>(ch));
+            key_queue.push_back(k);
+        }
+        key_cv.notify_all();
+    };
+    const auto push_key = [&](platform::KeyInput::Kind kind) {
+        std::lock_guard<std::mutex> lock(key_mutex);
+        platform::KeyInput k;
+        k.kind = kind;
+        key_queue.push_back(k);
+        key_cv.notify_all();
+    };
+    const auto wait_queue_drained = [&]() {
+        std::unique_lock<std::mutex> lock(key_mutex);
+        REQUIRE(key_cv.wait_for(lock, std::chrono::milliseconds(2000),
+                                [&]() { return key_queue.empty(); }));
+    };
+
+    cli::Theme theme;
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+    std::atomic<bool> cancel{false};
+
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingNow", 0);
+    {
+        cli::TurnInputListener listener(cancel, theme);
+        tracker.OnDelta("Streaming first turn...\n");
+        push_ascii("Q_ONE");
+        push_key(platform::KeyInput::Kind::Enter);
+        push_ascii("Q_TWO");
+        push_key(platform::KeyInput::Kind::Enter);
+        wait_queue_drained();
+
+        const auto queued_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (cli::SessionSteeringQueue().size() < 2 &&
+               std::chrono::steady_clock::now() < queued_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(cli::SessionSteeringQueue().size() == 2);
+
+        push_key(platform::KeyInput::Kind::Esc);
+        push_key(platform::KeyInput::Kind::Esc);
+        wait_queue_drained();
+
+        const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (!cancel.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < cancel_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(cancel.load());
+        CHECK(cli::SessionSteeringQueue().immediate_delivery_requested());
+        CHECK(cli::SessionSteeringQueue().size() == 2);
+        listener.Stop();
+    }
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    cli::SessionSteeringQueue().ClearImmediateDelivery();
+    const auto pumped_first =
+        cli::SessionSteeringQueue().ClaimFirstAutoSendable(cli::MessageTarget::Main());
+    REQUIRE(pumped_first.has_value());
+    CHECK(pumped_first->text == "Q_ONE");
+
+    cli::StreamBodyTracker tracker2(theme, /*enabled=*/true, /*silent=*/false);
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("ThinkingTurn2", 0);
+    tracker2.OnDelta("Answering first queued item...\n");
+    const std::string turn2_screen = screen.VisibleText();
+    CHECK(turn2_screen.find("Q_ONE") == std::string::npos);
+    CHECK(turn2_screen.find("Q_TWO") != std::string::npos);
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    CHECK(cli::SessionSteeringQueue().MarkCommittedOne(pumped_first->id));
+    const auto pumped_second =
+        cli::SessionSteeringQueue().ClaimFirstAutoSendable(cli::MessageTarget::Main());
+    REQUIRE(pumped_second.has_value());
+    CHECK(pumped_second->text == "Q_TWO");
+    CHECK(cli::SessionSteeringQueue().MarkCommittedOne(pumped_second->id));
+    CHECK(cli::SessionSteeringQueue().empty());
+}
+
+TEST_CASE("思考块回归: 顶部滚出可视区后不再重复 PaintNew 叠出第二段思考中,瞬时探屏失败仍能收折清尾") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    std::vector<cli::TranscriptItem> transcript;
+    cli::ToolDisplay display(transcript, theme, /*console=*/true, /*todo=*/nullptr, /*cancel=*/nullptr);
+
+    // 场景 1: 思考块画完后顶部被滚出可视区(OnScreenScrolledLocked),后续 delta 与 OnThinkingDone
+    // 不得重新 PaintNew 叠出第二段思考中块。
+    display.OnThinkingDelta("first line of thought\nsecond line\n*174 tokens*");
+    REQUIRE(display.painter.HasAnchor(1));
+    REQUIRE(display.painter.WasPainted(1));
+    {
+        std::lock_guard<std::mutex> lock(cli::StdoutWriteMutex());
+        display.painter.OnScreenScrolledLocked(100);
+    }
+    CHECK_FALSE(display.painter.HasAnchor(1));
+    CHECK(display.painter.WasPainted(1));
+    const std::string before_extra = screen.VisibleText();
+    display.OnThinkingDelta("\nmore thought after scroll");
+    display.OnThinkingDone();
+    CHECK(screen.VisibleText() == before_extra);
+
+    // 场景 2: 思考块收尾 OnThinkingDone 期间 GetScreenInfo 瞬时失败(如 macOS DSR 竞争/超时),
+    // 仍须按账面锚点原地收折并擦净露尾预览行,不得残留 "思考中" 或未渲染预览文本。
+    screen.Reset();
+    display.OnThinkingDelta("preview line alpha\npreview line beta\n*174 tokens*");
+    REQUIRE(screen.VisibleText().find("*174 tokens*") != std::string::npos);
+    screen.fail_screen_info.store(true, std::memory_order_release);
+    display.OnThinkingDone();
+    screen.fail_screen_info.store(false, std::memory_order_release);
+    const std::string after_done = screen.VisibleText();
+    CHECK(after_done.find("*174 tokens*") == std::string::npos);
+    CHECK(after_done.find("preview line beta") == std::string::npos);
+}
+
+TEST_CASE("底栏回归: 流式正文带工具分隔空行时 PrepareStreamBodyWriteLocked 清净脚注行,不留旧活动行残影") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    cli::StreamBodyTracker tracker(theme, /*enabled=*/true, /*silent=*/false);
+    cli::BeginStreamFooter(theme, /*enabled=*/true);
+    cli::BeginTurnActivity("UniqueActivityMarker", 0);
+
+    // 模拟工具/思考块收尾后紧接正文(separate_next_body_ = true):
+    // 正文单行不带 \n 时也要把分隔空行计入清行预算,不得覆盖进未清的底栏活动行。
+    tracker.OnToolBlockDone();
+    tracker.OnDelta("CleanBodyStart");
+    (void)cli::EndTurnActivity();
+    cli::EndStreamFooter();
+
+    const std::string visible = screen.VisibleText();
+    CHECK(visible.find("CleanBodyStart") != std::string::npos);
+    CHECK(visible.find("UniqueActivityMarker") == std::string::npos);
+}
+
+TEST_CASE("思考块显式收口回归: ItemCompleted(Thinking) 后紧接 TextDelta 必留空行且无露尾残影") {
+    VirtualScreen screen;
+    std::streambuf* const saved_cout = std::cout.rdbuf(cli::TermOut().rdbuf());
+    struct CoutRestore {
+        std::streambuf* buf;
+        ~CoutRestore() { std::cout.rdbuf(buf); }
+    } restore_cout{saved_cout};
+
+    const cli::Theme theme = cli::BuiltinTheme("dark");
+    std::vector<cli::TranscriptItem> transcript;
+    cli::ToolDisplay display(transcript, theme, /*console=*/true, /*todo=*/nullptr, /*cancel=*/nullptr);
+    cli::StreamBodyTracker body_tracker(theme, /*enabled=*/true, /*silent=*/false);
+    runtime::IdAuthority ids;
+    runtime::TurnCollector collector(ids, "turn-think-sep");
+    app::AgentViewRegistry registry;
+    app::TerminalTurnSink::Ingredients ing;
+    ing.display = &display;
+    ing.body_tracker = &body_tracker;
+    ing.view_collector = &collector;
+    ing.view_registry = &registry;
+    app::TerminalTurnSink sink(ing);
+    registry.BeginMainTurn(&collector, &sink.CommitMutex());
+    registry.SyncViewed(0);
+
+    runtime::TurnEventAdapter adapter("thread-think-sep", ids);
+    adapter.Attach([&](const runtime::ServerEvent& ev) { sink.Emit(ev); });
+    adapter.Start();
+    adapter.OnThinkingDelta("reasoning line one\n...actually know.\n\n*69 tokens*");
+    // TurnEventAdapter::OnTextDelta 会先发 ItemCompleted(Thinking) 再发 ItemDelta(Text);
+    // 挂着真实 AgentViewRegistry 时,ItemCompleted(Thinking) 不得因 revision=0 被误闸而跳过收折重画。
+    adapter.OnTextDelta("FirstAnswerLine");
+    sink.StopUiPump();
+    registry.DetachMainTurn();
+
+    int thinking_row = -1;
+    int answer_row = -1;
+    for (int r = 0; r < static_cast<int>(screen.rows.size()); ++r) {
+        const auto row = screen.RowText(r);
+        if (!row.has_value()) {
+            continue;
+        }
+        CHECK(row->find("*69 tokens*") == std::string::npos);
+        CHECK(row->find("思考中") == std::string::npos);
+        CHECK(row->find("Thinking") == std::string::npos);
+        if (row->find("Ctrl+O") != std::string::npos || row->find("ctrl+o") != std::string::npos) {
+            thinking_row = r;
+        }
+        if (row->find("FirstAnswerLine") != std::string::npos) {
+            answer_row = r;
+        }
+    }
+    REQUIRE(thinking_row >= 0);
+    REQUIRE(answer_row >= 0);
+    // 思考折叠行与正文首行之间必须隔着至少一行空行,不得粘连。
+    CHECK(answer_row >= thinking_row + 2);
 }

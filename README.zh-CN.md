@@ -151,6 +151,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 | Windows x64 | `lubancode-vX.Y.Z-windows-x64.zip` |
 | Linux x64 | `lubancode-vX.Y.Z-linux-x64.tar.gz` |
 | macOS arm64 | `lubancode-vX.Y.Z-macos-arm64.tar.gz` |
+| macOS x64 (Intel) | `lubancode-vX.Y.Z-macos-x64.tar.gz` |
 
 ### 从源码构建
 

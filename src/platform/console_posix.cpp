@@ -2,7 +2,8 @@
 //   探测:isatty;宽度/高度 ioctl TIOCGWINSZ;光标位 DSR("\x1b[6n" 问、
 //   "\x1b[<row>;<col>R" 答);光标定位 CUP;清行 ECH(擦 n 格);逐键读
 //   termios 原始模式 + ANSI 键序列解析(方向键 CSI A-D、Home/End、
-//   Shift+Tab=CSI Z、Alt+Enter=ESC+CR、退格 0x7f/0x08、Ctrl 键低位码)。
+//   Shift+Tab=CSI Z、Alt+Enter=ESC+CR、Shift/Alt+Enter 扩展 CSI(27;2;13~/
+//   13;2u)、Ctrl+J=0x0a 换行、退格 0x7f/0x08、Ctrl 键低位码)。
 //
 // 转义序列/DSR 应答都走 stdin,跟用户按键混在同一条流里:所有从 stdin 读
 // 字节的路径共用一个进程级的回压队列(PendingBytes)——DSR 等应答时读到
@@ -20,6 +21,7 @@
 // pty_probe.py:答 \x1b[6n、敲 CJK/退格/ESC/exit,逐键重画与体面退出全
 // 过)。真实终端模拟器上的长期交互体验、macOS 未经真机验证,待 CI 亮灯。
 #include "platform/console.hpp"
+#include "platform/console_sync_probe.hpp"
 #include "platform/csi_keys.hpp"
 
 #include <algorithm>
@@ -66,15 +68,8 @@ int ReadByteBlocking() {
     return b;
 }
 
-// 限时读一个字节(转义序列的后续字节等不等得到,用它分辨"裸 ESC"和
-// "序列开头")。返回 -1 = 超时/EOF。
-int ReadByteTimeout(int timeout_ms) {
-    auto& q = PendingBytes();
-    if (!q.empty()) {
-        const int b = q.front();
-        q.pop_front();
-        return b;
-    }
+// 直接从 STDIN_FILENO 限时读一个新到达字节(不掏 PendingBytes)。返回 -1 = 超时/EOF。
+int ReadRawStdinTimeout(int timeout_ms) {
     struct pollfd pfd{STDIN_FILENO, POLLIN, 0};
     const int pr = poll(&pfd, 1, timeout_ms);
     if (pr <= 0) {
@@ -89,6 +84,18 @@ int ReadByteTimeout(int timeout_ms) {
         return -1;
     }
     return b;
+}
+
+// 限时读一个字节(转义序列的后续字节等不等得到,用它分辨"裸 ESC"和
+// "序列开头")。返回 -1 = 超时/EOF。
+int ReadByteTimeout(int timeout_ms) {
+    auto& q = PendingBytes();
+    if (!q.empty()) {
+        const int b = q.front();
+        q.pop_front();
+        return b;
+    }
+    return ReadRawStdinTimeout(timeout_ms);
 }
 
 // 把一枚字节放回队头(Unicode/emoji 治理单 §3.5:UTF-8 坏续字节回退)。
@@ -262,6 +269,10 @@ KeyInput ParseSs3() {
 }  // namespace
 
 bool StdinIsInteractive() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->stdin_is_interactive) {
+        return hooks->stdin_is_interactive();
+    }
     return isatty(STDIN_FILENO) != 0;
 }
 
@@ -273,18 +284,21 @@ StdoutConsoleProbe ProbeStdoutConsole() {
     return probe;
 }
 
-// DECRQM(`CSI ?2026 $ p`)一问、DECRPM(`CSI ?2026;Ps $ y`)一答。应答走
-// stdin 与用户按键混流:发问、收答、回灌夹带的手艺与 GetScreenInfo 的
-// DSR 循环同一套(回压队列 PendingBytes + 按序回灌,一个键不丢)。答
-// Ps=1..4 是"认得这枚模式",0 是"不认得",都不再问;预算耗尽没答,按
-// "不会答"定案缓存——误伤方向安全:支持的终端被误判,走的只是降级路。
+// DECRQM(`CSI ?2026 $ p`)探测同步输出能力,详情见 console_sync_probe.hpp:
+//   1) 直连 Apple Terminal / GNU screen / dumb 等已知不兼容宿主先被动跳过,
+//      免得旧式 CSI 解析器遇到 `$` 提前截断而把末尾 `p` 印到屏幕上;
+//   2) 主动探测发 `\x1b[6n\x1b[?2026$p\x1b[6n`,用前后两枚 DSR 做完成栅栏与
+//      SSH 远端漏字自愈(不识 DECRQM 的合规终端见第二枚 CPR 即收口,不付 250ms;
+//      漏印 `p` 的终端按前后光标差当场擦净归位);
+//   3) 期间新到达的用户按键按序追加到 PendingBytes,一字节不丢。
 bool ProbeSyncOutputSupport() {
     static std::atomic<int> cached{0};  // 0=没问过,1=确认支持,2=确认不支持
     const int state = cached.load(std::memory_order_acquire);
     if (state != 0) {
         return state == 1;
     }
-    if (isatty(STDOUT_FILENO) == 0 || isatty(STDIN_FILENO) == 0) {
+    if (isatty(STDOUT_FILENO) == 0 || isatty(STDIN_FILENO) == 0 ||
+        ShouldSkipSyncOutputProbe(CollectSyncProbeEnv())) {
         cached.store(2, std::memory_order_release);
         return false;
     }
@@ -292,6 +306,15 @@ bool ProbeSyncOutputSupport() {
     // 不缓存,下轮再问),堵住短促的单键读取,不跟长菜单反向死等。
     std::unique_lock<std::recursive_timed_mutex> input_lock(ConsoleInputMutex(), std::defer_lock);
     if (!input_lock.try_lock_for(std::chrono::milliseconds(120))) {
+        return false;
+    }
+    if (const int after_lock = cached.load(std::memory_order_acquire); after_lock != 0) {
+        return after_lock == 1;
+    }
+    // 连纯 VT100 的 DSR 6n 光标查询都不答的宿主(SupportsScreenRepaint==false)
+    // 本就不会进入原地重画/TerminalBatch,绝不向它发带 `$` 的 DECRQM。
+    if (detail::ConsoleTestHooksIfAny() == nullptr && !SupportsScreenRepaint()) {
+        cached.store(2, std::memory_order_release);
         return false;
     }
     // 行缓冲模式下应答会被压到换行才放行,先进原始模式再问(同 DSR)。
@@ -302,100 +325,41 @@ bool ProbeSyncOutputSupport() {
         return false;
     }
 
-    std::cout << "\x1b[?2026$p" << std::flush;
+    std::cout << kPosixSyncProbeQuery << std::flush;
 
-    bool answered = false;
-    int mode_value = -1;
-    std::deque<unsigned char> stray;
-    const auto dump_seq = [&stray](std::deque<unsigned char>& seq) {
-        for (const unsigned char c : seq) {
-            stray.push_back(c);
+    SyncProbeStreamParser parser;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (!parser.done()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
         }
-    };
-    const int kTotalBudgetMs = 250;
-    int spent = 0;
-    while (spent < kTotalBudgetMs && !answered) {
-        const int b = ReadByteTimeout(50);
+        const long long remaining_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int slice_ms = static_cast<int>((std::min)(50LL, (std::max)(1LL, remaining_ms)));
+        const int b = ReadRawStdinTimeout(slice_ms);
         if (b < 0) {
-            spent += 50;
             continue;
         }
-        if (b != 0x1b) {
-            stray.push_back(static_cast<unsigned char>(b));
-            continue;
-        }
-        // 读到 ESC:配 "?2026;" 前缀,再收 <digit> $ y;哪一步走样,整段进
-        // 回压账,继续等下一个 ESC。
-        std::deque<unsigned char> seq{0x1b};
-        const int b2 = ReadByteTimeout(50);
-        if (b2 != '[') {
-            if (b2 >= 0) {
-                seq.push_back(static_cast<unsigned char>(b2));
-            }
-            dump_seq(seq);
-            continue;
-        }
-        seq.push_back('[');
-        bool prefix_ok = true;
-        for (const unsigned char want : {'?', '2', '0', '2', '6', ';'}) {
-            const int c = ReadByteTimeout(50);
-            if (c < 0) {
-                prefix_ok = false;
-                break;
-            }
-            seq.push_back(static_cast<unsigned char>(c));
-            if (c != want) {
-                prefix_ok = false;
-                break;
-            }
-        }
-        if (!prefix_ok) {
-            dump_seq(seq);
-            continue;
-        }
-        const int param = ReadByteTimeout(50);
-        if (param < '0' || param > '9') {
-            if (param >= 0) {
-                seq.push_back(static_cast<unsigned char>(param));
-            }
-            dump_seq(seq);
-            continue;
-        }
-        seq.push_back(static_cast<unsigned char>(param));
-        mode_value = param - '0';
-        const int dollar = ReadByteTimeout(50);
-        if (dollar != '$') {
-            if (dollar >= 0) {
-                seq.push_back(static_cast<unsigned char>(dollar));
-            }
-            dump_seq(seq);
-            mode_value = -1;
-            continue;
-        }
-        seq.push_back('$');
-        const int final_y = ReadByteTimeout(50);
-        if (final_y != 'y') {
-            if (final_y >= 0) {
-                seq.push_back(static_cast<unsigned char>(final_y));
-            }
-            dump_seq(seq);
-            mode_value = -1;
-            continue;
-        }
-        answered = true;
+        parser.Feed(static_cast<unsigned char>(b));
+    }
+    parser.Finish();
+
+    if (const std::string cleanup = parser.CleanupSequence(); !cleanup.empty()) {
+        std::cout << cleanup << std::flush;
     }
 
-    // 夹带的用户按键回灌队列(保持原始顺序,插在队头之前——它们比队列里
-    // 已有的字节先到)。
+    // 探针发出后从 stdin 新读到的用户按键追加在 PendingBytes 队尾——队列里
+    // 原先躺着的旧字节发生在本轮发问之前,按真实到达次序排在前面。
     auto& q = PendingBytes();
-    for (auto it = stray.rbegin(); it != stray.rend(); ++it) {
-        q.push_front(*it);
+    for (const unsigned char c : parser.stray()) {
+        q.push_back(c);
     }
 
     if (need_raw) {
         RestoreTermios(&saved_query);
     }
-    const bool supported = answered && mode_value >= 1 && mode_value <= 4;
+    const bool supported = parser.supported();
     cached.store(supported ? 1 : 2, std::memory_order_release);
     return supported;
 }
@@ -444,10 +408,10 @@ std::optional<ScreenInfo> GetScreenInfo() {
     }
 
     // 流式画屏调用本函数时已经持 stdout 锁；前台菜单却是先持输入锁再
-    // 画 stdout。这里限时等，堵住短促的单键读取，又不跟长菜单反向死等。
-    // 逐键编辑器本就持有同一把递归锁，同线程重入会立刻成功。
+    // 画 stdout。这里限时等，堵住短促的单键读取(含裸 ESC 30ms / UTF-8 续字节 50ms)，
+    // 又不跟长菜单反向死等。逐键编辑器本就持有同一把递归锁，同线程重入会立刻成功。
     std::unique_lock<std::recursive_timed_mutex> input_lock(ConsoleInputMutex(), std::defer_lock);
-    if (!input_lock.try_lock_for(std::chrono::milliseconds(75))) {
+    if (!input_lock.try_lock_for(std::chrono::milliseconds(150))) {
         return std::nullopt;
     }
 
@@ -626,11 +590,22 @@ bool WriteNativeRow(int x, int y, const NativeRowCell* cells, int cell_count) {
 }
 
 RawInputScope::RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        ok_ = true;
+        return;
+    }
+    std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
     ok_ = EnterRawTermios(&original_termios_);
 }
 
 RawInputScope::~RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (ok_) {
+        std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
         RestoreTermios(&original_termios_);
     }
 }
@@ -640,7 +615,17 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     if (CancelRequested()) {
         return KeyInput{};  // 停止请求已到:不开新的解析/粘贴等待,调用方自会收口
     }
-    const int b0 = ReadByteBlocking();
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->read_one_key) {
+        return hooks->read_one_key();
+    }
+    // 后台监听线程(设了 cancel_flag_)持 ConsoleInputMutex 调用 ReadOne:
+    // 首字节走有限切片读而非无限阻塞 ReadByteBlocking,即使遇上 poll 假唤醒或
+    // DSR 应答被并发读走的竞态,也绝不在空 stdin 上死锁输入互斥量或卡住 Stop() join。
+    const int b0 = (cancel_flag_ != nullptr) ? ReadByteSlice(kPasteCancelSliceMs) : ReadByteBlocking();
+    if (b0 == -2) {
+        return KeyInput{};  // 切片内无字节可读:按空事件放锁返回
+    }
     if (b0 < 0) {
         return std::nullopt;
     }
@@ -673,8 +658,15 @@ std::optional<KeyInput> KeyReader::ReadOne() {
         // 其余 Alt+<控制键> 组合暂不映射,整个吃掉。
         return KeyInput{};
     }
-    if (b0 == '\r' || b0 == '\n') {
+    if (b0 == '\r') {
         out.kind = KeyInput::Kind::Enter;
+        return out;
+    }
+    if (b0 == '\n') {
+        // 原始模式已关 ICRNL,普通回车发 \r,裸 \n(0x0a)即 Ctrl+J:翻成
+        // NewLine,让所有 POSIX/macOS 终端无需改 Option=Meta 或支持扩展
+        // CSI 也能稳定插换行。非 composer 读取里核心层会把 NewLine 当 Enter。
+        out.kind = KeyInput::Kind::NewLine;
         return out;
     }
     if (b0 == 0x7f || b0 == 0x08) {
@@ -768,6 +760,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
 }
 
 bool WaitForKeyEvent(int timeout_ms) {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->wait_for_key_event) {
+        return hooks->wait_for_key_event(timeout_ms);
+    }
     // PendingBytes 与 DSR 查询共账，先短拿一下所有权。抢不到说明别处正
     // 在读输入；最多候本次 poll 的同等时限再退，免得菜单持锁时监听线程
     // 空转烧 CPU。
@@ -785,11 +781,24 @@ bool WaitForKeyEvent(int timeout_ms) {
 }
 
 KeyListenScope::KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        active_ = true;
+        return;
+    }
+    // 与 GetScreenInfo/ProbeSyncOutputSupport 的临时原始模式进出串行,
+    // 防止 macOS/POSIX 下监听线程抓到临时 raw 快照后被 DSR 恢复成 ICANON|ECHO。
+    std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
     active_ = EnterRawTermios(&original_termios_);
 }
 
 KeyListenScope::~KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (active_) {
+        std::lock_guard<std::recursive_timed_mutex> lock(ConsoleInputMutex());
         RestoreTermios(&original_termios_);
     }
 }

@@ -576,8 +576,9 @@ std::string AssembleSystemPrompt(const PromptOptions& options, PromptSourceLedge
 
     // 模式段殿后(Plan 模式单):宿主内置,不看用户目录。Default 也注——
     // 模板里明说"旧 Plan 指令已结束",防模型带着上一档的规矩跑(单子:
-    // Codex 公开 issue 出过这类残留)。
-    {
+    // Codex 公开 issue 出过这类残留)。minimal_host_framing 下的非 Plan 极简
+    // 基线省去这段切换铺垫(Plan 模式仍必注只读硬合同)。
+    if (!options.minimal_host_framing || options.plan_mode) {
         const std::string mode_segment = ModeInstructionSegment(options.plan_mode);
         append(mode_segment);
         PromptSourceLedgerEntry entry;
@@ -587,13 +588,18 @@ std::string AssembleSystemPrompt(const PromptOptions& options, PromptSourceLedge
     }
     // 无人值守段压轴(one-shot):没人回答、不等确认、收尾实测、服务脱离
     // 会话起、交互程序改非交互写法。宿主内置,与模式段同一档不读用户目录。
+    // minimal_host_framing 下换纯环境事实句,不塞验证脚手架。
     if (options.unattended) {
         const std::string unattended_segment =
-            UnattendedInstructionSegment(options.language, options.time_budget_secs);
+            options.minimal_host_framing
+                ? MinimalUnattendedInstructionSegment(options.language, options.time_budget_secs)
+                : UnattendedInstructionSegment(options.language, options.time_budget_secs);
         append(unattended_segment);
         PromptSourceLedgerEntry entry;
-        entry.rel_path = UnattendedUsesChinese(options.language) ? "modes/unattended-zh.md"
-                                                                 : "modes/unattended-en.md";
+        entry.rel_path = options.minimal_host_framing
+                             ? "(minimal unattended)"
+                             : (UnattendedUsesChinese(options.language) ? "modes/unattended-zh.md"
+                                                                        : "modes/unattended-en.md");
         entry.origin = PromptModuleOrigin::EmbeddedHostPolicy;
         LedgerAdd(ledger, std::move(entry), unattended_segment, ledger_order++);
     }
@@ -634,6 +640,19 @@ std::string UnattendedInstructionSegment(const std::string& language, std::optio
         }
         segment += WallBudgetPromptLine(*time_budget_secs, UnattendedUsesChinese(language));
         segment += '\n';
+    }
+    return segment;
+}
+
+std::string MinimalUnattendedInstructionSegment(const std::string& language,
+                                                std::optional<int> time_budget_secs) {
+    const bool chinese = UnattendedUsesChinese(language);
+    std::string segment =
+        chinese ? "# 运行约束\n\n- 当前为非交互单发执行:无人回答提问或交互确认,请勿启动交互式程序,直接利用可用工具完成任务。"
+                : "# Execution Constraint\n\n- Non-interactive single-run mode: no human is present to answer questions or interactive prompts; do not launch interactive programs.";
+    if (time_budget_secs.has_value() && *time_budget_secs > 0) {
+        segment += '\n';
+        segment += WallBudgetPromptLine(*time_budget_secs, chinese);
     }
     return segment;
 }

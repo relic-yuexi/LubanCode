@@ -5,6 +5,7 @@
 
 #include "app/backend_stack.hpp"
 #include "cli/line_editor.hpp"
+#include "config/provider_catalog.hpp"
 
 namespace lubancode::app {
 
@@ -68,11 +69,13 @@ std::vector<lubancode::agent::ModelRoleSpec> BuildRoleSpecs(const lubancode::con
 ModelRouterService::ModelRouterService(const lubancode::config::ConfigResult& config_result,
                                        lubancode::api::Backend& main_backend,
                                        std::shared_ptr<std::string> current_model,
-                                       const std::string& active_provider)
+                                       const std::string& active_provider,
+                                       const lubancode::config::ModelCatalog* model_catalog)
     : config_result_(config_result),
       main_backend_(main_backend),
       current_model_(std::move(current_model)),
-      active_provider_(active_provider) {}
+      active_provider_(active_provider),
+      model_catalog_(model_catalog) {}
 
 lubancode::agent::ModelRouteTable ModelRouterService::Table() const {
     const auto specs = BuildRoleSpecs(config_result_);
@@ -97,10 +100,37 @@ lubancode::agent::ModelRoute ModelRouterService::RouteInfo(lubancode::agent::Tas
     return Table().RouteFor(kind);
 }
 
+lubancode::api::ReasoningConfig ModelRouterService::ResolveRouteReasoning(
+    const lubancode::agent::ModelRoute& route) const {
+    if (route.model.empty()) {
+        return {};
+    }
+    const auto derived = DeriveProviderRuntimeConfig(config_result_.config, route.provider, active_provider_);
+    if (!derived.has_value()) {
+        return {};
+    }
+    const lubancode::config::ModelCatalog* catalog = model_catalog_;
+    if (catalog == nullptr) {
+        if (!fallback_catalog_.has_value()) {
+            fallback_catalog_ = lubancode::config::LoadModelCatalog();
+        }
+        catalog = &*fallback_catalog_;
+    }
+    const std::string provider_name = route.provider.empty() ? active_provider_ : route.provider;
+    const auto* entry = catalog->FindByProviderAndSlug(provider_name, route.model);
+    if (entry == nullptr) {
+        return {};
+    }
+    return lubancode::config::AdaptReasoningForWire(entry->reasoning, derived->wire);
+}
+
 ModelRouterService::Routed ModelRouterService::Route(lubancode::agent::TaskKind kind) const {
     Routed routed;
     routed.route = RouteInfo(kind);
     routed.backend = BackendForProvider(routed.route.provider);
+    if (routed.backend != nullptr) {
+        routed.reasoning = ResolveRouteReasoning(routed.route);
+    }
     return routed;
 }
 
@@ -113,6 +143,7 @@ ModelRouterService::DetachedRouted ModelRouterService::RouteDetached(
         return routed;
     }
     routed.backend = lubancode::app::BuildBackend(*derived);
+    routed.reasoning = ResolveRouteReasoning(routed.route);
     return routed;
 }
 
@@ -133,6 +164,7 @@ ModelRouterService::SampleOutcome ModelRouterService::Sample(lubancode::agent::T
     sample.max_tokens = call.max_tokens;
     sample.output_schema = call.output_schema;  // 本地复检用,不上 wire(P1-A)
     sample.reasoning_effort = outcome.route.effort;
+    sample.reasoning = ResolveRouteReasoning(outcome.route);
     outcome.result = lubancode::agent::SampleModel(*outcome.backend, sample, options);
     // 记账:角色按默认映射;采样成没成都记(旧口径:调用点先记账再判错)。
     ledger_.Record(lubancode::agent::DefaultRoleForTask(kind), outcome.route.model, outcome.result.usage,
@@ -241,6 +273,39 @@ std::vector<std::string> FormatModelRolesTable(const lubancode::agent::ModelRout
         lines.push_back(std::move(line));
     }
     return lines;
+}
+
+std::optional<std::size_t> ResolveCompactWindowTokens(
+    const lubancode::agent::ModelRoute& compact_route,
+    const lubancode::config::Config& config,
+    const std::string& active_provider,
+    const std::string& session_model,
+    std::size_t session_window_tokens,
+    bool session_window_explicit,
+    const lubancode::config::ModelCatalog* catalog) {
+    if (compact_route.context_window.has_value()) {
+        return compact_route.context_window;
+    }
+    const bool same_as_session =
+        (compact_route.provider.empty() || compact_route.provider == active_provider) &&
+        !session_model.empty() && compact_route.model == session_model;
+    if (same_as_session && session_window_explicit && session_window_tokens > 0) {
+        return session_window_tokens;
+    }
+    if (!compact_route.provider.empty()) {
+        if (const auto* provider_entry =
+                lubancode::config::FindProvider(config.providers, compact_route.provider);
+            provider_entry != nullptr && provider_entry->model == compact_route.model &&
+            provider_entry->context_window_tokens > 0) {
+            return provider_entry->context_window_tokens;
+        }
+    }
+    if (catalog != nullptr) {
+        if (const auto* entry = catalog->FindBySlug(compact_route.model); entry != nullptr) {
+            return entry->context_window_tokens;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace lubancode::app

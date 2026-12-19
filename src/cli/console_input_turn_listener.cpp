@@ -122,6 +122,10 @@ void TurnInputListener::ThreadMain() {
     // ReadConsoleInputW，也得关 LINE/ECHO；否则字符仍躺到回车才放行，
     // conhost 还会把它画到 footer 的物理光标处。
     platform::KeyListenScope listen_scope;
+    // 流式期间同样启用 bracketed paste(?2004h):否则空闲 composer 退出时
+    // 发送的 ?2004l 会让终端在 turn 期间以裸 KEY_EVENT/换行投递粘贴内容,
+    // 多行粘贴的每一行都会被当作 Enter 逐条入队。
+    BracketedPasteScope paste_scope(!theme_.reset.empty());
     platform::KeyReader key_reader;  // 跨事件状态(代理对配对)整条线程存活
     // §9.3 停止可达:Stop() 置 stop_requested_ 后 join(),这枚旗让粘贴
     // 半包那类长等待(有界,总时限 2s/空闲 1s)在每个等待切片上提前弃
@@ -217,8 +221,17 @@ void TurnInputListener::ThreadMain() {
     std::chrono::steady_clock::time_point delete_armed_until{};
 
     // 每页 UI 状态的当前页标记(按代理状态投影单 P1):草稿存取对着它
-    // 换册;print_view_frame 换页时更新。
+    // 换册;print_view_frame 换页时更新。起手把当前页已有草稿(例如上一轮
+    // 自动发送排队消息时用户在输入框敲了一半的草稿)装回本地编辑器。
     int ui_state_page = CurrentAgentViewedTaskId();
+    RestorePageComposerDraft(ui_state_page, editor);
+    if (!editor.CurrentRenderState().line.empty()) {
+        RunUiSync([&] {
+            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+            SetStreamFooterComposer(editor.CurrentRenderState());
+            RedrawStreamFooterLocked();
+        });
+    }
     const auto print_view_frame = [&](int viewed_after, int tail_rows = 0) {
         // 换页事务(P2:收拢写者,原子换页)——整段经会话级 UI 调度提交
         //(RunUiSync:先排干队列余量,再在统一提交锁内就地执行)。五步:
@@ -257,21 +270,23 @@ void TurnInputListener::ThreadMain() {
                 const AgentViewKey key_old = AgentViewKeyFor(generation, ui_state_page);
                 const AgentViewKey key_new = AgentViewKeyFor(generation, viewed_after);
                 if (key_old != key_new) {
-                    AgentUiState leaving = AgentUiStates().Load(key_old);
-                    leaving.draft_text = Utf32ToUtf8(editor.CurrentRenderState().line);
-                    if (tail_rows > 0) {
-                        leaving.view_tail_rows = tail_rows;  // 滚动窗档随这一拍入册
-                    }
-                    AgentUiStates().Save(key_old, std::move(leaving));
-                    const AgentUiState entering = AgentUiStates().Load(key_new);
-                    if (!entering.draft_text.empty()) {
-                        editor.LoadText(Utf8ToUtf32(entering.draft_text));
+                    if (edit.has_value()) {
+                        // 换页前先把挂在半途的排队消息编辑事务按 Esc 还原解冻,
+                        // 不把排队编辑文本误写成旧页草稿。
+                        steering.CancelEdit(*edit);
+                        edit.reset();
                     } else {
-                        editor.BeginLine(/*composer=*/true);
+                        SavePageComposerDraft(ui_state_page, editor);
                     }
-                    edit.reset();
+                    if (tail_rows > 0) {
+                        AgentUiState leaving = AgentUiStates().Load(key_old);
+                        leaving.view_tail_rows = tail_rows;  // 滚动窗档随这一拍入册
+                        AgentUiStates().Save(key_old, std::move(leaving));
+                    }
+                    RestorePageComposerDraft(viewed_after, editor);
                     delete_armed = false;
                     ui_state_page = viewed_after;
+                    const AgentUiState entering = AgentUiStates().Load(key_new);
                     // 切回的页若存过滚动窗档(长页查看中途切走),首轮铺帧
                     // 用回那档——滚动锚点跨页保留(单子 §五"恢复草稿光标"的
                     // 滚动半边)。
@@ -328,6 +343,9 @@ void TurnInputListener::ThreadMain() {
     // 菜单)。footer.enabled 为假时这些都是空操作,
     // 退回老的"不回显、只 Enter 时整条落队"。
     auto refresh_footer = [&] {
+        if (!edit.has_value()) {
+            SavePageComposerDraft(ui_state_page, editor);
+        }
         // P2 收拢写者:footer 重画也是一次屏面动作,经调度提交(统一提交锁
         // 内落笔)。槽未接就地直走,与旧路一字不差。
         RunUiSync([&] {
@@ -485,6 +503,7 @@ void TurnInputListener::ThreadMain() {
     // 打断、双击退出"的通用约定(经 web 检索核实,见交活报告),1200ms 内
     // 认作"这是刚才那下的续拍"。
     constexpr auto kCtrlCDoubleTapWindow = std::chrono::milliseconds(1200);
+    bool was_repaint_suspended = false;
 
     while (!stop_requested_.load()) {
         // 没按键也要查：正在看的 subagent 若完成退场，心跳会先把状态切回
@@ -513,7 +532,9 @@ void TurnInputListener::ThreadMain() {
                 std::fflush(stderr);
             }
             SessionApprovalChannel().Resolve(approval->id, allowed);
-            // 菜单收场擦过屏面,footer 需要一帧补画(挂起解除后首帧)。
+            // 菜单若调过 ReadLineKeyByKey,其 BracketedPasteScope 退出时会发 ?2004l;
+            // 这里恢复 ?2004h,并补画 footer。
+            paste_scope.Reassert();
             refresh_footer();
         }
         // 先等“有键可读”，再去抢输入权。旧代码把这 50ms 等待也攥在锁
@@ -531,15 +552,29 @@ void TurnInputListener::ThreadMain() {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
+        // POSIX 下 WaitForKeyEvent(50) 在锁外 poll(STDIN_FILENO):UI 线程发 DSR(\x1b[6n)
+        // 的应答字节到达 stdin 时也会唤醒 poll,等这里拿到锁时应答已被 GetScreenInfo
+        // 读空。持锁后再做一次 0ms 非阻塞复核,若已无待读字节必须立即放锁跳过,否则
+        // 进 ReadOne 的阻塞 read 会长期霸占 ConsoleInputMutex,导致后续 GetScreenInfo
+        // 全部超时返回 nullopt、光标留在输入框里把流式正文打进 composer。
+        if (!platform::WaitForKeyEvent(0)) {
+            read_lock.unlock();
+            continue;
+        }
         // 阻塞式交互菜单(ask_user 选择菜单、工具确认……)开屏期间,键盘
         // 全归菜单一处:挂起计数>0 就算这一拍抢到了读权也不碰输入——
         // WaitForKeyEvent/ReadOne 一律不做,连"问题刚打印完、菜单还没抢到
         // 读权"的空窗期也不留给监听线程消费一枚键。菜单退出(计数归零)
         // 后流式排队输入、ESC 打断恢复原语义。
         if (RepaintSuspendActive()) {
+            was_repaint_suspended = true;
             read_lock.unlock();
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
+        }
+        if (was_repaint_suspended) {
+            was_repaint_suspended = false;
+            paste_scope.Reassert();
         }
         if (stop_requested_.load()) {
             break;
@@ -580,6 +615,12 @@ void TurnInputListener::ThreadMain() {
         }
 
         if (key->kind == PK::Esc) {
+            // 本轮已发起打断正在收尾:吸收收尾窗口内的连按 Esc,既避免重复打印
+            // "[已打断]",也防止多余按键残留在输入缓冲里把紧接着由会话泵自动送出的
+            // 下一轮排队消息误打断。
+            if (cancel_flag_.load(std::memory_order_acquire)) {
+                continue;
+            }
             // Esc 逐层退(规格四):队列编辑态先取消编辑;面板层再依次退两段
             // 确认/详情/代理焦点;三者都没有,这一下才打断当前流式响应——
             // 不可第一下便掐掉整轮。
@@ -649,6 +690,9 @@ void TurnInputListener::ThreadMain() {
                 steering.CancelEdit(*edit);
                 close_edit_clear();
                 refresh_footer();
+                continue;
+            }
+            if (cancel_flag_.load(std::memory_order_acquire)) {
                 continue;
             }
             if (steering.HasAnyDeliverable()) {
@@ -781,6 +825,10 @@ void TurnInputListener::ThreadMain() {
                 // 问题二提交门:改写成 slash 也要过忙碌排队门(白名单外/子代理
                 // 目标的命令不进队列),拒绝时编辑事务保持开着,正文留着再改。
                 const std::string edited_text = editor_text_utf8();
+                if (edited_text.empty()) {
+                    refresh_footer();
+                    continue;
+                }
                 if (!QueueTextAdmittedDuringBusy(edited_text, edit->target)) {
                     RunUiSync([&] {
                         std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
@@ -897,8 +945,21 @@ void TurnInputListener::ThreadMain() {
         if (const std::optional<KeyEvent> mapped = MapKey(*key); mapped.has_value()) {
             delete_armed = false;
             editor.HandleKey(*mapped);
+            if (!editor.CurrentRenderState().line.empty() && StreamFooterEnabled()) {
+                const std::vector<int> ids = panel_ids_now();
+                if (!ids.empty() && PanelSessionSlot().SnapshotFor(ids).viewed_task_id == 0) {
+                    // 与空闲 composer 同口径:在 main 页敲了正文即离开面板焦点,
+                    // 避免排队提交后按"Esc 打断并立即送"被残留面板焦点吞掉。
+                    PanelSessionSlot().Reset();
+                }
+            }
             refresh_footer();
         }
+    }
+    // 收口交接:非排队编辑态下把当前页尚未按 Enter 提交的草稿(含光标与大段粘贴占位)
+    // 落入 AgentUiStates,紧随其后的空闲 ReadLineKeyByKey 或下一轮自动派发原样接棒。
+    if (!edit.has_value()) {
+        SavePageComposerDraft(ui_state_page, editor);
     }
     // 交出还没了结的编辑事务:Stop() 在 join 之后读它并按 Esc 同款收尾。
     open_edit_ = edit;

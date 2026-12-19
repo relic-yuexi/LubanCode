@@ -189,6 +189,7 @@ GoalCloseoutResult CloseGoalIterationWithEvaluation(
     evaluator_options.provider = options.provider;
     evaluator_options.wire = options.wire;
     evaluator_options.reasoning_effort = options.reasoning_effort;
+    evaluator_options.reasoning = options.reasoning;
     evaluator_options.timeout_secs = options.timeout_secs;
     evaluator_options.max_tokens = options.max_tokens;
     evaluator_options.ledger.writer = &writer;

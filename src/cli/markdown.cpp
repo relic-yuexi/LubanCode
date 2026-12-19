@@ -631,7 +631,8 @@ bool DetectMarkdownStructure(const std::string& text) {
             consecutive_table = 0;
         }
     }
-    // 行内结构:成对的 ** 或成对的 `(整篇里数,不必同一行)。
+    // 行内结构:成对的 **、成对的 ` 或成对的 *斜体*(与 ParseInline 同口径:
+    // 单星号斜体须同行闭合、内容非空且首尾不是空格,防 "3 * 4 * 5" 误判)。
     std::size_t bold_marks = 0;
     for (std::size_t pos = text.find("**"); pos != std::string::npos; pos = text.find("**", pos + 2)) {
         ++bold_marks;
@@ -641,6 +642,36 @@ bool DetectMarkdownStructure(const std::string& text) {
     }
     if (std::count(text.begin(), text.end(), '`') >= 2) {
         return true;
+    }
+    for (const std::string& line : SplitLines(text)) {
+        for (std::size_t i = 0; i < line.size();) {
+            if (line[i] == '\\' && i + 1 < line.size()) {
+                i += 2;
+                continue;
+            }
+            if (line[i] == '*') {
+                if (i + 1 < line.size() && line[i + 1] == '*') {
+                    i += 2;
+                    continue;
+                }
+                std::size_t close = std::string::npos;
+                for (std::size_t j = i + 1; j < line.size(); ++j) {
+                    if (line[j] == '\\' && j + 1 < line.size()) {
+                        ++j;
+                        continue;
+                    }
+                    if (line[j] == '*') {
+                        close = j;
+                        break;
+                    }
+                }
+                if (close != std::string::npos && close > i + 1 &&
+                    line[i + 1] != ' ' && line[close - 1] != ' ') {
+                    return true;
+                }
+            }
+            ++i;
+        }
     }
     return false;
 }

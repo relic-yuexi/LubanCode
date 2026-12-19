@@ -216,6 +216,10 @@ nlohmann::json BuildV3Environment(const v3::V3Ledger& ledger, const BlobStore& b
     if (snapshot.contains("config_snapshot_redacted")) {
         environment["config_snapshot_redacted"] =
             RedactJsonValue(snapshot["config_snapshot_redacted"], "environment", findings);
+        if (environment["config_snapshot_redacted"].is_object() &&
+            environment["config_snapshot_redacted"].contains("harness")) {
+            environment["harness"] = environment["config_snapshot_redacted"]["harness"];
+        }
     }
     return environment;
 }
@@ -1014,6 +1018,11 @@ nlohmann::json BuildStreamHarnessRecord(const std::filesystem::path& session_dir
                         if (snapshot.contains("config_snapshot_redacted")) {
                             environment["config_snapshot_redacted"] = RedactJsonValue(
                                 snapshot["config_snapshot_redacted"], "environment", &findings);
+                            if (environment["config_snapshot_redacted"].is_object() &&
+                                environment["config_snapshot_redacted"].contains("harness")) {
+                                environment["harness"] =
+                                    environment["config_snapshot_redacted"]["harness"];
+                            }
                         }
                     }
                 }

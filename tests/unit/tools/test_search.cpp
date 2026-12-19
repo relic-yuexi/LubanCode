@@ -430,3 +430,98 @@ TEST_CASE("search: 缺少必填参数,报错不崩") {
     const Tool::Result result = tool.execute(input);
     CHECK(result.is_error);
 }
+
+TEST_CASE("search: ignore_case/context_lines/output_mode 参数校验") {
+    SearchTool tool;
+    {
+        nlohmann::json input = {{"mode", "grep"}, {"pattern", "x"}, {"ignore_case", "yes"}};
+        CHECK(tool.execute(input).is_error);
+    }
+    {
+        nlohmann::json input = {{"mode", "grep"}, {"pattern", "x"}, {"context_lines", -1}};
+        CHECK(tool.execute(input).is_error);
+    }
+    {
+        nlohmann::json input = {{"mode", "grep"}, {"pattern", "x"}, {"context_lines", 11}};
+        CHECK(tool.execute(input).is_error);
+    }
+    {
+        nlohmann::json input = {{"mode", "grep"}, {"pattern", "x"}, {"output_mode", "invalid"}};
+        CHECK(tool.execute(input).is_error);
+    }
+}
+
+TEST_CASE("search grep: ignore_case 忽略大小写") {
+    SEARCH_REQUIRE_RG();
+    TempDir dir;
+    dir.WriteFile("case.txt", "Alpha\nBETA\ngamma\n");
+
+    SearchTool tool;
+    nlohmann::json input;
+    input["mode"] = "grep";
+    input["pattern"] = "beta";
+    input["path"] = dir.Utf8Path();
+    input["ignore_case"] = true;
+    const Tool::Result result = tool.execute(input);
+
+    CHECK_FALSE(result.is_error);
+    CHECK(result.content.find("case.txt:2:BETA") != std::string::npos);
+}
+
+TEST_CASE("search grep: context_lines 附带上下文行") {
+    SEARCH_REQUIRE_RG();
+    TempDir dir;
+    dir.WriteFile("ctx.txt", "line1\nline2\nMATCH_ME\nline4\nline5\n");
+
+    SearchTool tool;
+    nlohmann::json input;
+    input["mode"] = "grep";
+    input["pattern"] = "MATCH_ME";
+    input["path"] = dir.Utf8Path();
+    input["context_lines"] = 1;
+    const Tool::Result result = tool.execute(input);
+
+    CHECK_FALSE(result.is_error);
+    CHECK(result.content.find("ctx.txt-2-line2") != std::string::npos);
+    CHECK(result.content.find("ctx.txt:3:MATCH_ME") != std::string::npos);
+    CHECK(result.content.find("ctx.txt-4-line4") != std::string::npos);
+    CHECK(result.content.find("line1") == std::string::npos);
+    CHECK(result.content.find("line5") == std::string::npos);
+}
+
+TEST_CASE("search grep: output_mode=files_with_matches 和 count") {
+    SEARCH_REQUIRE_RG();
+    TempDir dir;
+    dir.WriteFile("a.txt", "hit\nother\nhit again\n");
+    dir.WriteFile("b.txt", "only one hit\n");
+    dir.WriteFile("c.txt", "nothing here\n");
+
+    SearchTool tool;
+    {
+        nlohmann::json input = {
+            {"mode", "grep"},
+            {"pattern", "hit"},
+            {"path", dir.Utf8Path()},
+            {"output_mode", "files_with_matches"},
+        };
+        const Tool::Result result = tool.execute(input);
+        CHECK_FALSE(result.is_error);
+        CHECK(result.content.find("a.txt") != std::string::npos);
+        CHECK(result.content.find("b.txt") != std::string::npos);
+        CHECK(result.content.find("c.txt") == std::string::npos);
+        CHECK(result.content.find("hit again") == std::string::npos);
+    }
+    {
+        nlohmann::json input = {
+            {"mode", "grep"},
+            {"pattern", "hit"},
+            {"path", dir.Utf8Path()},
+            {"output_mode", "count"},
+        };
+        const Tool::Result result = tool.execute(input);
+        CHECK_FALSE(result.is_error);
+        CHECK(result.content.find("a.txt:2") != std::string::npos);
+        CHECK(result.content.find("b.txt:1") != std::string::npos);
+        CHECK(result.content.find("c.txt") == std::string::npos);
+    }
+}

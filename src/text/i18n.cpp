@@ -67,7 +67,14 @@ const Entry kZhCN[] = {
      "                         工具调用这些运行必需的上下文照样追加,不受影响。压过配置文件里的\n"
      "                         system_prompt_file 字段,也压过 ~/.lubancode/system_prompt.md\n"
      "  --reset-system-prompt  把 ~/.lubancode/system_prompt.md(法)还原成内置默认,旧文件挪成\n"
-     "                         system_prompt.md.bak(同 /prompt reset,只是不进交互、打结果就退)\n"},
+     "                         system_prompt.md.bak(同 /prompt reset,只是不进交互、打结果就退)\n"
+     "  --harness-profile <档> 评测分层预设:minimal(最薄提示+核心文件/命令四件套)、standard(单\n"
+     "                         Agent 标准 Coding+压缩+催验证)、full(全特性开启);选档默认开 hermetic\n"
+     "  --harness-features <表> 消融开关叠加(+开/-关,逗号分隔):memory,skills,lsp,mcp,plugins,web,\n"
+     "                         subagent,tool_search,ptc,compact,view_fold,goal_verify,todo,project_docs,hermetic\n"
+     "  --harness-tools <表>   工具面微调(+search,-write_file 增减,或无符号列表精确锁定白名单)\n"
+     "  --hermetic / --no-hermetic 强制开启/关闭本机个人材料(~/.lubancode 魂/法/提示词/全局插件)隔离\n"
+     "  --print-harness        打印解析后的 Harness 生效规格与 SHA-256 指纹(JSON)后退出\n"},
     {"help.scaffold",
      "魂法分家(首次启动自动生成,缺了每次启动补齐,已存在不覆盖):\n"
      "  ~/.lubancode/system_prompt.md  \"法\"——系统提示词人格段,改它定制行为;内容剥掉顶部注释后\n"
@@ -81,8 +88,8 @@ const Entry kZhCN[] = {
      "交互模式里,输入以 / 开头的一行走命令,不发给模型:\n"},
     {"help.keys",
      "输入与按键:\n"
-     "  Shift+Enter     输入框里插一个换行,写多行消息(Alt+Enter 同义;注意 Windows Terminal\n"
-     "                  默认把 Alt+Enter 绑成全屏切换、会吞掉这个键,用 Shift+Enter 最稳);\n"
+     "  Shift+Enter     输入框里插一个换行,写多行消息(Alt/Option+Enter、Ctrl+J 同义;\n"
+     "                  macOS 裸终端或 Windows Terminal 吞 Alt+Enter 时可用 Shift+Enter 或 Ctrl+J);\n"
      "                  Enter 把整段(多行拼换行)一次发出,空白内容按 Enter 原地不动\n"
      "  粘贴内容        1000 字符内直接显示;超过后折成 [粘贴内容 N 字符],提交时展开\n"
      "  ESC             流式回复期间按下:打断当前这轮回答,已出的半截话保留、下一轮能接着聊;\n"
@@ -149,8 +156,8 @@ const Entry kZhCN[] = {
      "派工任务书六件套模板(单子路径/范围红线/环境实情/纪律/完工标准/回报格式)见 "
      "docs/reference/agents.md;agent 工具的 template 参数同款套壳。\n"},
     {"slash_help.keys",
-     "多行输入:Shift+Enter 插换行(Alt+Enter 同义,但 Windows Terminal 默认把它绑成全屏\n"
-     "切换、会吞掉,推荐 Shift+Enter);Enter 发送整段;多行时首行的 / 是正文,不当命令。\n"
+     "多行输入:Shift+Enter 插换行(Alt/Option+Enter、Ctrl+J 同义,macOS 终端通用兜底用 Ctrl+J);\n"
+     "Enter 发送整段;多行时首行的 / 是正文,不当命令。\n"
      "排队消息:流式期间打字回车不另开一轮,排进输入框上方的待发队列,当前工具收尾后\n"
      "送进同一轮(队列区标题写明时机);Esc 打断并立即送;Shift+← 取回编辑(Enter 原位\n"
      "替换、Esc 还原、Del 再按一次删除)。\n"
@@ -205,14 +212,16 @@ const Entry kZhCN[] = {
     {"queue.title.end_of_turn", "待送消息:本轮收尾后送出 · {0} 取回编辑"},
     {"queue.title.immediate", "正在打断并送达……"},
     {"queue.title.editing", "正在编辑排队消息 · Enter 原位替换 · Esc 还原 · Del 再按一次删除"},
+    {"queue.title.paused", "排队消息待处置:不会自动送出 · {0} 取回按 Enter 重发,或按两次 Del 删除"},
     {"queue.mark.editing", "[编辑中] "},
     {"queue.mark.target", "[#{0}] "},
     {"queue.mark.target_gone", "[目标已结束] "},
     {"queue.mark.failed", "[发送失败] "},
     {"queue.mark.claimed", "[送达中] "},
     {"queue.mark.expired", "[已过期·未赶上本轮] "},
+    {"queue.mark.paused_cancel", "[已暂停·上轮已打断] "},
     {"queue.steer_expired_head", "{0} 条排队消息未赶上本轮(没有下一次模型请求),留在队里等你处置:取回改写再排,或删除。不会自动转成下一轮输入。"},
-    {"queue.followup_suppressed", "上一轮被打断,排队的 followup 不自动续轮(要用就重新发送)。"},
+    {"queue.followup_suppressed", "上一轮已打断,排队消息已暂停自动发送(Shift+← 取回按 Enter 即可送出,或按两次 Del 删除)。"},
     {"queue.commit_conflict", "这条消息已送达或已变动,修改未保存;编辑器里的正文保留为新消息。"},
     {"queue.edit_blocks_panel", "先 Enter/Esc 了结排队消息的编辑,再操作面板。"},
     {"queue.delete_armed", "再按一次 Del 删除这条排队消息(Esc/超时取消)"},
@@ -232,7 +241,12 @@ const Entry kZhCN[] = {
     {"footer.repaint_unsupported",
      "[此终端不支持忙时重绘,流式期间不画输入框;键入照收(排队),Esc 照常打断]"},
     {"spinner.thinking", "思考中"},
+    {"spinner.retrying", "思考中 · 重试 {0}/{1}"},
+    {"spinner.retrying_backoff", "思考中 · 重试 {0}/{1} (退避 {2}s · {3})"},
+    {"spinner.retrying_backoff_plain", "思考中 · 重试 {0}/{1} (退避 {2}s)"},
+    {"spinner.retry_stderr", "[重试 {0}/{1}] 请求失败({2}),退避 {3}s 后自动重试…"},
     {"spinner.stopping", "正在停…"},
+    {"footer.retry_note", " · 重试 {0} 次"},
 
     // ---- 子代理状态条(#52,#三:凑齐工具次数/token/耗时三个数字) ----
     {"agent_status.state_running", "运行中"},
@@ -613,6 +627,16 @@ const Entry kZhCN[] = {
     {"provider_wizard.extra_body.not_object", "得是一个 JSON object(花括号包着的键值对),再输一遍(直接回车跳过)。"},
     {"provider_wizard.extra_body.unset", "(未设置)"},
     {"provider_wizard.extra_body.summary", "{0}键"},
+    {"provider_wizard.user_agent.hint",
+     "客户端标识 User-Agent(可选,用于兼容校验客户端身份的 Coding Plan 或中转服务):"},
+    {"provider_wizard.user_agent.unset", "(默认)"},
+    {"provider_wizard.user_agent.opt_default", "(默认) 不覆盖 User-Agent"},
+    {"provider_wizard.user_agent.desc_default", "保持底层 HTTP 默认请求头"},
+    {"provider_wizard.user_agent.opt_custom", "自定义输入 User-Agent…"},
+    {"provider_wizard.user_agent.desc_custom", "手动填写任意 User-Agent 字符串"},
+    {"provider_wizard.user_agent.custom_hint", "输入自定义 User-Agent 字符串(也可输入预设名如 claude-code/kimi-cli,或 clear 清空):"},
+    {"provider_wizard.user_agent.prompt", "User-Agent: "},
+    {"provider_wizard.model.opt_user_agent", "切换 User-Agent 后重试(适配客户端身份校验)"},
     {"provider_wizard.summary.name", "1) name       = {0}"},
     {"provider_wizard.summary.wire", "2) wire       = {0}"},
     {"provider_wizard.summary.base_url", "3) base_url   = {0}"},
@@ -620,12 +644,13 @@ const Entry kZhCN[] = {
     {"provider_wizard.summary.model", "5) model      = {0}"},
     {"provider_wizard.summary.effort", "6) effort     = {0}"},
     {"provider_wizard.summary.extra_body", "7) extra_body = {0}"},
+    {"provider_wizard.summary.user_agent", "8) user_agent = {0}"},
     {"provider_wizard.summary.window", "   window     = {0}"},
-    {"provider_wizard.confirm.hint", "Enter 直接保存当前配置 · 1-7 修改对应项 · n 放弃"},
+    {"provider_wizard.confirm.hint", "Enter 直接保存当前配置 · 1-8 修改对应项 · n 放弃"},
     {"provider_wizard.confirm.prompt", "选择（直接回车保存）: "},
-    {"provider_wizard.confirm.bad_number", "请输入 1-7;不修改就直接回车保存,输入 n 放弃。"},
+    {"provider_wizard.confirm.bad_number", "请输入 1-8;不修改就直接回车保存,输入 n 放弃。"},
 
-    // ---- /provider edit 向导(容错单):同一套八步面板,全字段预填 ----
+    // ---- /provider edit 向导(容错单):同一套九步面板,全字段预填 ----
     {"provider_wizard.edit.title", "编辑 provider"},
     {"provider_wizard.edit.name_locked", "1) name       = {0}(不支持改名)"},
     {"provider_wizard.edit.no_rename", "edit 不改名字;要换名字,先删了再添。"},
@@ -636,6 +661,7 @@ const Entry kZhCN[] = {
     {"provider_wizard.edit.diff.model", "5) model      = {0} → {1}"},
     {"provider_wizard.edit.diff.effort", "6) effort     = {0} → {1}"},
     {"provider_wizard.edit.diff.extra_body", "7) extra_body = {0} → {1}"},
+    {"provider_wizard.edit.diff.user_agent", "8) user_agent = {0} → {1}"},
     {"provider_wizard.edit.diff_none", "本次没有字段改动;回车原样写回,n 放弃。"},
     {"provider_wizard.edit.model.hint", "输入新模型名,回车保留当前值(编辑模式不拉列表)。"},
     {"provider_wizard.cancelled", "已取消,没有写入任何配置。"},
@@ -691,6 +717,7 @@ const Entry kZhCN[] = {
     {"slash.desc.help", "列出所有命令"},
     {"slash.desc.model", "拉模型列表选;/model 名字 直接切;/model cheap 名字 设后台档;/model roles 看任务路由"},
     {"slash.desc.provider", "列、添、切、删、改、刷模型服务端;/provider add|list|switch|remove|set|refresh"},
+    {"slash.desc.user_agent", "看/切模型请求 User-Agent(内置常见编程软件预设或自定义字符串;/ua 同义)"},
     {"slash.desc.config", "打印当前生效配置和本会话在用的 model"},
     {"slash.desc.update", "检查 GitHub 最新 Release；升级时同步程序与官方技能"},
     {"slash.desc.init", "在项目根生成 AGENTS.md，并让本会话立即采用"},
@@ -1147,7 +1174,7 @@ const Entry kZhCN[] = {
     {"error.unexpected", "未预料的异常: {0}"},
     {"error.fatal_category", "进程将以非零码退出。错误类别: "},
     {"error.fatal_session_hint", "会话流水存档目录: {0}(已落盘部分可用 --continue 续接)"},
-    {"error.unknown_command", "不认得命令 {0},试试 /help"},
+    {"error.unknown_command", "不认得命令 {0}，试试 /help"},
     {"error.wizard_incomplete", "配置向导未完成,退出。"},
     {"error.system_prompt_arg", "--system-prompt 后面要跟一个文件路径"},
     {"image.attached", "[图片] 已附 {0} ({1}x{2})"},
@@ -1802,14 +1829,16 @@ const Entry kZhCN[] = {
      "  /provider add                          进分步向导(裸敲)\n"
      "  /provider add <名字>                    进分步向导(名字先给上,跳过第一问)\n"
      "  /provider add <名字> <base_url> <anthropic|responses|chat_completions> [--key-env 环境变量名] [--key 明文key] "
-     "[--model 默认模型] [--effort 推理档位] [--window 大小]\n"
+     "[--model 默认模型] [--effort 推理档位] [--window 大小] [--user-agent UA或预设]\n"
      "  /provider switch <名字> [模型]\n"
      "  /provider remove <名字>\n"
      "  /provider set <名字> native_web_search on|off   开关服务端原生联网搜索(也认 true/false、1/0)\n"
+     "  /provider set <名字> prompt_caching on|off      开关 Anthropic 显式前缀缓存断点(cache_control)\n"
      "  /provider set <名字> extra_body <JSON object>   设置该端每次请求要附带的额外顶层字段(浅合并,"
      "覆盖内置字段;传 {} 或空清掉)\n"
      "  /provider set <名字> extra_header <头名> <值>    设置该端每次请求要附带的额外 HTTP 头(同名覆盖"
-     "内置头;值留空删掉这条)"},
+     "内置头;值留空删掉这条)\n"
+     "  /provider set <名字> user_agent <预设或UA>       设置该端模型请求的 User-Agent(传 clear/default 清空)"},
     {"cmd.provider.empty", "还没有配 provider。用 /provider add 添一个。"},
     {"cmd.provider.header", "已配 provider:"},
     {"cmd.provider.line", "  - {0} [{1}] {2}; model={3}; window={4}; {5}{6}{7}"},
@@ -1818,8 +1847,10 @@ const Entry kZhCN[] = {
     {"cmd.provider.extra_api_key", "; api_key={0}"},
     {"cmd.provider.extra_effort", "; effort={0}"},
     {"cmd.provider.extra_web_search", "; native_web_search=on"},
+    {"cmd.provider.extra_prompt_caching", "; prompt_caching=on"},
     {"cmd.provider.extra_body_hint", "; extra_body={0}键"},
     {"cmd.provider.extra_headers_hint", "; extra_headers={0}条"},
+    {"cmd.provider.extra_user_agent", "; user_agent={0}"},
     {"cmd.provider.added", "已添 provider {0},写进全局配置 {1}。"},
     {"cmd.provider.add_cancelled", "已取消,没有添加 provider。"},
     {"cmd.provider.add_failed", "添 provider 失败: {0}"},
@@ -1851,9 +1882,9 @@ const Entry kZhCN[] = {
     {"cmd.provider.usage_short.refresh", "用法: /provider refresh"},
     {"cmd.provider.usage_short.add",
      "用法: /provider add [名字](进向导),或 /provider add <名字> <base_url> <anthropic|responses|chat_"
-     "completions> [--key-env 变量名] [--key 明文key] [--model 模型] [--effort 档位] [--window 大小]"},
+     "completions> [--key-env 变量名] [--key 明文key] [--model 模型] [--effort 档位] [--window 大小] [--user-agent UA]"},
     {"cmd.provider.usage_short.remove", "用法: /provider remove <名字>"},
-    {"cmd.provider.usage_short.set", "用法: /provider set <名字> <字段> <值>(字段: auth、native_web_search、extra_body、extra_header)"},
+    {"cmd.provider.usage_short.set", "用法: /provider set <名字> <字段> <值>(字段: auth、native_web_search、prompt_caching、extra_body、extra_header、user_agent)"},
     {"cmd.provider.usage_short.edit", "用法: /provider edit <名字>(裸敲开选择列表)"},
 
     // ---- /provider edit(容错单) ----
@@ -1916,11 +1947,24 @@ const Entry kZhCN[] = {
     {"cmd.provider.set_failed", "设置 provider 失败: {0}"},
     {"cmd.provider.commit_unconfirmed",
      "注意: {0} 的新内容已写进文件并可见,但断电耐久未确认(目录刷盘失败)——按已提交处理,不回滚。"},
-    {"cmd.provider.set_unknown_field", "不认得的字段: {0}(眼下只认 native_web_search、extra_body、extra_header、auth)"},
+    {"cmd.provider.set_unknown_field", "不认得的字段: {0}(眼下只认 native_web_search、prompt_caching、extra_body、extra_header、user_agent、auth)"},
     {"cmd.provider.set_active_applied", "provider {0} 正在用，已立即生效，不用再 /provider switch。"},
     {"cmd.provider.extra_body_invalid_json", "extra_body 不是合法 JSON: {0}"},
     {"cmd.provider.extra_body_not_object", "extra_body 得是一个 JSON object(花括号包着的键值对),不是别的类型。"},
     {"cmd.provider.extra_header_name_missing", "extra_header 得跟一个头名字,不能光给值。"},
+    {"cmd.ua.current_default", "当前 User-Agent: (默认,不覆盖)"},
+    {"cmd.ua.current_value", "当前 User-Agent: {0}"},
+    {"cmd.ua.presets_header", "内置软件预设(可用 /ua <预设名> 或 /ua <自定义字符串>,/ua clear 恢复默认):"},
+    {"cmd.ua.menu_hint", "↑↓ 选择预设  Enter 立即应用并保存  Esc 取消"},
+    {"cmd.ua.custom_prompt", "输入自定义 User-Agent(留空取消): "},
+    {"cmd.ua.cancelled", "已取消,User-Agent 未改动。"},
+    {"cmd.ua.invalid", "设置 User-Agent 失败: {0}"},
+    {"cmd.ua.saved_provider", "已把 provider {0} 的 User-Agent 设为 {1},写进 {2}(本会话已生效)。"},
+    {"cmd.ua.cleared_provider", "已清空 provider {0} 的自定义 User-Agent,写进 {1}(恢复默认)。"},
+    {"cmd.ua.saved_config", "已把 User-Agent 设为 {0},写进 {1}(本会话已生效)。"},
+    {"cmd.ua.cleared_config", "已清空自定义 User-Agent,写进 {0}(恢复默认)。"},
+    {"cmd.ua.session_only", "本会话已把 User-Agent 设为 {0}(未找到可写配置文件,仅本次会话生效)。"},
+    {"cmd.ua.cleared_session_only", "本会话已恢复默认 User-Agent(未找到可写配置文件,仅本次会话生效)。"},
 
     // ---- /soul、/prompt ----
     {"soul.unavailable", "[soul] 无法读取 {0},已按无魂运行。"},
@@ -2229,7 +2273,14 @@ const Entry kEn[] = {
      "                         ~/.lubancode/system_prompt.md\n"
      "  --reset-system-prompt  restore ~/.lubancode/system_prompt.md to the built-in default; the old\n"
      "                         file is kept as system_prompt.md.bak (same as /prompt reset, but\n"
-     "                         non-interactive: prints the result and exits)\n"},
+     "                         non-interactive: prints the result and exits)\n"
+     "  --harness-profile <p>  evaluation harness tier: minimal (thin prompt + 4 core file/shell tools),\n"
+     "                         standard (single-agent coding + compaction + verify nudge), or full\n"
+     "  --harness-features <f> ablation toggles (+on/-off, comma-separated): memory,skills,lsp,mcp,plugins,\n"
+     "                         web,subagent,tool_search,ptc,compact,view_fold,goal_verify,todo,project_docs,hermetic\n"
+     "  --harness-tools <list> fine-grained tool delta (+search,-write_file) or exact allowlist\n"
+     "  --hermetic / --no-hermetic toggle isolation from personal ~/.lubancode prompts/soul/extensions\n"
+     "  --print-harness        print the resolved harness spec and SHA-256 digest as JSON and exit\n"},
     {"help.scaffold",
      "Prompt scaffold (auto-generated on first launch, re-created if missing, never overwritten):\n"
      "  ~/.lubancode/system_prompt.md  the \"law\" - persona segment of the system prompt; edit it to\n"
@@ -2246,8 +2297,8 @@ const Entry kEn[] = {
      "In interactive mode, a line starting with / runs a command instead of being sent to the model:\n"},
     {"help.keys",
      "Input and keys:\n"
-     "  Shift+Enter     insert a newline in the input box (Alt+Enter works too, but Windows Terminal\n"
-     "                  binds it to fullscreen by default; Shift+Enter is safest); Enter sends the\n"
+     "  Shift+Enter     insert a newline in the input box (Alt/Option+Enter and Ctrl+J work too;\n"
+     "                  Ctrl+J works reliably in every macOS/POSIX terminal); Enter sends the\n"
      "                  whole message; Enter on blank input does nothing\n"
      "  Paste content up to 1000 chars stays visible; larger pastes collapse and expand on submit\n"
      "  ESC             during streaming: interrupt this turn (partial output is kept); when idle:\n"
@@ -2321,8 +2372,8 @@ const Entry kEn[] = {
      "facts / discipline / done criteria / report format) see docs/reference/agents.md; the agent\n"
      "tool's template parameter wraps the same shell.\n"},
     {"slash_help.keys",
-     "Multi-line input: Shift+Enter inserts a newline (Alt+Enter too, but Windows Terminal may\n"
-     "swallow it; Shift+Enter is recommended); Enter sends the whole message; on multi-line input\n"
+     "Multi-line input: Shift+Enter inserts a newline (Alt/Option+Enter and Ctrl+J too; Ctrl+J\n"
+     "works in all macOS/POSIX terminals); Enter sends the whole message; on multi-line input\n"
      "a leading / is treated as text, not a command.\n"
      "Queued messages: typing+Enter during streaming queues the line above the input box and it\n"
      "is delivered into the same turn after the current tool call (the queue title states the\n"
@@ -2379,15 +2430,17 @@ const Entry kEn[] = {
     {"queue.title.end_of_turn", "Queued: sent when this turn ends · {0} to edit"},
     {"queue.title.immediate", "Interrupting and sending now..."},
     {"queue.title.editing", "Editing a queued message · Enter replaces in place · Esc restores · Del twice deletes"},
+    {"queue.title.paused", "Queued messages paused: will not auto-send · {0} to edit & Enter to send, or Del twice to delete"},
     {"queue.mark.editing", "[editing] "},
     {"queue.mark.target", "[#{0}] "},
     {"queue.mark.target_gone", "[target finished] "},
     {"queue.mark.failed", "[send failed] "},
     {"queue.mark.claimed", "[delivering] "},
     {"queue.mark.expired", "[expired · missed this turn] "},
+    {"queue.mark.paused_cancel", "[paused · turn interrupted] "},
     {"queue.steer_expired_head",
      "{0} queued message(s) missed this turn (no further model request); kept in the queue for you to edit and re-queue, or delete. They will NOT auto-start a next turn."},
-    {"queue.followup_suppressed", "Previous turn was interrupted; queued followups do not auto-start a new turn (re-send if you want them)."},
+    {"queue.followup_suppressed", "Previous turn was interrupted; queued messages are paused (press Shift+Left then Enter to send, or Del twice to delete)."},
     {"queue.commit_conflict", "This message was already delivered or changed; your edit was not saved. The text stays as a new message."},
     {"queue.edit_blocks_panel", "Finish or cancel the queued-message edit (Enter/Esc) before using the panel."},
     {"queue.delete_armed", "Press Del again to delete this queued message (Esc/timeout cancels)"},
@@ -2409,7 +2462,12 @@ const Entry kEn[] = {
     {"footer.repaint_unsupported",
      "[This terminal cannot repaint while streaming; no input box during streaming. Typing still queues, Esc still interrupts]"},
     {"spinner.thinking", "Working"},
+    {"spinner.retrying", "Working · retry {0}/{1}"},
+    {"spinner.retrying_backoff", "Working · retry {0}/{1} (backoff {2}s · {3})"},
+    {"spinner.retrying_backoff_plain", "Working · retry {0}/{1} (backoff {2}s)"},
+    {"spinner.retry_stderr", "[retry {0}/{1}] request failed ({2}), retrying in {3}s..."},
     {"spinner.stopping", "Stopping..."},
+    {"footer.retry_note", " · retried {0}x"},
     {"ask_user.other", "Other (type your own answer)"},
     {"ask_user.discuss", "Chat about this"},
     {"ask_user.panel_title", "Your input is needed"},
@@ -2840,6 +2898,17 @@ const Entry kEn[] = {
      "Must be a JSON object (key-value pairs in braces); try again (leave blank to skip)."},
     {"provider_wizard.extra_body.unset", "(not set)"},
     {"provider_wizard.extra_body.summary", "{0} key(s)"},
+    {"provider_wizard.user_agent.hint",
+     "Client User-Agent (optional, for Coding Plans or relays that check client identity):"},
+    {"provider_wizard.user_agent.unset", "(default)"},
+    {"provider_wizard.user_agent.opt_default", "(Default) Do not override User-Agent"},
+    {"provider_wizard.user_agent.desc_default", "keep the default underlying HTTP header"},
+    {"provider_wizard.user_agent.opt_custom", "Custom User-Agent…"},
+    {"provider_wizard.user_agent.desc_custom", "type any custom User-Agent string"},
+    {"provider_wizard.user_agent.custom_hint",
+     "Enter a custom User-Agent string (preset names like claude-code/kimi-cli or 'clear' also work):"},
+    {"provider_wizard.user_agent.prompt", "User-Agent: "},
+    {"provider_wizard.model.opt_user_agent", "Change User-Agent and retry (for client allowlists)"},
     {"provider_wizard.summary.name", "1) name       = {0}"},
     {"provider_wizard.summary.wire", "2) wire       = {0}"},
     {"provider_wizard.summary.base_url", "3) base_url   = {0}"},
@@ -2847,12 +2916,13 @@ const Entry kEn[] = {
     {"provider_wizard.summary.model", "5) model      = {0}"},
     {"provider_wizard.summary.effort", "6) effort     = {0}"},
     {"provider_wizard.summary.extra_body", "7) extra_body = {0}"},
+    {"provider_wizard.summary.user_agent", "8) user_agent = {0}"},
     {"provider_wizard.summary.window", "   window     = {0}"},
-    {"provider_wizard.confirm.hint", "Enter saves the current settings · 1-7 edits an item · n aborts"},
+    {"provider_wizard.confirm.hint", "Enter saves the current settings · 1-8 edits an item · n aborts"},
     {"provider_wizard.confirm.prompt", "Choose (press Enter to save): "},
-    {"provider_wizard.confirm.bad_number", "Enter 1-7; press Enter without typing to save, or enter n to abort."},
+    {"provider_wizard.confirm.bad_number", "Enter 1-8; press Enter without typing to save, or enter n to abort."},
 
-    // ---- /provider edit wizard (typo unit): same eight panels, prefilled ----
+    // ---- /provider edit wizard (typo unit): same nine panels, prefilled ----
     {"provider_wizard.edit.title", "Edit provider"},
     {"provider_wizard.edit.name_locked", "1) name       = {0} (rename not supported)"},
     {"provider_wizard.edit.no_rename", "Renaming is not supported here; remove and re-add instead."},
@@ -2863,6 +2933,7 @@ const Entry kEn[] = {
     {"provider_wizard.edit.diff.model", "5) model      = {0} → {1}"},
     {"provider_wizard.edit.diff.effort", "6) effort     = {0} → {1}"},
     {"provider_wizard.edit.diff.extra_body", "7) extra_body = {0} → {1}"},
+    {"provider_wizard.edit.diff.user_agent", "8) user_agent = {0} → {1}"},
     {"provider_wizard.edit.diff_none", "No field changed; Enter writes it back unchanged, n aborts."},
     {"provider_wizard.edit.model.hint", "Type a new model name; Enter keeps the current one (no list fetch in edit)."},
     {"provider_wizard.cancelled", "Cancelled; nothing was written."},
@@ -2928,6 +2999,8 @@ const Entry kEn[] = {
      "shows task routing"},
     {"slash.desc.provider",
      "list, add, switch, remove, set, or refresh the provider catalog; /provider add|list|switch|remove|set|refresh"},
+    {"slash.desc.user_agent",
+     "show/switch model request User-Agent (coding tool presets or custom string; /ua alias)"},
     {"slash.desc.config", "print the effective configuration and the session model"},
     {"slash.desc.update", "check the latest GitHub Release; upgrades sync the program and official skills"},
     {"slash.desc.init", "create AGENTS.md at the project root and load it now"},
@@ -3724,15 +3797,17 @@ const Entry kEn[] = {
      "  /provider add                          step-by-step wizard (bare)\n"
      "  /provider add <name>                    step-by-step wizard (name given up front, skips the first question)\n"
      "  /provider add <name> <base_url> <anthropic|responses|chat_completions> [--key-env ENV] [--key API_KEY] [--model MODEL] "
-     "[--effort LEVEL] [--window SIZE]\n"
+     "[--effort LEVEL] [--window SIZE] [--user-agent UA_OR_PRESET]\n"
      "  /provider switch <name> [model]\n"
      "  /provider remove <name>\n"
      "  /provider set <name> native_web_search on|off   toggle server-side native web search "
      "(also accepts true/false, 1/0)\n"
+     "  /provider set <name> prompt_caching on|off      toggle Anthropic explicit prompt caching breakpoints\n"
      "  /provider set <name> extra_body <JSON object>   extra top-level request fields to attach on every "
      "request (shallow merge, overrides built-in fields; pass {} or empty to clear)\n"
      "  /provider set <name> extra_header <Header-Name> <value>   extra HTTP header to attach on every request "
-     "(same name overrides a built-in header; empty value deletes it)"},
+     "(same name overrides a built-in header; empty value deletes it)\n"
+     "  /provider set <name> user_agent <preset|UA>     set User-Agent for model requests (pass clear/default to reset)"},
     {"cmd.provider.empty", "No providers are configured. Use /provider add to add one."},
     {"cmd.provider.header", "Configured providers:"},
     {"cmd.provider.line", "  - {0} [{1}] {2}; model={3}; window={4}; {5}{6}{7}"},
@@ -3741,8 +3816,10 @@ const Entry kEn[] = {
     {"cmd.provider.extra_api_key", "; api_key={0}"},
     {"cmd.provider.extra_effort", "; effort={0}"},
     {"cmd.provider.extra_web_search", "; native_web_search=on"},
+    {"cmd.provider.extra_prompt_caching", "; prompt_caching=on"},
     {"cmd.provider.extra_body_hint", "; extra_body={0} key(s)"},
     {"cmd.provider.extra_headers_hint", "; extra_headers={0} entr(y/ies)"},
+    {"cmd.provider.extra_user_agent", "; user_agent={0}"},
     {"cmd.provider.added", "Added provider {0} and saved it to global config {1}."},
     {"cmd.provider.add_cancelled", "Cancelled; no provider was added."},
     {"cmd.provider.add_failed", "Could not add provider: {0}"},
@@ -3780,10 +3857,10 @@ const Entry kEn[] = {
     {"cmd.provider.usage_short.add",
      "Usage: /provider add [name] (wizard), or /provider add <name> <base_url> "
      "<anthropic|responses|chat_completions> [--key-env ENV] [--key API_KEY] [--model MODEL] [--effort LEVEL] "
-     "[--window SIZE]"},
+     "[--window SIZE] [--user-agent UA]"},
     {"cmd.provider.usage_short.remove", "Usage: /provider remove <name>"},
     {"cmd.provider.usage_short.set",
-     "Usage: /provider set <name> <field> <value> (fields: auth, native_web_search, extra_body, extra_header)"},
+     "Usage: /provider set <name> <field> <value> (fields: auth, native_web_search, prompt_caching, extra_body, extra_header, user_agent)"},
     {"cmd.provider.usage_short.edit", "Usage: /provider edit <name> (bare opens a picker)"},
 
     // ---- /provider edit (typo unit) ----
@@ -3848,14 +3925,27 @@ const Entry kEn[] = {
     {"cmd.provider.commit_unconfirmed",
      "Note: the new content of {0} is written and visible, but power-loss durability is unconfirmed (directory "
      "flush failed) - treated as committed, not rolled back."},
-    {"cmd.provider.set_unknown_field", "Unknown field: {0} (only native_web_search, extra_body, extra_header, "
-                                        "auth are supported for now)"},
+    {"cmd.provider.set_unknown_field", "Unknown field: {0} (only native_web_search, prompt_caching, extra_body, "
+                                        "extra_header, user_agent, auth are supported for now)"},
     {"cmd.provider.set_active_applied",
      "Provider {0} is currently active; the change took effect immediately, no need to /provider switch."},
     {"cmd.provider.extra_body_invalid_json", "extra_body is not valid JSON: {0}"},
     {"cmd.provider.extra_body_not_object", "extra_body must be a JSON object (key-value pairs in braces), not "
                                              "some other type."},
     {"cmd.provider.extra_header_name_missing", "extra_header needs a header name, not just a value."},
+    {"cmd.ua.current_default", "Current User-Agent: (default, not overridden)"},
+    {"cmd.ua.current_value", "Current User-Agent: {0}"},
+    {"cmd.ua.presets_header", "Built-in software presets (use /ua <preset> or /ua <custom-string>; /ua clear resets):"},
+    {"cmd.ua.menu_hint", "Up/Down select preset  Enter apply & save  Esc cancel"},
+    {"cmd.ua.custom_prompt", "Enter custom User-Agent (leave blank to cancel): "},
+    {"cmd.ua.cancelled", "Cancelled; User-Agent unchanged."},
+    {"cmd.ua.invalid", "Failed to set User-Agent: {0}"},
+    {"cmd.ua.saved_provider", "Set User-Agent of provider {0} to {1}; saved to {2} (active immediately)."},
+    {"cmd.ua.cleared_provider", "Cleared custom User-Agent of provider {0}; saved to {1} (using default)."},
+    {"cmd.ua.saved_config", "Set User-Agent to {0}; saved to {1} (active immediately)."},
+    {"cmd.ua.cleared_config", "Cleared custom User-Agent; saved to {0} (using default)."},
+    {"cmd.ua.session_only", "Set session User-Agent to {0} (no writable config file found; session only)."},
+    {"cmd.ua.cleared_session_only", "Reset session User-Agent to default (no writable config file found; session only)."},
 
     // ---- model routing ----
     {"cmd.model.roles_header",

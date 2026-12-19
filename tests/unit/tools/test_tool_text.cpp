@@ -35,6 +35,7 @@
 #include "ptc/ptc_tool.hpp"
 #include "tools/agent_message_tool.hpp"
 #include "tools/agent_tool.hpp"
+#include "tools/agent_watch_tool.hpp"
 #include "tools/ask_user.hpp"
 #include "tools/background_output.hpp"
 #include "tools/edit_file.hpp"
@@ -207,7 +208,9 @@ const char* kRunCommandDescBefore =
     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-    "查状态/读输出,stop_background 工具收尾。";
+    "查状态/读输出,stop_background 工具收尾。"
+    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+    "不要在 run_command 里直接跑 grep、rg、find 或 Select-String;仅管道过滤命令输出和 git grep 例外。";
 #else
 // Terminal-Bench 加固单:POSIX 默认 shell 改 bash、非交互环境、超量留首尾,文案随改。
 const char* kRunCommandDescBefore =
@@ -223,15 +226,19 @@ const char* kRunCommandDescBefore =
     "起 dev server、watch 进程这类要跨命令、跨调用存活的长命进程,或者想后台跑完不阻塞对话的短任务,"
     "传 run_in_background=true:不等它跑完,spawn 成功立刻返回 task_id、PID 和日志文件路径;"
     "命令跑完时下一次给提示符会打一行完成通知。之后用 background_output 工具(传 task_id)"
-    "查状态/读输出,stop_background 工具收尾。";
+    "查状态/读输出,stop_background 工具收尾。"
+    "搜索工作区文件或文件内容一律用 search 工具(支持 ignore_case、context_lines、output_mode),"
+    "不要在 run_command 里直接跑 grep、rg 或 find;仅管道过滤命令输出和 git grep 例外。";
 #endif
 
 const char* kBackgroundOutputDescBefore =
-    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出。"
-    "不给 task_id 就列出全部后台任务的摘要:task_id、状态(运行中/完成/失败/已停止)、"
-    "命令、PID、日志文件路径。给 task_id 就返回该任务的详情 + 日志文件尾部 tail_lines 行"
-    "(默认 50)。任务还在跑也能读,文件允许边写边读。"
-    "起完一个后台命令后,用它查进度/结果,不用自己再拼 tail 命令。";
+    "查后台命令(run_command run_in_background:true 起的那些)的运行状态和输出,"
+    "也可查看会话内后台子代理的状态与终态结论。不给 task_id 就列出全部后台命令与后台子代理的摘要:"
+    "task_id、状态、命令或标题、PID 与日志路径。给 task_id 就返回该任务的详情:"
+    "后台命令返回详情加日志文件尾部 tail_lines 行(默认 50,运行中允许边写边读);"
+    "后台子代理在运行中返回进度摘要,已结束则返回其完整结论。"
+    "起完后台命令后用它查进度或读输出,不用自己再拼 tail 命令;"
+    "等待后台子代理结论时优先直接结束当前回复等系统自动送回,不要靠本工具循环轮询。";
 
 const char* kStopBackgroundDescBefore =
     "停掉一个后台命令(run_command run_in_background:true 起的)。Windows 上 "
@@ -272,13 +279,22 @@ TEST_CASE("文件工具批余量: edit_file/search 缺省与改前一字不差")
           "仅 mode=grep 有效:按文件名或路径过滤要搜索的文件,不填就搜所有非二进制文件。"
           "语义跟 pattern 的 glob 写法一样:*.cpp 这种不带 '/' 的按文件名递归匹配任意目录下的文件;"
           "src/**/*.hpp 这种带 '/' 的按相对路径匹配。");
-    // P0-5 新增的两枚批准字段。
+    // P0-5 新增的两枚批准字段 + ignore_case/context_lines/output_mode。
     CHECK(ss["properties"]["fixed_strings"]["description"] ==
           "仅 mode=grep 有效:true 时 pattern 按字面量逐字匹配,不解析正则元字符;"
           "默认 false,按 Rust regex 语法解析");
+    CHECK(ss["properties"]["ignore_case"]["description"] ==
+          "仅 mode=grep 有效:true 时忽略大小写匹配(同 grep -i / rg -i);默认 false");
+    CHECK(ss["properties"]["context_lines"]["description"] ==
+          "仅 mode=grep 且 output_mode=content 有效:每条命中前后各附带多少行上下文(0 到 10,同 grep -C);"
+          "上下文行按 文件-行号-行内容 输出,默认 0");
+    CHECK(ss["properties"]["output_mode"]["description"] ==
+          "仅 mode=grep 有效:控制输出形式。\"content\"(默认)按 文件:行号:行内容 输出命中行;"
+          "\"files_with_matches\"(同 grep -l)只输出命中文件路径列表;"
+          "\"count\"(同 grep -c)按 文件:命中行数 输出每文件命中数");
     CHECK(ss["properties"]["max_results"]["description"] ==
           "事前声明这次要多少条结果(软请求,只能调低不能调高):到数即停并注明已截断,"
-          "缺省 100 条封顶。grep 按命中行计,glob 按文件计");
+          "缺省 100 条封顶。grep content 按命中行计,files_with_matches/count 与 glob 按文件计");
     CHECK(ss["required"] == nlohmann::json::array({"mode", "pattern"}));
 }
 
@@ -299,6 +315,12 @@ TEST_CASE("文件工具批余量: en 下 edit_file/search 出英文") {
               "With mode=grep this is a Rust regex regular expression") == 0);
     CHECK(ss["properties"]["fixed_strings"]["description"].get<std::string>().find(
               "matched literally") != std::string::npos);
+    CHECK(ss["properties"]["ignore_case"]["description"].get<std::string>().find(
+              "case-insensitive") != std::string::npos);
+    CHECK(ss["properties"]["context_lines"]["description"].get<std::string>().find(
+              "context lines") != std::string::npos);
+    CHECK(ss["properties"]["output_mode"]["description"].get<std::string>().find(
+              "files_with_matches") != std::string::npos);
 }
 
 TEST_CASE("命令族批: run_command/background_output/stop_background 缺省与改前一字不差") {
@@ -339,12 +361,17 @@ TEST_CASE("命令族批: run_command/background_output/stop_background 缺省与
 
     BackgroundOutputTool bg;
     CHECK(bg.description() == kBackgroundOutputDescBefore);
+    CHECK(bg.description().find("agent_view") == std::string::npos);
     const nlohmann::json bs = bg.input_schema();
     CHECK(bs["properties"]["task_id"]["description"] ==
-          "要查的后台任务 id(run_command 后台返回的那个编号字符串)。"
+          "要查的后台任务 id(run_command 后台返回的编号字符串,或后台子代理回执里的任务编号字符串)。"
           "不给就列出所有后台任务的摘要。");
     CHECK(bs["properties"]["tail_lines"]["description"] ==
           "读日志文件的末尾几行,默认 50。给 task_id 时才用;<=0 表示读全文(上限 64KB)。");
+
+    lubancode::tools::AgentWatchTool watch(nullptr);
+    CHECK(watch.description().find("作为工具结果回流") == std::string::npos);
+    CHECK(watch.description().find("不是 tool_result") != std::string::npos);
 
     StopBackgroundTool stop;
     CHECK(stop.description() == kStopBackgroundDescBefore);
@@ -358,6 +385,7 @@ TEST_CASE("命令族批: en 下 run_command/background_output/stop_background �
     lubancode::cli::SetLanguage("en");
     RunCommandTool run;
     CHECK(run.description().find("Run one command in a shell") == 0);
+    CHECK(run.description().find("NEVER invoke grep, rg") != std::string::npos);
     const nlohmann::json rs = run.input_schema();
 #ifdef _WIN32
     CHECK(rs["properties"]["shell"]["description"].get<std::string>().find(
@@ -377,8 +405,13 @@ TEST_CASE("命令族批: en 下 run_command/background_output/stop_background �
 
     BackgroundOutputTool bg;
     CHECK(bg.description().find("Check the status and output of background commands") == 0);
+    CHECK(bg.description().find("agent_view") == std::string::npos);
     CHECK(bg.input_schema()["properties"]["tail_lines"]["description"].get<std::string>().find(
               "How many lines to read from the end of the log file") == 0);
+
+    lubancode::tools::AgentWatchTool watch(nullptr);
+    CHECK(watch.description().find("as its tool result") == std::string::npos);
+    CHECK(watch.description().find("not as a tool_result") != std::string::npos);
 
     StopBackgroundTool stop;
     CHECK(stop.description().find("Stop a background command") == 0);
@@ -399,8 +432,8 @@ const char* kAgentDescBefore =
     "子代理有独立上下文,只把结论交回主对话。执行模式看 execution_mode(缺省 auto):交互会话里探索、生成、写代码、"
     "调研这类独立任务用缺省 auto 即可——后台独立跑,完成后结论自动交回,主对话还能继续干别的;不要为了拿结果"
     "习惯性写 foreground,后台结果一样会回流,只有紧接着的下一步非等这份结果不可才显式写 foreground。"
-    "管道/单发场景 auto 等价前台(阻塞等结论)。后台任务不能弹权限确认,"
-    "未预先放行的操作会被拒绝。子代理看不见当前对话历史,prompt 必须自包含。";
+    "管道/单发场景 auto 等价前台(阻塞等结论)。后台任务继承派出时的自动放行档位(如 accept_edits/auto/yolo)与预放行规则,"
+    "但不能弹权限确认,仍需交互确认的操作会被拒绝。子代理看不见当前对话历史,prompt 必须自包含。";
 
 const char* kAgentPersonaGeneralBefore =
     "你是 general-purpose 子代理,能搜索、分析并完成多步任务。专注给定任务,完成后直接给出结论,不要寒暄。";

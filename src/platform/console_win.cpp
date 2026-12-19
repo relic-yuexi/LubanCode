@@ -15,6 +15,7 @@
 //   ReadLineCooked            <- ReadLineFromConsole
 //   SetupConsoleUtf8          <- wmain 开头的 SetConsoleOutputCP/SetConsoleCP
 #include "platform/console.hpp"
+#include "platform/console_sync_probe.hpp"
 
 #include "platform/paste_burst.hpp"  // ClassifyTextBurst:同批字符折一次粘贴事务的纯判别
 #include "platform/paths.hpp"        // Utf8ToWide/WideToUtf8:输入侧宽窄转换共用 platform 那份(不许抛)
@@ -146,17 +147,32 @@ std::optional<std::wstring> ReadClipboardText() {
     return text;
 }
 
-std::optional<std::wstring> MatchingMultilineClipboard(const std::wstring& prefix) {
+struct ClipboardMatch {
+    std::wstring clipboard;
+    std::size_t typed_prefix_len = 0;
+};
+
+std::optional<ClipboardMatch> MatchingMultilineClipboard(std::wstring_view prefix) {
     const std::optional<std::wstring> raw = ReadClipboardText();
     if (!raw.has_value()) {
         return std::nullopt;
     }
     std::wstring clipboard = NormalizeNewlines(*raw);
-    if (clipboard.find(L'\n') == std::wstring::npos || prefix.size() > clipboard.size() ||
-        clipboard.compare(0, prefix.size(), prefix) != 0) {
+    const std::optional<ClipboardPrefixMatch> match = MatchMultilineClipboardPrefix(clipboard, prefix);
+    if (!match.has_value()) {
         return std::nullopt;
     }
-    return clipboard;
+    return ClipboardMatch{std::move(clipboard), match->typed_prefix_len};
+}
+
+std::size_t CountUtf16CodePoints(std::wstring_view text) {
+    std::size_t count = 0;
+    for (const wchar_t wc : text) {
+        if (!IsLowSurrogate(wc)) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 std::optional<KeyInput> TryReadBracketedPaste(const std::atomic<bool>* cancel_flag) {
@@ -298,11 +314,13 @@ std::optional<KeyInput> TryReadNativePasteBurst(const INPUT_RECORD& first, Surro
     // 猜边界终究会漏。首批若已含换行，就同 Windows 剪贴板逐字核对；
     // 对上后按剪贴板的确切长度收齐，既不误吞手敲 Enter，也不怕批间停顿。
     if (valid && saw_newline) {
-        if (const std::optional<std::wstring> clipboard = MatchingMultilineClipboard(text);
-            clipboard.has_value()) {
+        if (const std::optional<ClipboardMatch> match = MatchingMultilineClipboard(text);
+            match.has_value()) {
+            const std::wstring& clipboard = match->clipboard;
+            std::wstring pasted = text.substr(match->typed_prefix_len);
             constexpr ULONGLONG kClipboardCompletionMs = 2000;
             const ULONGLONG deadline = GetTickCount64() + kClipboardCompletionMs;
-            while (valid && text.size() < clipboard->size()) {
+            while (valid && pasted.size() < clipboard.size()) {
                 const ULONGLONG now = GetTickCount64();
                 if (now >= deadline || !ReadInputRecord(record, static_cast<DWORD>(deadline - now))) {
                     break;
@@ -311,15 +329,15 @@ std::optional<KeyInput> TryReadNativePasteBurst(const INPUT_RECORD& first, Surro
                 if (record.EventType != KEY_EVENT || record.Event.KeyEvent.bKeyDown == FALSE) {
                     continue;
                 }
-                if (!AppendNativePasteKey(record, text, saw_newline, saw_text_after_newline) ||
-                    text.size() > clipboard->size() || clipboard->compare(0, text.size(), text) != 0) {
+                if (!AppendNativePasteKey(record, pasted, saw_newline, saw_text_after_newline) ||
+                    pasted.size() > clipboard.size() || clipboard.compare(0, pasted.size(), pasted) != 0) {
                     valid = false;
                 }
             }
-            if (valid && text == *clipboard) {
+            if (valid && pasted == clipboard) {
                 KeyInput out;
                 out.kind = KeyInput::Kind::Paste;
-                out.text = WideToUtf8(text);
+                out.text = WideToUtf8(text.substr(0, match->typed_prefix_len) + pasted);
                 return out;
             }
         }
@@ -425,18 +443,22 @@ std::optional<KeyInput> TryReadCoalescedTextBurst(const INPUT_RECORD& first,
     return out;
 }
 
-std::optional<KeyInput> TryFinishClipboardPaste(std::wstring received, std::size_t replace_before) {
-    const std::optional<std::wstring> clipboard = MatchingMultilineClipboard(received);
-    if (!clipboard.has_value()) {
+std::optional<KeyInput> TryFinishClipboardPaste(std::wstring received, std::size_t replace_before,
+                                                std::size_t already_delivered_len = 0) {
+    const std::optional<ClipboardMatch> match = MatchingMultilineClipboard(received);
+    if (!match.has_value()) {
         return std::nullopt;
     }
+    const std::wstring& clipboard = match->clipboard;
+    const std::size_t typed_prefix_len = match->typed_prefix_len;
+    std::wstring pasted = received.substr(typed_prefix_len);
 
     std::vector<INPUT_RECORD> consumed;
-    bool saw_newline = received.find(L'\n') != std::wstring::npos;
+    bool saw_newline = pasted.find(L'\n') != std::wstring::npos;
     bool saw_text_after_newline = false;
     constexpr ULONGLONG kCompletionMs = 2000;
     const ULONGLONG deadline = GetTickCount64() + kCompletionMs;
-    while (received.size() < clipboard->size()) {
+    while (pasted.size() < clipboard.size()) {
         const ULONGLONG now = GetTickCount64();
         INPUT_RECORD record{};
         if (now >= deadline || !ReadInputRecord(record, static_cast<DWORD>(deadline - now))) {
@@ -447,8 +469,8 @@ std::optional<KeyInput> TryFinishClipboardPaste(std::wstring received, std::size
         if (record.EventType != KEY_EVENT || record.Event.KeyEvent.bKeyDown == FALSE) {
             continue;
         }
-        if (!AppendNativePasteKey(record, received, saw_newline, saw_text_after_newline) ||
-            received.size() > clipboard->size() || clipboard->compare(0, received.size(), received) != 0) {
+        if (!AppendNativePasteKey(record, pasted, saw_newline, saw_text_after_newline) ||
+            pasted.size() > clipboard.size() || clipboard.compare(0, pasted.size(), pasted) != 0) {
             RestoreInputRecords(consumed);
             return std::nullopt;
         }
@@ -456,14 +478,27 @@ std::optional<KeyInput> TryFinishClipboardPaste(std::wstring received, std::size
 
     KeyInput out;
     out.kind = KeyInput::Kind::Paste;
-    out.text = WideToUtf8(received);
-    out.replace_before = replace_before;
+    if (already_delivered_len >= typed_prefix_len) {
+        const std::size_t skip = already_delivered_len - typed_prefix_len;
+        out.text = WideToUtf8(pasted.substr(skip));
+        out.replace_before = replace_before;
+    } else {
+        const std::size_t typed_in_rapid = typed_prefix_len - already_delivered_len;
+        const std::size_t typed_chars =
+            CountUtf16CodePoints(std::wstring_view(received).substr(already_delivered_len, typed_in_rapid));
+        out.text = WideToUtf8(pasted);
+        out.replace_before = replace_before > typed_chars ? replace_before - typed_chars : 0;
+    }
     return out;
 }
 
 }  // namespace
 
 bool StdinIsInteractive() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->stdin_is_interactive) {
+        return hooks->stdin_is_interactive();
+    }
     const HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
     if (h == nullptr || h == INVALID_HANDLE_VALUE) {
         return false;
@@ -562,7 +597,7 @@ bool ProbeSyncOutputSupport() {
     }
     // 前置:真控制台且 VT 已开(顺带再试一次打开)。VT 不开的宿主,查询串
     // 会被当正文印到屏上,一发都不能发;那也就无所谓 2026,直接定案。
-    if (!ProbeStdoutConsole().vt_enabled) {
+    if (!ProbeStdoutConsole().vt_enabled || ShouldSkipSyncOutputProbe(CollectSyncProbeEnv())) {
         cached.store(2, std::memory_order_release);
         return false;
     }
@@ -572,6 +607,9 @@ bool ProbeSyncOutputSupport() {
     std::unique_lock<std::recursive_timed_mutex> input_lock(ConsoleInputMutex(), std::defer_lock);
     if (!input_lock.try_lock_for(std::chrono::milliseconds(120))) {
         return false;
+    }
+    if (const int after_lock = cached.load(std::memory_order_acquire); after_lock != 0) {
+        return after_lock == 1;
     }
     std::cout << "\x1b[?2026$p" << std::flush;
 
@@ -899,6 +937,11 @@ std::optional<std::string> ReadRowText(int row) {
 }
 
 RawInputScope::RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        ok_ = true;
+        return;
+    }
     const HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD original_mode = 0;
     if (!GetConsoleMode(h_in, &original_mode)) {
@@ -919,6 +962,10 @@ RawInputScope::RawInputScope() {
 }
 
 RawInputScope::~RawInputScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (ok_) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), static_cast<DWORD>(original_mode_));
     }
@@ -927,19 +974,29 @@ RawInputScope::~RawInputScope() {
 std::optional<KeyInput> KeyReader::ReadOne() {
     // 快打账清零,代理 pending 不动——慢速拆半的代理对(高、低两枚事件隔
     // 了超过 kRapidTextGapMs)仍要拼成一个码点,50ms 的快打间隔不判它死刑。
+    constexpr ULONGLONG kRapidPasteGapMs = 1000;
     const auto clear_rapid_run = [this]() {
         rapid_text_run_.clear();
         rapid_char_count_ = 0;
         last_text_tick_ = 0;
     };
+    const auto clear_recent_paste = [this]() {
+        recent_paste_prefix_.clear();
+        last_paste_tick_ = 0;
+    };
     // 编辑键/取消/EOF/粘贴收尾的口径:快打账连同陈旧的半个代理对一并
     // 勾销,不带账进下一笔输入(§6.3)。半截代理对本来就没进过编辑器。
-    const auto reset_text_run = [this, &clear_rapid_run]() {
+    const auto reset_text_run = [this, &clear_rapid_run, &clear_recent_paste]() {
         clear_rapid_run();
+        clear_recent_paste();
         surrogate_pair_.Reset();
     };
     if (CancelRequested()) {
         return KeyInput{};  // 停止请求已到:不开新的解析/粘贴等待,调用方自会收口
+    }
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->read_one_key) {
+        return hooks->read_one_key();
     }
     INPUT_RECORD record{};
     if (!ReadInputRecord(record)) {
@@ -954,17 +1011,25 @@ std::optional<KeyInput> KeyReader::ReadOne() {
         // 摆回。剪贴板整对(completion)那条路交付的是剪贴板原文,pending
         // 不得再带(那半枚已含在剪贴板原文里),不复位回去。
         const std::optional<wchar_t> carry = surrogate_pair_.pending_high;
-        if (!rapid_text_run_.empty()) {
-            std::wstring combined = rapid_text_run_ + Utf8ToWide(paste->text);
+        const ULONGLONG now = GetTickCount64();
+        if (!recent_paste_prefix_.empty() && now - last_paste_tick_ > kRapidPasteGapMs) {
+            clear_recent_paste();
+        }
+        if (!recent_paste_prefix_.empty() || !rapid_text_run_.empty()) {
+            const std::size_t already_delivered_len = recent_paste_prefix_.size();
+            std::wstring combined = recent_paste_prefix_ + rapid_text_run_ + Utf8ToWide(paste->text);
             if (combined.find(L'\n') != std::wstring::npos) {
-                if (auto completed = TryFinishClipboardPaste(std::move(combined), rapid_char_count_);
+                if (auto completed =
+                        TryFinishClipboardPaste(std::move(combined), rapid_char_count_, already_delivered_len);
                     completed.has_value()) {
                     reset_text_run();
                     return completed;
                 }
             }
         }
-        reset_text_run();
+        recent_paste_prefix_ += Utf8ToWide(paste->text);
+        last_paste_tick_ = now;
+        clear_rapid_run();
         surrogate_pair_.pending_high = carry;
         return paste;
     }
@@ -1004,6 +1069,9 @@ std::optional<KeyInput> KeyReader::ReadOne() {
     } else if (ctrl && ke.wVirtualKeyCode == 'N') {
         reset_text_run();
         out.kind = KeyInput::Kind::CtrlN;  // 历史:下一条
+    } else if (ctrl && !alt && ke.wVirtualKeyCode == 'J') {
+        reset_text_run();
+        out.kind = KeyInput::Kind::NewLine;  // Ctrl+J 通用插换行(与 POSIX 侧对齐)
     } else if (ke.wVirtualKeyCode == VK_BACK) {
         reset_text_run();
         out.kind = KeyInput::Kind::Backspace;
@@ -1052,13 +1120,21 @@ std::optional<KeyInput> KeyReader::ReadOne() {
         // 等于天然收不到;conhost 下两个组合都完好。所以两个都认,文档里
         // 推荐 Shift+Enter。非 composer 读取里 NewLine 会被核心层当 Enter,
         // 确认提示那些单行场景语义不变。
-        if (!shift && !alt && !rapid_text_run_.empty()) {
-            std::wstring received = rapid_text_run_;
-            received.push_back(L'\n');  // 当前 VK_RETURN 已从输入队列取走
-            if (auto paste = TryFinishClipboardPaste(std::move(received), rapid_char_count_);
-                paste.has_value()) {
-                reset_text_run();
-                return paste;
+        if (!shift && !alt) {
+            const ULONGLONG now = GetTickCount64();
+            if (!recent_paste_prefix_.empty() && now - last_paste_tick_ > kRapidPasteGapMs) {
+                clear_recent_paste();
+            }
+            if (!recent_paste_prefix_.empty() || !rapid_text_run_.empty()) {
+                const std::size_t already_delivered_len = recent_paste_prefix_.size();
+                std::wstring received = recent_paste_prefix_ + rapid_text_run_;
+                received.push_back(L'\n');  // 当前 VK_RETURN 已从输入队列取走
+                if (auto paste =
+                        TryFinishClipboardPaste(std::move(received), rapid_char_count_, already_delivered_len);
+                    paste.has_value()) {
+                    reset_text_run();
+                    return paste;
+                }
             }
         }
         reset_text_run();
@@ -1111,13 +1187,20 @@ std::optional<KeyInput> KeyReader::ReadOne() {
         if (!rapid_text_run_.empty() && now - last_text_tick_ > kRapidTextGapMs) {
             clear_rapid_run();
         }
+        if (!recent_paste_prefix_.empty() && now - last_paste_tick_ > kRapidPasteGapMs) {
+            clear_recent_paste();
+        }
         if (auto burst =
                 TryReadCoalescedTextBurst(record, rapid_text_run_, rapid_char_count_, surrogate_pair_);
             burst.has_value()) {
             // burst 可能在批尾剥了一枚高代理 pending 跨批(§9.1):快照、
-            // 复位、摆回——下一批的领头低代理靠它拼回完整码点。
+            // 复位、摆回——下一批的领头低代理靠它拼回完整码点。同时把本次
+            // 已交付的粘贴正文记入 recent_paste_prefix_,避免紧随其后的
+            // VK_RETURN 因 rapid_text_run_ 被清空而漏掉多行剪贴板续收。
             const std::optional<wchar_t> carry = surrogate_pair_.pending_high;
-            reset_text_run();
+            recent_paste_prefix_ += Utf8ToWide(burst->text);
+            last_paste_tick_ = now;
+            clear_rapid_run();
             surrogate_pair_.pending_high = carry;
             return burst;
         }
@@ -1150,6 +1233,10 @@ std::optional<KeyInput> KeyReader::ReadOne() {
 }
 
 bool WaitForKeyEvent(int timeout_ms) {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->wait_for_key_event) {
+        return hooks->wait_for_key_event(timeout_ms);
+    }
     // 粘贴探测把事件吸干又还进了内部缓冲，这些事件不再让控制台句柄有信号。
     // 缓冲里还有货就算有键，别去干等句柄（输入法整词提交/快打连击会中招）。
     // 监听线程会先等事件、后抢读权；这里限时拿共用锁护住内部队列。
@@ -1169,6 +1256,11 @@ bool WaitForKeyEvent(int timeout_ms) {
 }
 
 KeyListenScope::KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        active_ = true;
+        return;
+    }
     const HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD original_mode = 0;
     if (!GetConsoleMode(h_in, &original_mode)) {
@@ -1190,6 +1282,10 @@ KeyListenScope::KeyListenScope() {
 }
 
 KeyListenScope::~KeyListenScope() {
+    if (const ConsoleTestHooks* hooks = detail::ConsoleTestHooksIfAny();
+        hooks != nullptr && hooks->override_raw_input) {
+        return;
+    }
     if (active_) {
         SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), static_cast<DWORD>(original_mode_));
     }

@@ -276,7 +276,7 @@ nlohmann::json BuildRequestJson(const Request& request, const json& extra_body, 
     // 方言不会同时把两只键点亮,选择逻辑与改前一致。
     // 巡检单 P2:目录明说不吃推理的模型(纯生成类)整个 thinkingConfig
     // 不写——includeThoughts 也不发。
-    if (!request.reasoning_effort.empty() && !request.reasoning.declined) {
+    if (!request.disable_thinking && !request.reasoning_effort.empty() && !request.reasoning.declined) {
         const bool off = ReasoningEffortIsOff(request.reasoning_effort, request.reasoning);
         json thinking_config{{"includeThoughts", !off}};
         if (off && request.reasoning.supports_toggle) {
@@ -318,6 +318,15 @@ nlohmann::json BuildRequestJson(const Request& request, const json& extra_body, 
     };
     merge_extra(extra_body);
     merge_extra(request.extra_body);
+    if (request.disable_thinking) {
+        body.erase("thinkingConfig");
+        if (body.contains("generationConfig") && body["generationConfig"].is_object()) {
+            body["generationConfig"].erase("thinkingConfig");
+            if (body["generationConfig"].empty()) {
+                body.erase("generationConfig");
+            }
+        }
+    }
     // FD-02:extra_body 覆盖了消息容器(contents)= 拍平对照不可得:出门
     // 的数组已换,映射不能还指替换前那套下标,也不能对着用户数组补造
     // 映射。置空 container 作不可得标记(Backend::PrepareWireRequest 侧

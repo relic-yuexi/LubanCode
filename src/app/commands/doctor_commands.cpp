@@ -800,19 +800,23 @@ void RunEffortProbe(const std::string& level, const DoctorContext& context) {
     // 探针预算给推理优先模型留足(MiniCPM5 真机巡检单 P1):64 token 全耗在
     // thinking 的现场,正文压根儿没机会产出——预算耗尽的回只判 inconclusive。
     api::Request probe = BuildEffortProbeRequest(context.current_model, level, kEffortProbeBudgetTokens);
-    // 模型档案(目录里有就带上,模型协议兼容实录矩阵单 P1):方言决定请求
-    // 落线形状。目录查不到 = 本地自定义端,走兼容形状,诊断行自己会标。
-    const auto catalog = lubancode::config::LoadProviderCatalog();
-    if (const auto* preset = catalog.FindProvider(context.active_provider); preset != nullptr) {
-        if (const auto* model = preset->FindModel(context.current_model); model != nullptr) {
-            probe.reasoning = model->reasoning;
-        }
-    }
-    // 目录侧声明(模型目录条目,含用户 models.json):思考关不掉的模型在
-    // 这儿明说,none 档的行为预期先立住,再让三回对照去验证。
+    // 目录侧声明(模型目录条目,含用户 models.json 与跨家/规范 slug 回退):
+    // 思考关不掉的模型在这儿明说,none 档的行为预期先立住,再让三回对照去验证。
     const lubancode::config::ModelCatalog model_catalog = lubancode::config::LoadModelCatalog();
     const lubancode::config::ModelCatalogEntry* entry =
         model_catalog.FindByProviderAndSlug(context.active_provider, context.current_model);
+    // 模型档案(目录里有就带上,模型协议兼容实录矩阵单 P1):方言决定请求
+    // 落线形状。自定义 provider(如本地反代 kiro)不在内置 provider 表时,
+    // 与主会话同口径按 ModelCatalog 回退并经 wire 相容收口。
+    const auto catalog = lubancode::config::LoadProviderCatalog();
+    if (const auto* preset = catalog.FindProvider(context.active_provider); preset != nullptr) {
+        if (const auto* model = preset->FindModel(context.current_model); model != nullptr) {
+            probe.reasoning = lubancode::config::AdaptReasoningForWire(model->reasoning, config.wire);
+        }
+    }
+    if (probe.reasoning.empty() && entry != nullptr) {
+        probe.reasoning = lubancode::config::AdaptReasoningForWire(entry->reasoning, config.wire);
+    }
 
     TermOut() << trf("doctor.effort.probe_header", context.current_model,
                      level.empty() ? tr("doctor.level.unset") : level)
@@ -1107,7 +1111,9 @@ void RunCacheProbe(const DoctorContext& context, int rounds) {
             if (config.wire == lubancode::config::Wire::GoogleGenerateContent) {
                 return lubancode::api::gemini::BuildRequestJson(request, config.extra_body).dump();
             }
-            return lubancode::api::anthropic::BuildRequestJson(request, false, config.extra_body).dump();
+            return lubancode::api::anthropic::BuildRequestJson(
+                       request, config.native_web_search, config.extra_body, nullptr, config.prompt_caching)
+                .dump();
         };
         std::size_t common = probes.designed_prefix_bytes;  // 上限:设计前缀
         std::string previous = dump_request(probes.requests[0]);
@@ -1199,7 +1205,8 @@ void RunStreamUsageProbe(const DoctorContext& context) {
     // 探针 backend:与正常请求同一套地址/密钥/超时/extra_body,唯独
     // stream_usage 强制为 true——要试的就是这个能力。
     const auto headers =
-        lubancode::config::ResolveProviderHeaderTemplates(config.extra_headers, config.auth_token);
+        lubancode::config::ResolveEffectiveProviderHeaders(config.extra_headers, config.auth_token,
+                                                           config.user_agent);
     lubancode::api::chat::ChatRequestOptions options;
     options.reasoning_param = config.think_param;
     options.stream_usage = true;

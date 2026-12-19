@@ -15,7 +15,7 @@
 #
 # Usage:
 #   scripts/fetch_ripgrep.sh --platform KEY [--target DIR] [--cache DIR]
-#   platforms: windows-x64 | macos-arm64 | linux-x64
+#   platforms: windows-x64 | macos-arm64 | macos-x64 | linux-x64
 #   --target 缺省时按 RuntimePaths 同一套语义自动认数据根(应用Worker接入
 #   单 P1 遗留销账,冻结合同 docs/reference/capability-contract.md §13.1):
 #     LUBANCODE_DATA_HOME(应用根在)
@@ -128,7 +128,7 @@ URL_TEMPLATE="$(field download_url_template)"
 LICENSE_FILE="$(field license_file)"
 # Asset block for the platform: take the substring after "assets.<platform>",
 # then read fields inside it up to the next asset key.
-ASSET_BLOCK="$(sed -nE "/\"$PLATFORM\"[[:space:]]*:/,/\"(windows-x64|macos-arm64|linux-x64)\"[[:space:]]*:/p" "$MANIFEST")"
+ASSET_BLOCK="$(sed -nE "/\"$PLATFORM\"[[:space:]]*:/,/\"(windows-x64|macos-arm64|macos-x64|linux-x64)\"[[:space:]]*:/p" "$MANIFEST")"
 asset_field() {
   printf '%s\n' "$ASSET_BLOCK" | grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -1 | sed -E 's/.*"([^"]*)"$/\1/'
 }
@@ -157,7 +157,37 @@ if [ -z "$ARCHIVE_PATH" ]; then
   TMP="$(mktemp)"
   trap 'rm -f "$TMP"' EXIT
   echo "download: $URL"
-  curl -fsSL --retry 3 -o "$TMP" "$URL"
+  # GitHub Releases CDN 偶发返回非标准瞬态码(如 macOS runner 踩过的 HTTP 618,
+  # curl 默认 --retry 不认非 5xx/429 码而直接秒退 56)。外层用纯 shell 退避重试
+  # 5 轮,并在配有 GH_TOKEN/GITHUB_TOKEN 且装了 gh 时自动兜底走 gh release download;
+  # 无论哪条路落盘,紧接着都必须过 manifest 钉死的 SHA-256 硬核对。
+  downloaded=0
+  delay=2
+  for attempt in 1 2 3 4 5; do
+    rm -f "$TMP"
+    if curl -fsSL --connect-timeout 20 --max-time 180 -o "$TMP" "$URL"; then
+      downloaded=1
+      break
+    fi
+    echo "fetch-ripgrep: curl attempt $attempt/5 failed for $ARCHIVE" >&2
+    if [ -n "${GH_TOKEN:-${GITHUB_TOKEN:-}}" ] && command -v gh >/dev/null 2>&1; then
+      echo "fetch-ripgrep: trying gh release download fallback (attempt $attempt/5)..." >&2
+      if GH_TOKEN="${GH_TOKEN:-${GITHUB_TOKEN:-}}" gh release download "$RELEASE_TAG" \
+          --repo BurntSushi/ripgrep --pattern "$ARCHIVE" --output "$TMP" --clobber; then
+        downloaded=1
+        break
+      fi
+    fi
+    if [ "$attempt" -lt 5 ]; then
+      sleep "$delay"
+      delay=$((delay * 2))
+    fi
+  done
+  [ "$downloaded" = 1 ] || fail "failed to download $URL after 5 attempts"
+  if [ -n "$CACHE" ]; then
+    mkdir -p "$CACHE"
+    cp "$TMP" "$CACHE/$ARCHIVE" 2>/dev/null || true
+  fi
   ARCHIVE_PATH="$TMP"
 fi
 
@@ -171,7 +201,13 @@ EXE="$TARGET/libexec/$OUTPUT"
 case "$FORMAT" in
   zip)
     # Single member to stdout; no traversal surface.
-    unzip -p "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -p "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    else
+      # windows-latest 镜像可能不带 unzip:退到 python 的 zipfile,同样只取单个成员。
+      PY="$(command -v python3 || command -v python)" || fail "need unzip or python to extract zip"
+      "$PY" -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$ARCHIVE_PATH" "$MEMBER" > "$EXE"
+    fi
     ;;
   tar.gz)
     tar -xzOf "$ARCHIVE_PATH" "$MEMBER" > "$EXE"

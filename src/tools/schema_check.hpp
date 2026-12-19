@@ -17,6 +17,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -28,14 +29,21 @@ std::optional<std::string> ValidateInputAgainstSchema(const nlohmann::json& inpu
 
 // 模型入参的执行前浅检(开源模型坏 JSON 单):只查 required 与顶层
 // properties 的基本 type(string/integer/number/boolean/object/array),
-// enum 不查(工具自己的 execute 给得出更贴切的人话),不递归。宽容一味:
-// integer/number 字段收到数字字符串("120")就地转成数,记进 coerced。
+// enum 不查(工具自己的 execute 给得出更贴切的人话),不递归。宽容两味:
+//   1. integer/number 字段收到数字字符串("120")就地转成数,记进 coerced;
+//   2. 仅对 edit_file 的 new_str -> new_string 做窄别名归一化(必填字段
+//      new_string 缺失且 new_str 为 string 时生效;两者并存直接报错),同时记
+//      进 coerced(宿主附注)与 alias_logs(诊断日志统计)。
+// 缺必填字段时若入参里带了 schema 未声明的顶层键,错误文案一并列出未识别
+// 字段,并对近似拼写/常见别名提示"是否想用 <字段>"。
 // error 有值 = 不过(缺哪个字段/期望什么类型的人话,首错);coerced 是
 // 转换说明,调用方附注给模型,不静默。
 struct ModelInputPrecheck {
     std::optional<std::string> error;
     std::vector<std::string> coerced;
+    std::vector<std::string> alias_logs;
 };
-ModelInputPrecheck PrecheckModelToolInput(nlohmann::json& input, const nlohmann::json& schema);
+ModelInputPrecheck PrecheckModelToolInput(nlohmann::json& input, const nlohmann::json& schema,
+                                          std::string_view tool_name = {});
 
 }  // namespace lubancode::tools

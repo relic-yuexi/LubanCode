@@ -263,6 +263,41 @@
         ]
       }
     },
+    "grok-4.7": {
+      "name": "Grok 4.7",
+      "context_window": 500000,
+      "capabilities": {
+        "tools": true,
+        "reasoning": true,
+        "structured_output": true,
+        "image": true,
+        "file_input": true
+      },
+      "default_think": "high",
+      "reasoning": {
+        "controls": [
+          {
+            "kind": "effort",
+            "values": [
+              "low",
+              "medium",
+              "high"
+            ]
+          }
+        ],
+        "supportedEfforts": [
+          "low",
+          "medium",
+          "high"
+        ]
+      },
+      "evidence": {
+        "source": "https://openrouter.ai/api/v1/models",
+        "checked": "2026-12-01",
+        "kind": "official-api",
+        "note": "Grok 4.7 500K 窗口；输出上限未交叉证实，暂不声明 max_output。"
+      }
+    },
     "grok-4.6": {
       "name": "Grok 4.6",
       "context_window": 500000,

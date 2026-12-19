@@ -34,7 +34,11 @@ std::string PlatformSlug() {
 #ifdef _WIN32
     return "windows-x64";
 #elif defined(__APPLE__)
+#if defined(__x86_64__)
+    return "macos-x64";
+#else
     return "macos-arm64";
+#endif
 #else
     return "linux-x64";
 #endif

@@ -130,6 +130,14 @@ std::optional<std::string> ModelCatalogPath();
 // 警告,好条目照收。永不失败。file_path_for_error 只拼进警告文案。
 ModelCatalog ParseModelCatalogJson(const std::string& json_text, const std::string& file_path_for_error);
 
+// 纯函数,不碰 IO:把用户 models.json 条目与内置目录合并。
+// - 全局用户条目(provider_id 为空)按 slug 覆盖各家同名内置条目;
+// - 带 provider_id 的用户条目(如 RememberModelChoiceInCatalog 落的本家选型
+//   落痕)只作用于该家,不抹掉其他 provider 的内置条目;
+// - 用户条目未填写的能力字段(reasoning 方言、档位表、默认档、窗口、输出上限、
+//   capabilities、deferred_tools)从匹配的内置条目补齐,显式写过的字段保持优先。
+ModelCatalog MergeUserAndBuiltinModelCatalog(ModelCatalog user, const ModelCatalog& builtin);
+
 // 真读盘:文件不存在 = 空目录(source_path 留空,不算错);存在但打不开
 // 或解析出坏东西,警告都在返回值的 warnings 里。
 ModelCatalog LoadModelCatalog();
