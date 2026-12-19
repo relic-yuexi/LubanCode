@@ -326,7 +326,12 @@ void MemoryTurnLedger::RecordAssessedLocked(std::int64_t foreground_tail_ms,
             payload["usage_reported"] = true;
             payload["input_tokens"] = outcome.input_tokens;
             payload["output_tokens"] = outcome.output_tokens;
-            payload["cached_tokens"] = outcome.cached_tokens;
+            if (outcome.cached_tokens_overflow) {
+                payload["cached_tokens"] = nullptr;
+                payload["cached_tokens_overflow"] = true;
+            } else {
+                payload["cached_tokens"] = outcome.cached_tokens;
+            }
         }
     }
 
@@ -392,7 +397,12 @@ void MemoryTurnLedger::RecordAssessedV3Locked(trajectory::v3::V3Writer& writer,
             payload["usageReported"] = true;
             payload["inputTokens"] = outcome.input_tokens;
             payload["outputTokens"] = outcome.output_tokens;
-            payload["cachedTokens"] = outcome.cached_tokens;
+            if (outcome.cached_tokens_overflow) {
+                payload["cachedTokens"] = nullptr;
+                payload["cachedTokensOverflow"] = true;
+            } else {
+                payload["cachedTokens"] = outcome.cached_tokens;
+            }
         }
     }
     trajectory::v3::EventDraft draft;

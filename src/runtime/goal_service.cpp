@@ -15,6 +15,7 @@
 #include <map>
 #include <utility>
 
+#include "api/usage_observation.hpp"
 #include "hooks/hash.hpp"
 #include "platform/json_safe.hpp"
 #include "platform/paths.hpp"
@@ -1911,13 +1912,27 @@ std::string GoalService::BudgetStopReason(const GoalStateSnapshot& snapshot,
     //(§4.67.7 不能拿 0 冒充没花),跳过不拦。
     if (budget.max_total_tokens.has_value() && snapshot.usage.usage_reported) {
         std::int64_t reserved = 0;
+        bool overflow = snapshot.usage.tokens_overflow;
         for (const auto& reservation : reservations_) {
-            reserved += reservation.tokens;
+            const auto next = api::usage_observation::CheckedAdd(reserved, reservation.tokens);
+            if (next) reserved = *next;
+            else overflow = true;
         }
-        const std::int64_t used = snapshot.usage.input_tokens + snapshot.usage.output_tokens;
-        if (used + reserved + next_tokens > *budget.max_total_tokens) {
+        const auto used = api::usage_observation::CheckedAdd(snapshot.usage.input_tokens,
+                                                             snapshot.usage.output_tokens);
+        if (!used) overflow = true;
+        const auto used_plus_reserved =
+            used ? api::usage_observation::CheckedAdd(*used, reserved) : std::nullopt;
+        const auto projected =
+            used_plus_reserved ? api::usage_observation::CheckedAdd(*used_plus_reserved, next_tokens)
+                               : std::nullopt;
+        if (!projected) overflow = true;
+        if (overflow) {
+            return "token 帽 " + std::to_string(*budget.max_total_tokens) + " 已触发溢出保护(未知)";
+        }
+        if (*projected > *budget.max_total_tokens) {
             return "token 帽 " + std::to_string(*budget.max_total_tokens) + " 已尽(实报 " +
-                   std::to_string(used) + " + 预留 " + std::to_string(reserved) + ")";
+                   std::to_string(*used) + " + 预留 " + std::to_string(reserved) + ")";
         }
     }
     // active 时长尺:activeElapsed 入快照,resume 不归零(§4.67.7)。
@@ -1932,10 +1947,26 @@ std::string GoalService::BudgetStopReason(const GoalStateSnapshot& snapshot,
 GoalService::GoalBudgetView GoalService::EvaluateBudget(std::int64_t next_tokens) const {
     GoalBudgetView view;
     if (!current_.has_value()) return view;
-    view.used_tokens =
-        current_->usage.usage_reported ? current_->usage.input_tokens + current_->usage.output_tokens : 0;
+    if (current_->usage.usage_reported) {
+        view.tokens_overflow = current_->usage.tokens_overflow;
+        const auto used = api::usage_observation::CheckedAdd(current_->usage.input_tokens,
+                                                             current_->usage.output_tokens);
+        if (used) {
+            view.used_tokens = *used;
+        } else {
+            view.used_tokens = current_->usage.input_tokens;
+            view.tokens_overflow = true;
+        }
+    } else {
+        view.used_tokens = 0;
+    }
     for (const auto& reservation : reservations_) {
-        view.reserved_tokens += reservation.tokens;
+        const auto next = api::usage_observation::CheckedAdd(view.reserved_tokens, reservation.tokens);
+        if (next) view.reserved_tokens = *next;
+        else {
+            view.tokens_overflow = true;
+            break;
+        }
     }
     if (!BudgetStopReason(*current_, 0, /*counting_next_iteration=*/false).empty()) {
         view.exhausted = true;

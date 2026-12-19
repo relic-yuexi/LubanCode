@@ -1599,7 +1599,8 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                                                 std::chrono::steady_clock::now() - run_started)
                                                 .count();
             const bool over_wall = max_wall_ms > 0 && elapsed_ms >= max_wall_ms;
-            const bool over_tokens = profile_.max_total_tokens > 0 && tokens_seen >= profile_.max_total_tokens;
+            const bool over_tokens = profile_.max_total_tokens > 0 &&
+                                     (token_sum_overflow || tokens_seen >= profile_.max_total_tokens);
             if (over_wall || over_tokens) {
                 RunOutcome outcome{false, false, false, last_stop_reason, steps_used};
                 outcome.hit_time_budget = over_wall;

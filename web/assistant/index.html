@@ -8,52 +8,153 @@
 </head>
 <body>
   <a class="skip-link" href="#say-input">跳到消息输入框</a>
-  <header id="topbar">
-    <div class="brand"><span class="brand-mark" aria-hidden="true">L<span>↗</span></span><span>LubanCode<small>你的本地助理</small></span></div>
-    <button type="button" id="new-thread-button"><span aria-hidden="true">＋</span> 新对话 <span class="new-arrow" aria-hidden="true">↗</span></button>
+  <div id="sidebar-backdrop" class="drawer-backdrop" hidden></div>
+
+  <header id="topbar" aria-label="侧栏导航">
+    <div class="sidebar-head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">L<span>↗</span></span>
+        <span>LubanCode<small>你的本地助理</small></span>
+      </div>
+      <button type="button" id="sidebar-collapse-button" class="icon-button" title="收起侧栏" aria-label="收起侧栏" aria-expanded="true">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+    </div>
+
+    <button type="button" id="new-thread-button">
+      <span aria-hidden="true">＋</span>
+      <span>新对话</span>
+      <span class="new-arrow" aria-hidden="true">↗</span>
+    </button>
+
     <nav id="topnav" aria-label="主导航">
-      <button type="button" data-view="chat" class="active" aria-current="page"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v11H9l-4 4V5Z"/><path d="M9 9h6M9 12h4"/></svg>对话</button>
-      <button type="button" data-view="tasks"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 3v3m6-3v3M8 11l2 2 5-5m-7 9h8"/></svg>任务</button>
-      <button type="button" data-view="results"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h9l5 5v11H5V4Zm9 0v6h5M8 14h8m-8 3h5"/></svg>结果</button>
-      <button type="button" data-view="approvals"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6l8-3Z"/><path d="m8 12 3 3 5-6"/></svg>审批<span id="approval-badge" class="badge" hidden></span></button>
-      <button type="button" data-view="config"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>设置</button>
+      <button type="button" data-view="chat" class="active" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v11H9l-4 4V5Z"/><path d="M9 9h6M9 12h4"/></svg>
+        <span>对话</span>
+      </button>
+      <button type="button" data-view="tasks">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 3v3m6-3v3M8 11l2 2 5-5m-7 9h8"/></svg>
+        <span>任务</span>
+      </button>
+      <button type="button" data-view="results">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h9l5 5v11H5V4Zm9 0v6h5M8 14h8m-8 3h5"/></svg>
+        <span>结果</span>
+      </button>
+      <button type="button" data-view="approvals">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-8 9-8 9S4 17 4 12V6l8-3Z"/><path d="m8 12 3 3 5-6"/></svg>
+        <span>审批</span>
+        <span id="approval-badge" class="badge" hidden></span>
+      </button>
+      <button type="button" data-view="config">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/></svg>
+        <span>设置</span>
+      </button>
     </nav>
+
     <aside id="history-panel" aria-label="历史会话">
-      <div class="panel-head"><h2>最近对话</h2><span class="section-dot" aria-hidden="true">· · ·</span></div>
+      <div class="panel-head">
+        <h2>最近对话</h2>
+        <span id="thread-search-count" class="section-count"></span>
+      </div>
+      <div class="thread-search-wrap">
+        <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.2-4.2"/></svg>
+        <label class="sr-only" for="thread-search-input">搜索对话</label>
+        <input id="thread-search-input" type="search" placeholder="搜索对话…" autocomplete="off" />
+        <button type="button" id="thread-search-clear" class="search-clear" title="清空搜索" aria-label="清空搜索" hidden>×</button>
+      </div>
       <ul id="thread-list"></ul>
       <p id="history-empty" class="hint">新的想法，从这里开始。</p>
     </aside>
-    <footer class="sidebar-footer"><span id="conn-state" class="state off" role="status">未连接</span><span id="assistant-meta" class="meta">本地工作空间</span></footer>
+
+    <footer class="sidebar-footer">
+      <div class="sidebar-status">
+        <span id="conn-state" class="state off" role="status">未连接</span>
+        <span id="assistant-meta" class="meta">本地工作空间</span>
+      </div>
+      <button type="button" id="theme-toggle-button" class="theme-toggle" title="切换浅色/深色主题" aria-label="切换浅色/深色主题">
+        <svg id="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/></svg>
+        <svg id="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"/></svg>
+        <span id="theme-toggle-label">外观</span>
+      </button>
+    </footer>
   </header>
 
   <main id="layout">
-    <!-- 聊天:历史列表 + 消息流 + 输入 -->
+    <!-- 聊天:居中对话流 + 粘性底部输入 + 右侧检查器 -->
     <section id="chat-view" class="view">
       <section id="chat-panel" aria-label="聊天">
         <div class="toolbar">
-          <div class="toolbar-title"><span class="eyebrow">工作空间</span><h1 id="thread-id-label">新对话</h1></div>
+          <button type="button" id="sidebar-expand-button" class="icon-button" title="展开侧栏" aria-label="展开侧栏" aria-expanded="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+          </button>
+          <div class="toolbar-title">
+            <span class="eyebrow">工作空间</span>
+            <h1 id="thread-id-label">新对话</h1>
+          </div>
           <span id="turn-status-label" role="status"></span>
-          <span id="runtime-pill" class="local-pill"><span aria-hidden="true"></span><span id="runtime-label">等待连接</span></span>
+          <div class="toolbar-pills">
+            <span id="runtime-pill" class="local-pill">
+              <span aria-hidden="true"></span>
+              <span id="runtime-label">等待连接</span>
+            </span>
+            <span id="node-health-pill" class="health-pill off" title="节点健康状态">
+              <span class="health-dot" aria-hidden="true"></span>
+              <span id="node-health-label">Offline</span>
+              <code id="ui-seq-badge" class="seq-badge">seq 0</code>
+            </span>
+          </div>
+          <button type="button" id="inspector-toggle-button" class="icon-button inspector-toggle" title="打开/收起状态检查器" aria-label="状态检查器" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16M7 9h4M7 13h3"/></svg>
+            <span id="inspector-badge" class="inspector-dot" hidden></span>
+          </button>
         </div>
+
         <div id="conversation-space">
           <div id="welcome">
             <div class="welcome-emblem" aria-hidden="true"><span>✳</span></div>
             <p class="eyebrow">想法在这里，慢慢成形</p>
             <h2>有什么事，一起做。</h2>
-            <p class="welcome-copy">读代码、理思路，或把琐事交给我。<br />从一段对话开始。</p>
+            <p class="welcome-copy">读代码、理思路，或把琐事交给我。<br />支持代码高亮块、思考过程折叠、工具卡片与流内审批。</p>
             <div class="starters" aria-label="对话灵感">
-              <button type="button" data-prompt="帮我梳理当前项目的结构，找出主要入口。"><span aria-hidden="true">⌘</span><strong>读懂项目</strong><small>从结构和入口开始</small><span class="starter-arrow" aria-hidden="true">↗</span></button>
-              <button type="button" data-prompt="帮我把下面的想法整理成可执行的步骤："><span aria-hidden="true">☷</span><strong>理清思路</strong><small>把想法拆成下一步</small><span class="starter-arrow" aria-hidden="true">↗</span></button>
-              <button type="button" data-prompt="帮我检查下面这段代码，找出问题并说明原因："><span aria-hidden="true">⌁</span><strong>一起写代码</strong><small>检查、解释、改进</small><span class="starter-arrow" aria-hidden="true">↗</span></button>
+              <button type="button" data-prompt="帮我梳理当前项目的结构，找出主要入口。">
+                <span aria-hidden="true">⌘</span>
+                <strong>读懂项目</strong>
+                <small>从结构和入口开始</small>
+                <span class="starter-arrow" aria-hidden="true">↗</span>
+              </button>
+              <button type="button" data-prompt="帮我把下面的想法整理成可执行的步骤：">
+                <span aria-hidden="true">☷</span>
+                <strong>理清思路</strong>
+                <small>把想法拆成下一步</small>
+                <span class="starter-arrow" aria-hidden="true">↗</span>
+              </button>
+              <button type="button" data-prompt="帮我检查下面这段代码，找出问题并说明原因：">
+                <span aria-hidden="true">⌁</span>
+                <strong>一起写代码</strong>
+                <small>检查、解释、改进</small>
+                <span class="starter-arrow" aria-hidden="true">↗</span>
+              </button>
             </div>
           </div>
           <ol id="transcript" aria-label="对话消息" aria-live="polite"></ol>
         </div>
+
         <div class="composer-wrap">
           <form id="composer">
             <label class="sr-only" for="say-input">消息</label>
-            <textarea id="say-input" rows="2" placeholder="说说你想做什么…" autocomplete="off"></textarea>
-            <div class="composer-bottom"><span class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</span><div class="composer-actions"><button type="button" id="interrupt-button" title="停止当前任务，不停止助理" disabled>停止</button><button type="submit" id="send-button">发送 <span aria-hidden="true">↑</span></button></div></div>
+            <textarea id="say-input" rows="1" placeholder="给 LubanCode 发消息…" autocomplete="off"></textarea>
+            <div class="composer-bottom">
+              <span class="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</span>
+              <div class="composer-actions">
+                <button type="button" id="interrupt-button" title="停止当前任务，不停止助理" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>
+                  <span>停止</span>
+                </button>
+                <button type="submit" id="send-button" title="发送消息" aria-label="发送消息">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
+                </button>
+              </div>
+            </div>
           </form>
           <p class="composer-footnote">关掉网页，已受理的任务仍会继续。重要结果请核对。</p>
         </div>
@@ -208,6 +309,45 @@
       </div>
     </section>
   </main>
+
+  <!-- 右侧可折叠检查器抽屉:节点健康 + 后台任务 / ExperimentRunner -->
+  <div id="inspector-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="inspector-drawer" aria-label="运行检查器" hidden>
+    <div class="inspector-head">
+      <h2>检查器</h2>
+      <button type="button" id="inspector-close-button" class="icon-button" title="收起检查器" aria-label="收起检查器">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+
+    <section class="inspector-section" aria-label="节点健康">
+      <div class="inspector-section-head">
+        <h3>节点状态</h3>
+        <span id="inspector-node-badge" class="health-pill off">
+          <span class="health-dot" aria-hidden="true"></span>
+          <span id="inspector-node-state">Offline</span>
+        </span>
+      </div>
+      <dl class="inspector-kv">
+        <dt>uiSeq</dt><dd><code id="inspector-ui-seq">0</code></dd>
+        <dt>连接</dt><dd id="inspector-conn-detail">等待连接</dd>
+        <dt>bootId</dt><dd><code id="inspector-boot-id">-</code></dd>
+      </dl>
+      <ul id="inspector-node-list" class="inspector-node-list"></ul>
+    </section>
+
+    <section class="inspector-section inspector-jobs-section" aria-label="后台任务与实验">
+      <div class="inspector-section-head">
+        <h3>后台任务</h3>
+        <div class="inspector-head-actions">
+          <button type="button" id="inspector-job-refresh" class="mini-button">刷新</button>
+          <button type="button" id="inspector-open-tasks" class="mini-button">全部</button>
+        </div>
+      </div>
+      <ul id="inspector-job-list" class="inspector-job-list" aria-live="polite"></ul>
+      <p id="inspector-job-empty" class="hint">当前没有后台任务或实验。</p>
+    </section>
+  </aside>
 
   <!-- 配对/占用提示层 -->
   <div id="notice-overlay" hidden>

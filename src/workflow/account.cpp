@@ -11,6 +11,7 @@
 #include <sstream>
 #include <utility>
 
+#include "api/usage_observation.hpp"
 #include "hooks/hash.hpp"
 #include "platform/atomic_write.hpp"
 #include "platform/paths.hpp"
@@ -551,14 +552,32 @@ std::expected<WorkflowRunAccount, WorkflowAccountError> WorkflowRunAccount::Resu
                 // workflow.node.failed——名字不判成功,产物看 commit(§五)。
                 RecoveredExecution& exec = state.executions[exec_id];
                 exec.outcome = payload.value("outcome", std::string());
-                exec.tokens += payload.value("tokens", std::int64_t{0});
-                state.tokens_used += payload.value("tokens", std::int64_t{0});
+                const std::int64_t delta = payload.value("tokens", std::int64_t{0});
+                if (!exec.tokens_overflow) {
+                    const auto next = api::usage_observation::CheckedAdd(exec.tokens, delta);
+                    if (next) exec.tokens = *next;
+                    else exec.tokens_overflow = true;
+                }
+                if (!state.tokens_overflow) {
+                    const auto next = api::usage_observation::CheckedAdd(state.tokens_used, delta);
+                    if (next) state.tokens_used = *next;
+                    else state.tokens_overflow = true;
+                }
             } else if (kind == "workflow.node.failed") {
                 RecoveredExecution& exec = state.executions[exec_id];
                 exec.outcome = "failed";
                 exec.error_code = payload.value("errorCode", std::string());
-                exec.tokens += payload.value("tokens", std::int64_t{0});
-                state.tokens_used += payload.value("tokens", std::int64_t{0});
+                const std::int64_t delta = payload.value("tokens", std::int64_t{0});
+                if (!exec.tokens_overflow) {
+                    const auto next = api::usage_observation::CheckedAdd(exec.tokens, delta);
+                    if (next) exec.tokens = *next;
+                    else exec.tokens_overflow = true;
+                }
+                if (!state.tokens_overflow) {
+                    const auto next = api::usage_observation::CheckedAdd(state.tokens_used, delta);
+                    if (next) state.tokens_used = *next;
+                    else state.tokens_overflow = true;
+                }
             } else if (kind == "workflow.node.cancelled") {
                 RecoveredExecution& exec = state.executions[exec_id];
                 exec.outcome = "cancelled";

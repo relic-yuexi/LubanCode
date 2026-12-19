@@ -12,4 +12,11 @@ inline std::optional<std::int64_t> CheckedTotalInputTokens(const Usage& usage) n
     return prefix ? usage_observation::CheckedAdd(*prefix, usage.cache_creation_tokens) : std::nullopt;
 }
 
+// Billed-shape projection (total input + output). Reasoning is already part
+// of output_tokens and is never added a second time. Returns nullopt on overflow.
+inline std::optional<std::int64_t> CheckedTotalTokens(const Usage& usage) noexcept {
+    const auto input = CheckedTotalInputTokens(usage);
+    return input ? usage_observation::CheckedAdd(*input, usage.output_tokens) : std::nullopt;
+}
+
 } // namespace lubancode::api

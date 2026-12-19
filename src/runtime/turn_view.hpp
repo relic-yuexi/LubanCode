@@ -97,6 +97,7 @@ struct TurnMetrics {
     std::int64_t cache_creation_tokens = 0;
     std::int64_t output_tokens = 0;
     std::int64_t reasoning_tokens = 0;
+    bool tokens_overflow = false;
 };
 
 // 一轮的完整视图:user 条目 + steps(内含 batches/items)+ 终态与 metrics。

@@ -23,6 +23,7 @@
 #include <nlohmann/json.hpp>
 
 #include "api/types.hpp"
+#include "api/usage_observation.hpp"
 #include "runtime/id_authority.hpp"
 #include "runtime/turn_item.hpp"
 #include "runtime/turn_view.hpp"
@@ -263,11 +264,17 @@ public:
         if (report.attempts > 1) {
             view_.metrics.retry_count += report.attempts - 1;
         }
-        view_.metrics.input_tokens += report.usage.input_tokens;
-        view_.metrics.cache_read_tokens += report.usage.cache_read_tokens;
-        view_.metrics.cache_creation_tokens += report.usage.cache_creation_tokens;
-        view_.metrics.output_tokens += report.usage.output_tokens;
-        view_.metrics.reasoning_tokens += report.usage.output_reasoning_tokens;
+        auto checked_add = [this](std::int64_t& target, std::int64_t delta) {
+            if (view_.metrics.tokens_overflow) return;
+            const auto next = api::usage_observation::CheckedAdd(target, delta);
+            if (next) target = *next;
+            else view_.metrics.tokens_overflow = true;
+        };
+        checked_add(view_.metrics.input_tokens, report.usage.input_tokens);
+        checked_add(view_.metrics.cache_read_tokens, report.usage.cache_read_tokens);
+        checked_add(view_.metrics.cache_creation_tokens, report.usage.cache_creation_tokens);
+        checked_add(view_.metrics.output_tokens, report.usage.output_tokens);
+        checked_add(view_.metrics.reasoning_tokens, report.usage.output_reasoning_tokens);
     }
 
     // 轮收口:终态唯一。wall_duration 由调用方按 steady 钟算好递进来

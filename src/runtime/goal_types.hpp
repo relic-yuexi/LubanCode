@@ -221,6 +221,7 @@ struct GoalUsage {
     std::int64_t request_count = 0;   // 模型请求数(execution+evaluator+subagent)
     std::int64_t duration_ms = 0;     // 累计墙钟(steady 差)
     bool usage_reported = false;      // provider 不报 usage 时 false;不许画 0
+    bool tokens_overflow = false;     // 内存态溢出旗标(不改 v3 wire schema)
 
     void Add(const GoalUsage& other);
     nlohmann::json to_json() const;

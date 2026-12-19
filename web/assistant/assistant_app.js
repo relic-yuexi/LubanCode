@@ -1,15 +1,13 @@
-// LubanCode 助理主界面——页面逻辑(W1)。
+// LubanCode 助理主界面——页面逻辑(W1/W2/W3/W4 + ChatGPT 式工作台)。
 //
-// 纪律(单 §五/§六):
+// 纪律:
 //   - 页面只是订阅与投影:真账在服务端(SessionService/V3),刷新后凭
-//     thread/list + thread/read 恢复,localStorage 不当账本(sessionStorage
-//     只放"上次在看哪场"这一枚指路签);
+//     thread/list + thread/read 恢复,localStorage 只存非账本的 UI 偏好
+//     (theme / sidebarCollapsed);
 //   - 凭据不进 localStorage/URL(bootstrap fragment 交换完立即清);
-//   - 消息按不可信文本渲染(textContent,不 innerHTML);
+//   - 零 innerHTML:所有消息与 Markdown 节点均由 AST + createElement/textContent
+//     构建,杜绝 XSS;
 //   - 断线不等于停止:WS 断了显示"已断线",在跑任务照跑,重连后补账。
-//
-// 渲染模型:transcript 是追加式流水(history 条目 + 实时 item 共用一张
-// 表,按 itemId 对账);整段重画只在换场时发生。
 'use strict';
 
 (function () {
@@ -38,6 +36,38 @@
   const configSaveResult = el('config-save-result');
   const configTestResult = el('config-test-result');
   const stopAssistantButton = el('stop-assistant-button');
+
+  // 侧栏 / 检索 / 主题 / 检查器 DOM
+  const sidebarCollapseBtn = el('sidebar-collapse-button');
+  const sidebarExpandBtn = el('sidebar-expand-button');
+  const sidebarBackdrop = el('sidebar-backdrop');
+  const threadSearchInput = el('thread-search-input');
+  const threadSearchClear = el('thread-search-clear');
+  const threadSearchCount = el('thread-search-count');
+  const historyEmpty = el('history-empty');
+  const themeToggleBtn = el('theme-toggle-button');
+  const themeIconSun = el('theme-icon-sun');
+  const themeIconMoon = el('theme-icon-moon');
+  const themeToggleLabel = el('theme-toggle-label');
+  const nodeHealthPill = el('node-health-pill');
+  const nodeHealthLabel = el('node-health-label');
+  const uiSeqBadge = el('ui-seq-badge');
+  const inspectorToggleBtn = el('inspector-toggle-button');
+  const inspectorCloseBtn = el('inspector-close-button');
+  const inspectorBackdrop = el('inspector-backdrop');
+  const inspectorDrawer = el('inspector-drawer');
+  const inspectorBadge = el('inspector-badge');
+  const inspectorNodeBadge = el('inspector-node-badge');
+  const inspectorNodeState = el('inspector-node-state');
+  const inspectorUiSeq = el('inspector-ui-seq');
+  const inspectorConnDetail = el('inspector-conn-detail');
+  const inspectorBootId = el('inspector-boot-id');
+  const inspectorNodeList = el('inspector-node-list');
+  const inspectorJobRefresh = el('inspector-job-refresh');
+  const inspectorOpenTasks = el('inspector-open-tasks');
+  const inspectorJobList = el('inspector-job-list');
+  const inspectorJobEmpty = el('inspector-job-empty');
+
   // W2:任务/结果/审批
   const taskForm = el('task-form');
   const taskPrompt = el('task-prompt');
@@ -52,37 +82,399 @@
   const approvalBadge = el('approval-badge');
 
   let channel = null;
-  let takeoverArmed = false; // 显式接管旗(§六:接管只换控制连接)
-  let occupiedAutoRetried = false; // 刷新竞态的自救一次:服务端读到旧连接
-                                   // EOF 有窗口,先退避重连一次再谈接管
+  let takeoverArmed = false;
+  let occupiedAutoRetried = false;
   let currentThreadId = '';
   let turnRunning = false;
+  let isConnected = false;
+  let isRecovering = false;
   let answeredApprovals = new Set();
 
-  // ---- W2:任务/审批的页面投影(真账在服务端;这里只是缓存,事件/刷新
-  // 双驱动)。补账游标:断线重连(同页面实例)增量续;刷新(新实例)从
-  // 0 全量。bootId 绑定:服务端重启后 reset,快照重读。 ----
+  // ---- 页面投影状态(真账在服务端;这里只是缓存) ----
   let taskSnapshot = { tasks: [], automationAvailable: true };
+  let jobsState = [];
+  let externalNodes = [];
   let pendingApprovals = [];
-  let resolvedApprovals = [];           // 最近已决(页面内的审计行,刷新即清)
+  let resolvedApprovals = [];
   let lastEventBootId = '';
   let lastEventSeq = 0;
+  let uiSeq = 0;
   let taskRefreshTimer = null;
+  let connDetailText = '等待连接';
 
-  // ---- 流水表:append-only;itemRows 把实时 item 的 <li> 与文本节点
-  // 钉住,delta 只改文本不重画。 ----
-  let itemRows = new Map(); // itemId -> {li, textNode}
+  // ---- UI 偏好:仅存主题与侧栏折叠状态(不存任何业务账或凭据) ----
+  function safeStorageGet(key) {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+  function safeStorageSet(key, val) {
+    try { localStorage.setItem(key, val); } catch (_) { /* 忽略隐私模式限制 */ }
+  }
+
+  function isNarrowViewport() {
+    return window.innerWidth <= 780;
+  }
+  function isInspectorOverlayViewport() {
+    return window.innerWidth <= 1120;
+  }
+
+  function resolveEffectiveTheme() {
+    const attr = document.documentElement.getAttribute('data-theme');
+    if (attr === 'dark' || attr === 'light') return attr;
+    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+    return 'light';
+  }
+
+  function applyTheme(theme) {
+    if (theme === 'dark' || theme === 'light') {
+      document.documentElement.setAttribute('data-theme', theme);
+      safeStorageSet('assistant.theme', theme);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    const effective = resolveEffectiveTheme();
+    if (themeIconSun && themeIconMoon) {
+      themeIconSun.hidden = effective === 'dark';
+      themeIconMoon.hidden = effective !== 'dark';
+    }
+    if (themeToggleLabel) {
+      themeToggleLabel.textContent = effective === 'dark' ? '浅色' : '深色';
+    }
+  }
+
+  applyTheme(safeStorageGet('assistant.theme') || '');
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener('click', function () {
+      applyTheme(resolveEffectiveTheme() === 'dark' ? 'light' : 'dark');
+    });
+  }
+
+  function setSidebarCollapsed(collapsed) {
+    if (isNarrowViewport()) {
+      document.body.classList.toggle('mobile-sidebar-open', !collapsed);
+      if (sidebarBackdrop) sidebarBackdrop.hidden = collapsed;
+    } else {
+      document.body.classList.toggle('sidebar-collapsed', collapsed);
+      document.body.classList.remove('mobile-sidebar-open');
+      if (sidebarBackdrop) sidebarBackdrop.hidden = true;
+      safeStorageSet('assistant.sidebarCollapsed', collapsed ? '1' : '0');
+    }
+    if (sidebarCollapseBtn) sidebarCollapseBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    if (sidebarExpandBtn) sidebarExpandBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  }
+
+  if (safeStorageGet('assistant.sidebarCollapsed') === '1' && !isNarrowViewport()) {
+    document.body.classList.add('sidebar-collapsed');
+  }
+  if (sidebarCollapseBtn) {
+    sidebarCollapseBtn.addEventListener('click', function () { setSidebarCollapsed(true); });
+  }
+  if (sidebarExpandBtn) {
+    sidebarExpandBtn.addEventListener('click', function () {
+      if (isNarrowViewport()) {
+        setSidebarCollapsed(document.body.classList.contains('mobile-sidebar-open'));
+      } else {
+        setSidebarCollapsed(false);
+      }
+    });
+  }
+  if (sidebarBackdrop) {
+    sidebarBackdrop.addEventListener('click', function () { setSidebarCollapsed(true); });
+  }
+
+  function setInspectorOpen(open) {
+    document.body.classList.toggle('inspector-open', open);
+    if (inspectorDrawer) inspectorDrawer.hidden = !open;
+    if (inspectorToggleBtn) inspectorToggleBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (inspectorBackdrop) inspectorBackdrop.hidden = !(open && isInspectorOverlayViewport());
+    if (open) {
+      renderInspector();
+    }
+  }
+
+  if (inspectorToggleBtn) {
+    inspectorToggleBtn.addEventListener('click', function () {
+      setInspectorOpen(!document.body.classList.contains('inspector-open'));
+    });
+  }
+  if (inspectorCloseBtn) {
+    inspectorCloseBtn.addEventListener('click', function () { setInspectorOpen(false); });
+  }
+  if (inspectorBackdrop) {
+    inspectorBackdrop.addEventListener('click', function () { setInspectorOpen(false); });
+  }
+  if (inspectorOpenTasks) {
+    inspectorOpenTasks.addEventListener('click', function () {
+      selectView('tasks');
+      if (isInspectorOverlayViewport()) setInspectorOpen(false);
+      refreshTasks();
+    });
+  }
+  if (inspectorJobRefresh) {
+    inspectorJobRefresh.addEventListener('click', function () { refreshTasks(); });
+  }
+  window.addEventListener('resize', function () {
+    const open = document.body.classList.contains('inspector-open');
+    if (inspectorBackdrop) inspectorBackdrop.hidden = !(open && isInspectorOverlayViewport());
+    if (!isNarrowViewport() && sidebarBackdrop) {
+      document.body.classList.remove('mobile-sidebar-open');
+      sidebarBackdrop.hidden = true;
+    }
+  });
+
+  // ---- 安全剪贴板复制(代码块一键复制) ----
+  function copyTextToClipboard(text, button) {
+    const done = function () {
+      if (!button) return;
+      button.textContent = '已复制';
+      button.classList.add('copied');
+      setTimeout(function () {
+        button.textContent = '复制';
+        button.classList.remove('copied');
+      }, 1600);
+    };
+    const fallback = function () {
+      try {
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.top = '-9999px';
+        document.body.appendChild(area);
+        area.select();
+        document.execCommand('copy');
+        document.body.removeChild(area);
+        done();
+      } catch (_) {
+        if (button) button.textContent = '复制失败';
+      }
+    };
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(text).then(done, fallback);
+    } else {
+      fallback();
+    }
+  }
+
+  // ---- 零 innerHTML 安全 Markdown DOM 渲染 ----
+  function appendInlineTokens(parent, text) {
+    const tokens = core.parseInlineTokens(text);
+    for (const token of tokens) {
+      switch (token.type) {
+        case 'code': {
+          const code = document.createElement('code');
+          code.textContent = token.text;
+          parent.appendChild(code);
+          break;
+        }
+        case 'bold_italic': {
+          const strong = document.createElement('strong');
+          const em = document.createElement('em');
+          em.textContent = token.text;
+          strong.appendChild(em);
+          parent.appendChild(strong);
+          break;
+        }
+        case 'bold': {
+          const strong = document.createElement('strong');
+          strong.textContent = token.text;
+          parent.appendChild(strong);
+          break;
+        }
+        case 'italic': {
+          const em = document.createElement('em');
+          em.textContent = token.text;
+          parent.appendChild(em);
+          break;
+        }
+        case 'strike': {
+          const del = document.createElement('del');
+          del.textContent = token.text;
+          parent.appendChild(del);
+          break;
+        }
+        case 'link': {
+          const safeHref = core.sanitizeUrl(token.href);
+          if (safeHref) {
+            const a = document.createElement('a');
+            a.setAttribute('href', safeHref);
+            a.setAttribute('rel', 'noopener noreferrer');
+            a.setAttribute('target', '_blank');
+            a.textContent = token.text;
+            parent.appendChild(a);
+          } else {
+            parent.appendChild(document.createTextNode(token.text));
+          }
+          break;
+        }
+        default: {
+          const lines = String(token.text || '').split('\n');
+          for (let i = 0; i < lines.length; ++i) {
+            if (i > 0) parent.appendChild(document.createElement('br'));
+            if (lines[i]) parent.appendChild(document.createTextNode(lines[i]));
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  function renderMarkdownInto(container, markdownText) {
+    container.textContent = '';
+    const blocks = core.parseMarkdownBlocks(markdownText);
+    for (const block of blocks) {
+      switch (block.type) {
+        case 'code_block': {
+          const wrap = document.createElement('div');
+          wrap.className = 'md-code-block';
+          if (block.lang) wrap.setAttribute('data-lang', block.lang);
+          const head = document.createElement('div');
+          head.className = 'md-code-head';
+          const langBadge = document.createElement('span');
+          langBadge.className = 'md-lang';
+          langBadge.textContent = block.lang || 'text';
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'copy-code-btn';
+          copyBtn.textContent = '复制';
+          const codeText = block.code || '';
+          copyBtn.addEventListener('click', function () {
+            copyTextToClipboard(codeText, copyBtn);
+          });
+          head.appendChild(langBadge);
+          head.appendChild(copyBtn);
+          const pre = document.createElement('pre');
+          const codeEl = document.createElement('code');
+          codeEl.textContent = codeText;
+          pre.appendChild(codeEl);
+          wrap.appendChild(head);
+          wrap.appendChild(pre);
+          container.appendChild(wrap);
+          break;
+        }
+        case 'heading': {
+          const lvl = Math.min(6, Math.max(1, block.level));
+          const h = document.createElement('h' + lvl);
+          appendInlineTokens(h, block.text);
+          container.appendChild(h);
+          break;
+        }
+        case 'hr': {
+          container.appendChild(document.createElement('hr'));
+          break;
+        }
+        case 'blockquote': {
+          const bq = document.createElement('blockquote');
+          appendInlineTokens(bq, block.text);
+          container.appendChild(bq);
+          break;
+        }
+        case 'list': {
+          const listEl = document.createElement(block.ordered ? 'ol' : 'ul');
+          for (const item of block.items) {
+            const li = document.createElement('li');
+            if (item.depth > 0) li.className = 'md-indent-' + item.depth;
+            appendInlineTokens(li, item.text);
+            listEl.appendChild(li);
+          }
+          container.appendChild(listEl);
+          break;
+        }
+        case 'paragraph':
+        default: {
+          const p = document.createElement('p');
+          appendInlineTokens(p, block.text);
+          container.appendChild(p);
+          break;
+        }
+      }
+    }
+  }
+
+  // ---- 滚动纪律:仅在用户接近底部时自动跟随 ----
+  function isNearBottom() {
+    return (transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight) < 120;
+  }
+  function scrollToBottom(force) {
+    if (force || isNearBottom()) {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
+  }
+
+  // ---- 流水表 ----
+  let itemRows = new Map(); // itemId -> entry record
+  let historyToolCards = new Map(); // tool_use_id -> tool card record
+  let streamApprovalCards = new Map(); // requestId -> card element
+  let rafScheduled = false;
+  let dirtyMarkdownRows = new Set();
+
+  function flushDirtyMarkdown() {
+    rafScheduled = false;
+    const rows = Array.from(dirtyMarkdownRows);
+    dirtyMarkdownRows.clear();
+    const shouldScroll = isNearBottom();
+    for (const row of rows) {
+      if (row.kind === 'assistant' && row.mdEl) {
+        renderMarkdownInto(row.mdEl, row.rawText);
+      } else if (row.kind === 'thinking' && row.bodyEl) {
+        row.bodyEl.textContent = row.rawText;
+        if (row.metaEl) row.metaEl.textContent = row.rawText.length + ' 字';
+      } else if (row.kind === 'tool' && row.update) {
+        row.update();
+      }
+    }
+    if (shouldScroll) transcript.scrollTop = transcript.scrollHeight;
+  }
+
+  function scheduleRowRender(row) {
+    dirtyMarkdownRows.add(row);
+    if (rafScheduled) return;
+    rafScheduled = true;
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(flushDirtyMarkdown);
+    } else {
+      setTimeout(flushDirtyMarkdown, 16);
+    }
+  }
+
   function resetTranscript() {
     transcript.textContent = '';
     welcome.hidden = false;
     itemRows = new Map();
+    historyToolCards = new Map();
+    streamApprovalCards = new Map();
+    dirtyMarkdownRows.clear();
   }
 
   function appendBubble(kind, label, text) {
     welcome.hidden = true;
     const li = document.createElement('li');
     li.className = 'msg ' + kind;
-    if (label) {
+    if (kind === 'assistant') {
+      const avatar = document.createElement('span');
+      avatar.className = 'msg-avatar';
+      avatar.setAttribute('aria-hidden', 'true');
+      avatar.textContent = '✳';
+      const wrap = document.createElement('div');
+      wrap.className = 'msg-body-wrap';
+      if (label) {
+        const name = document.createElement('span');
+        name.className = 'label';
+        name.textContent = label;
+        wrap.appendChild(name);
+      }
+      const md = document.createElement('div');
+      md.className = 'md-content';
+      renderMarkdownInto(md, text || '');
+      wrap.appendChild(md);
+      li.appendChild(avatar);
+      li.appendChild(wrap);
+      transcript.appendChild(li);
+      scrollToBottom(false);
+      return md;
+    }
+    if (label && kind !== 'user') {
       const name = document.createElement('span');
       name.className = 'label';
       name.textContent = label;
@@ -92,66 +484,431 @@
     body.textContent = text || '';
     li.appendChild(body);
     transcript.appendChild(li);
-    transcript.scrollTop = transcript.scrollHeight;
+    scrollToBottom(kind === 'user');
     return body;
   }
 
-  function appendApprovalRow(params) {
-    if (!params || answeredApprovals.has(params.requestId)) return;
-    appendBubble('tool', '等审批', (params.toolName || '工具') + ':' +
-      String(params.summary || params.risk || '') + '(批准/拒绝按钮在下方)');
-    const row = document.createElement('div');
-    row.className = 'row';
-    const accept = document.createElement('button');
-    accept.type = 'button';
-    accept.textContent = '批准';
-    accept.onclick = function () {
-      answeredApprovals.add(params.requestId);
-      channel.answerServerRequest(params.requestId, { decision: 'accept' });
-      row.remove();
+  function appendThinkingBlock(text, streaming) {
+    welcome.hidden = true;
+    const li = document.createElement('li');
+    li.className = 'msg';
+    const details = document.createElement('details');
+    details.className = 'thinking-block' + (streaming ? ' streaming' : '');
+    const summary = document.createElement('summary');
+    const title = document.createElement('span');
+    title.textContent = streaming ? '正在思考…' : '思考过程';
+    const meta = document.createElement('span');
+    meta.className = 'thinking-meta';
+    meta.textContent = (text || '').length > 0 ? ((text || '').length + ' 字') : '';
+    summary.appendChild(title);
+    summary.appendChild(meta);
+    const body = document.createElement('div');
+    body.className = 'thinking-body';
+    body.textContent = text || '';
+    details.appendChild(summary);
+    details.appendChild(body);
+    li.appendChild(details);
+    transcript.appendChild(li);
+    scrollToBottom(false);
+    return {
+      kind: 'thinking',
+      li: li,
+      details: details,
+      titleEl: title,
+      metaEl: meta,
+      bodyEl: body,
+      rawText: text || '',
     };
-    const decline = document.createElement('button');
-    decline.type = 'button';
-    decline.textContent = '拒绝';
-    decline.onclick = function () {
-      answeredApprovals.add(params.requestId);
-      channel.answerServerRequest(params.requestId, { decision: 'decline' });
-      row.remove();
-    };
-    row.appendChild(accept);
-    row.appendChild(decline);
-    transcript.appendChild(row);
-    transcript.scrollTop = transcript.scrollHeight;
   }
 
-  // 实时 item 事件 → 流水(不重画整段)。
+  function buildOutputSection(labelText, rawText) {
+    const section = document.createElement('div');
+    section.className = 'tool-card-section';
+    const split = core.splitOutputPreview(rawText, 6, 420);
+    let expanded = false;
+
+    const head = document.createElement('div');
+    head.className = 'tool-section-label';
+    const title = document.createElement('span');
+    title.textContent = labelText;
+    head.appendChild(title);
+
+    const pre = document.createElement('pre');
+    pre.className = 'tool-pre';
+    pre.textContent = split.preview;
+
+    if (split.truncated) {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'tool-toggle-btn';
+      toggle.textContent = '展开全部 (' + split.totalLines + ' 行)';
+      toggle.addEventListener('click', function () {
+        expanded = !expanded;
+        pre.textContent = expanded ? split.full : split.preview;
+        toggle.textContent = expanded ? '收起预览' : ('展开全部 (' + split.totalLines + ' 行)');
+      });
+      head.appendChild(toggle);
+    }
+
+    section.appendChild(head);
+    section.appendChild(pre);
+    return section;
+  }
+
+  function createToolCardRecord(item) {
+    const startedAtMs = Date.now();
+    const meta = core.extractToolMeta(item);
+    const li = document.createElement('li');
+    li.className = 'msg';
+    const card = document.createElement('div');
+    card.className = 'tool-card';
+
+    const head = document.createElement('div');
+    head.className = 'tool-card-head';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'tool-card-name';
+    const statusPill = document.createElement('span');
+    statusPill.className = 'status-pill';
+    const metaWrap = document.createElement('span');
+    metaWrap.className = 'tool-card-meta';
+    const durationEl = document.createElement('span');
+    const exitEl = document.createElement('code');
+    metaWrap.appendChild(durationEl);
+    metaWrap.appendChild(exitEl);
+    head.appendChild(nameEl);
+    head.appendChild(statusPill);
+    head.appendChild(metaWrap);
+
+    const bodyContainer = document.createElement('div');
+    card.appendChild(head);
+    card.appendChild(bodyContainer);
+    li.appendChild(card);
+
+    const record = {
+      kind: 'tool',
+      li: li,
+      startedAtMs: startedAtMs,
+      item: Object.assign({}, item || {}),
+      rawText: meta.outputText || '',
+      update: function () {
+        const m = core.extractToolMeta(Object.assign({}, record.item, {
+          text: record.rawText || record.item.text,
+        }));
+        nameEl.textContent = m.toolName;
+        statusPill.className = 'status-pill ' + m.status;
+        statusPill.textContent = m.statusLabel;
+        durationEl.textContent = m.durationLabel || '';
+        if (m.exitCode != null) {
+          exitEl.textContent = 'exit ' + m.exitCode;
+          exitEl.hidden = false;
+        } else {
+          exitEl.textContent = '';
+          exitEl.hidden = true;
+        }
+        bodyContainer.textContent = '';
+        if (m.inputText && m.inputText !== '{}') {
+          bodyContainer.appendChild(buildOutputSection('参数', m.inputText));
+        }
+        if (m.outputText) {
+          bodyContainer.appendChild(buildOutputSection(m.isError ? '错误输出' : '输出', m.outputText));
+        }
+      },
+    };
+    record.update();
+    return record;
+  }
+
+  function appendToolCard(item) {
+    welcome.hidden = true;
+    const record = createToolCardRecord(item);
+    transcript.appendChild(record.li);
+    scrollToBottom(false);
+    return record;
+  }
+
+  // ---- 统一交互式审批卡片(流内 + 审批页共用) ----
+  function formatApprovalOutcomeText(outcome) {
+    if (outcome === 'accepted') return '已批准';
+    if (outcome === 'declined') return '已拒绝';
+    if (outcome === 'timeout_declined') return '超时拒绝(未执行)';
+    if (outcome === 'stale') return '已失效';
+    return outcome || '已收口';
+  }
+
+  function buildApprovalCard(rawParams, options) {
+    const opts = options || {};
+    const actionable = opts.actionable !== false;
+    const cardModel = core.normalizeApprovalCard(rawParams);
+    const card = document.createElement(opts.asListItem ? 'li' : 'div');
+    card.className = 'approval-card risk-' + cardModel.risk + (actionable ? '' : ' resolved');
+    card.dataset.requestId = cardModel.requestId;
+
+    const head = document.createElement('div');
+    head.className = 'approval-card-head';
+    const tool = document.createElement('span');
+    tool.className = 'approval-tool';
+    tool.textContent = cardModel.toolName;
+    head.appendChild(tool);
+
+    const riskBadge = document.createElement('span');
+    riskBadge.className = 'risk-badge ' + cardModel.risk;
+    riskBadge.textContent = cardModel.riskLabel;
+    head.appendChild(riskBadge);
+
+    if (cardModel.localFallback) {
+      const fb = document.createElement('span');
+      fb.className = 'fallback-badge';
+      fb.textContent = '需本地回退';
+      head.appendChild(fb);
+    }
+
+    if (!actionable) {
+      const outcomeEl = document.createElement('span');
+      const isTimeout = cardModel.outcome === 'timeout_declined';
+      outcomeEl.className = 'approval-outcome ' + (cardModel.outcome === 'accepted' ? 'accepted' : (isTimeout ? 'timeout' : 'declined'));
+      outcomeEl.textContent = formatApprovalOutcomeText(cardModel.outcome);
+      head.appendChild(outcomeEl);
+    } else {
+      const waitChip = document.createElement('span');
+      waitChip.className = 'status-pill warn';
+      waitChip.textContent = '等待审批';
+      head.appendChild(waitChip);
+    }
+    card.appendChild(head);
+
+    const summary = document.createElement('p');
+    summary.className = 'approval-summary';
+    summary.textContent = cardModel.summary;
+    card.appendChild(summary);
+
+    const metaRow = document.createElement('div');
+    metaRow.className = 'approval-meta-row';
+    if (cardModel.argDigest) {
+      const digestWrap = document.createElement('span');
+      digestWrap.textContent = '摘要 ';
+      const digestCode = document.createElement('code');
+      digestCode.textContent = cardModel.argDigest;
+      digestWrap.appendChild(digestCode);
+      metaRow.appendChild(digestWrap);
+    }
+    if (cardModel.expiresAtMs > 0 && actionable) {
+      const exp = document.createElement('span');
+      exp.className = 'approval-expiry';
+      exp.dataset.expiresAtMs = String(cardModel.expiresAtMs);
+      const secLeft = Math.max(0, Math.ceil((cardModel.expiresAtMs - Date.now()) / 1000));
+      exp.textContent = secLeft > 0 ? ('剩余 ' + secLeft + ' 秒') : '即将超时';
+      if (secLeft <= 10) exp.classList.add('urgent');
+      metaRow.appendChild(exp);
+    }
+    if (cardModel.jobId) {
+      const job = document.createElement('span');
+      job.textContent = '任务 ' + cardModel.jobId.slice(0, 20) +
+        (cardModel.occurrenceId ? ' · ' + cardModel.occurrenceId.slice(0, 14) : '');
+      metaRow.appendChild(job);
+    }
+    if (metaRow.childNodes.length > 0) card.appendChild(metaRow);
+
+    if (cardModel.inputPreview) {
+      card.appendChild(buildOutputSection('参数预览', cardModel.inputPreview));
+    }
+
+    if (cardModel.reason && !actionable) {
+      const reasonLine = document.createElement('div');
+      reasonLine.className = 'hint';
+      reasonLine.textContent = '备注: ' + cardModel.reason;
+      card.appendChild(reasonLine);
+    }
+
+    if (actionable) {
+      const reasonInput = document.createElement('input');
+      reasonInput.type = 'text';
+      reasonInput.className = 'approval-reason-input';
+      reasonInput.placeholder = '可选：填写批准或拒绝原因…';
+      reasonInput.setAttribute('aria-label', '审批原因（可选）');
+      card.appendChild(reasonInput);
+
+      const ops = document.createElement('div');
+      ops.className = 'approval-actions';
+      const acceptBtn = document.createElement('button');
+      acceptBtn.type = 'button';
+      acceptBtn.className = 'primary';
+      acceptBtn.textContent = '批准';
+      const declineBtn = document.createElement('button');
+      declineBtn.type = 'button';
+      declineBtn.className = 'danger-btn';
+      declineBtn.textContent = '拒绝';
+
+      const submitDecision = function (decision, clickedBtn) {
+        const reason = reasonInput.value.trim();
+        acceptBtn.disabled = true;
+        declineBtn.disabled = true;
+        reasonInput.disabled = true;
+        if (opts.onDecision) {
+          opts.onDecision(cardModel.requestId, decision, reason, clickedBtn, card, {
+            acceptBtn: acceptBtn,
+            declineBtn: declineBtn,
+            reasonInput: reasonInput,
+          });
+        }
+      };
+      acceptBtn.addEventListener('click', function () { submitDecision('accept', acceptBtn); });
+      declineBtn.addEventListener('click', function () { submitDecision('decline', declineBtn); });
+      ops.appendChild(acceptBtn);
+      ops.appendChild(declineBtn);
+      card.appendChild(ops);
+    }
+    return card;
+  }
+
+  function appendStreamApprovalCard(params, source) {
+    if (!params || !params.requestId) return;
+    if (answeredApprovals.has(params.requestId) || streamApprovalCards.has(params.requestId)) return;
+    welcome.hidden = true;
+    const li = document.createElement('li');
+    li.className = 'msg';
+    const card = buildApprovalCard(params, {
+      actionable: true,
+      asListItem: false,
+      onDecision: function (requestId, decision, reason, clickedBtn, cardEl, controls) {
+        if (source === 'permission') {
+          answeredApprovals.add(requestId);
+          const payload = { decision: decision };
+          if (reason) payload.reason = reason;
+          channel.answerServerRequest(requestId, payload);
+          const resolvedCard = buildApprovalCard(
+            Object.assign({}, params, {
+              outcome: decision === 'accept' ? 'accepted' : 'declined',
+              reason: reason,
+            }),
+            { actionable: false, asListItem: false }
+          );
+          li.textContent = '';
+          li.appendChild(resolvedCard);
+          streamApprovalCards.delete(requestId);
+        } else {
+          respondApproval(requestId, decision, clickedBtn, reason, function (okResult) {
+            if (okResult) {
+              answeredApprovals.add(requestId);
+              const resolvedCard = buildApprovalCard(
+                Object.assign({}, params, {
+                  outcome: decision === 'accept' ? 'accepted' : 'declined',
+                  reason: reason,
+                }),
+                { actionable: false, asListItem: false }
+              );
+              li.textContent = '';
+              li.appendChild(resolvedCard);
+              streamApprovalCards.delete(requestId);
+            } else {
+              controls.acceptBtn.disabled = false;
+              controls.declineBtn.disabled = false;
+              controls.reasonInput.disabled = false;
+            }
+          });
+        }
+      },
+    });
+    li.appendChild(card);
+    transcript.appendChild(li);
+    streamApprovalCards.set(params.requestId, li);
+    scrollToBottom(true);
+  }
+
+  function updateStreamApprovalResolved(params) {
+    if (!params || !params.requestId) return;
+    const li = streamApprovalCards.get(params.requestId);
+    if (!li) return;
+    const resolvedCard = buildApprovalCard(params, { actionable: false, asListItem: false });
+    li.textContent = '';
+    li.appendChild(resolvedCard);
+    streamApprovalCards.delete(params.requestId);
+  }
+
+  // 每秒刷新仍在等待审批的倒计时标签
+  setInterval(function () {
+    const nodes = document.querySelectorAll('.approval-expiry[data-expires-at-ms]');
+    if (!nodes.length) return;
+    const now = Date.now();
+    nodes.forEach(function (node) {
+      const exp = Number(node.dataset.expiresAtMs);
+      if (!Number.isFinite(exp) || exp <= 0) return;
+      const left = Math.max(0, Math.ceil((exp - now) / 1000));
+      node.textContent = left > 0 ? ('剩余 ' + left + ' 秒') : '即将超时';
+      node.classList.toggle('urgent', left <= 10);
+    });
+  }, 1000);
+
+  // ---- 实时 item 事件 → 流水 ----
   function handleItemEvent(method, params) {
     if (!params || params.threadId !== currentThreadId) return;
     if (method === 'item/started') {
       const item = params.item || {};
-      const kind = item.type === 'text' ? 'assistant'
-        : item.type === 'thinking' ? 'tool'
-          : item.type === 'tool' ? 'tool'
-            : item.type === 'error' ? 'error' : 'tool';
-      const label = item.type === 'tool' ? ('工具 ' + (item.name || item.toolName || '?'))
-        : item.type === 'thinking' ? '思考'
-          : item.type === 'error' ? '错误' : '助理';
-      const textNode = appendBubble(kind, label, item.text || '');
-      itemRows.set(item.id, { li: null, textNode: textNode });
+      const itemType = item.type || 'text';
+      if (itemType === 'text' || itemType === 'assistant') {
+        const mdEl = appendBubble('assistant', '助理', item.text || '');
+        itemRows.set(item.id, { kind: 'assistant', mdEl: mdEl, rawText: item.text || '' });
+      } else if (itemType === 'thinking') {
+        const rec = appendThinkingBlock(item.text || '', true);
+        itemRows.set(item.id, rec);
+      } else if (itemType === 'tool' || itemType === 'command') {
+        const rec = appendToolCard(Object.assign({}, item, { status: 'running' }));
+        itemRows.set(item.id, rec);
+      } else if (itemType === 'error') {
+        const body = appendBubble('error', '错误', item.text || '');
+        itemRows.set(item.id, { kind: 'error', bodyEl: body, rawText: item.text || '' });
+      } else {
+        const rec = appendToolCard(item);
+        itemRows.set(item.id, rec);
+      }
     } else if (method === 'item/delta') {
       const row = itemRows.get(params.itemId);
-      if (row && row.textNode) {
-        row.textNode.textContent += params.delta || '';
-        transcript.scrollTop = transcript.scrollHeight;
+      if (!row) return;
+      row.rawText = (row.rawText || '') + (params.delta || '');
+      if (row.kind === 'error' && row.bodyEl) {
+        row.bodyEl.textContent = row.rawText;
+        scrollToBottom(false);
+      } else {
+        scheduleRowRender(row);
       }
     } else if (method === 'item/completed') {
       const item = params.item || {};
       const row = itemRows.get(item.id);
-      if (row && row.textNode && item.text) {
-        row.textNode.textContent = item.text; // completed 带全文,以它为准
-      } else if (!row && item.text) {
-        appendBubble(item.type === 'tool' ? 'tool' : 'assistant',
-          item.type === 'tool' ? '工具 ' + (item.name || '?') : '助理', item.text);
+      if (row) {
+        if (row.kind === 'assistant') {
+          if (item.text) row.rawText = item.text;
+          renderMarkdownInto(row.mdEl, row.rawText);
+          scrollToBottom(false);
+        } else if (row.kind === 'thinking') {
+          if (item.text) row.rawText = item.text;
+          row.details.classList.remove('streaming');
+          row.titleEl.textContent = '思考过程';
+          row.metaEl.textContent = row.rawText.length > 0 ? (row.rawText.length + ' 字') : '';
+          row.bodyEl.textContent = row.rawText;
+        } else if (row.kind === 'tool') {
+          row.item = Object.assign({}, row.item, item, {
+            status: item.cancelled ? 'cancelled' : (item.isError ? 'failed' : 'done'),
+            durationMs: Number.isFinite(item.durationMs)
+              ? item.durationMs
+              : Math.max(0, Date.now() - row.startedAtMs),
+          });
+          if (item.text) row.rawText = item.text;
+          row.update();
+          scrollToBottom(false);
+        } else if (row.kind === 'error' && row.bodyEl && item.text) {
+          row.bodyEl.textContent = item.text;
+        }
+      } else if (item.text || item.result !== undefined) {
+        if (item.type === 'thinking') {
+          appendThinkingBlock(item.text || '', false);
+        } else if (item.type === 'tool' || item.type === 'command') {
+          appendToolCard(Object.assign({}, item, {
+            status: item.cancelled ? 'cancelled' : (item.isError ? 'failed' : 'done'),
+          }));
+        } else if (item.type === 'error') {
+          appendBubble('error', '错误', item.text || '');
+        } else {
+          appendBubble('assistant', '助理', item.text || '');
+        }
       }
     }
   }
@@ -160,53 +917,134 @@
     turnRunning = running;
     sendButton.disabled = running;
     interruptButton.disabled = !running;
-    const statuses = { completed: '已完成', succeeded: '已完成', failed: '执行失败', interrupted: '已停止', cancelled: '已取消' };
-    turnStatusLabel.textContent = running ? '正在处理…'
+    const statuses = {
+      completed: '已完成',
+      succeeded: '已完成',
+      success: '已完成',
+      failed: '执行失败',
+      interrupted: '已停止',
+      cancelled: '已取消',
+    };
+    turnStatusLabel.textContent = running ? '正在生成…'
       : (lastStatus ? (statuses[lastStatus] || lastStatus) : '');
+    updateNodeHealthUI();
   }
 
-  // thread/read 的历史条目 → 流水(恢复用;content 块: text/tool_use/tool_result)
+  // thread/read 的历史条目 → 流水(把 tool_use 与 tool_result 合并进同一张卡片)
   function renderHistoryItem(entry) {
     if (entry.kind === 'compact_marker') {
-      appendBubble('tool', '压缩', '上下文已压缩(seq ' + entry.seq + ')');
+      appendBubble('tool', '上下文压缩', '已压缩历史上下文(seq ' + entry.seq + ')');
       return;
     }
     for (const block of entry.content || []) {
       if (block.type === 'text' && block.text) {
         appendBubble(entry.role === 'user' ? 'user' : 'assistant',
           entry.role === 'user' ? '你' : '助理', block.text);
+      } else if (block.type === 'thinking' && block.text) {
+        appendThinkingBlock(block.text, false);
       } else if (block.type === 'tool_use') {
-        appendBubble('tool', '工具 ' + (block.name || '?'), JSON.stringify(block.input || {}));
+        const rec = appendToolCard({
+          tool: block.name || 'tool',
+          input: block.input || {},
+          status: 'done',
+        });
+        if (block.id) historyToolCards.set(block.id, rec);
       } else if (block.type === 'tool_result') {
-        appendBubble('tool', '工具结果' + (block.isError ? '(失败)' : ''), String(block.content || ''));
+        const paired = block.tool_use_id ? historyToolCards.get(block.tool_use_id) : null;
+        if (paired) {
+          paired.item = Object.assign({}, paired.item, {
+            result: block.content,
+            isError: Boolean(block.isError),
+            status: block.isError ? 'failed' : 'done',
+          });
+          paired.update();
+        } else {
+          appendToolCard({
+            tool: block.name || '工具结果',
+            result: block.content,
+            isError: Boolean(block.isError),
+            status: block.isError ? 'failed' : 'done',
+          });
+        }
       }
     }
   }
 
-  // ---- 历史侧栏(thread/list 投影;点击 = 换场 + thread/read 恢复) ----
+  // ---- 历史侧栏(检索 + 时间戳 + 高亮) ----
   let knownThreads = [];
+  let threadSearchQuery = '';
+
+  function renderThreadList() {
+    const filtered = core.filterThreads(knownThreads, threadSearchQuery);
+    threadList.textContent = '';
+    if (threadSearchClear) threadSearchClear.hidden = !threadSearchQuery;
+    if (threadSearchCount) {
+      threadSearchCount.textContent = knownThreads.length > 0
+        ? (threadSearchQuery ? (filtered.length + '/' + knownThreads.length) : String(knownThreads.length))
+        : '';
+    }
+    historyEmpty.hidden = filtered.length > 0;
+    historyEmpty.textContent = threadSearchQuery
+      ? '没有匹配的对话。'
+      : '新的想法，从这里开始。';
+
+    for (const entry of filtered.slice(0, 80)) {
+      const li = document.createElement('li');
+      if (entry.threadId === currentThreadId) li.classList.add('active');
+      const button = document.createElement('button');
+      button.type = 'button';
+      const titleEl = document.createElement('span');
+      titleEl.className = 'thread-item-title';
+      titleEl.textContent = entry.title || entry.firstUserText || String(entry.threadId).slice(0, 12);
+      const metaEl = document.createElement('span');
+      metaEl.className = 'thread-item-meta';
+      const timeText = core.formatRelativeTime(entry.updatedAt || entry.createdAt);
+      if (timeText) {
+        const timeSpan = document.createElement('span');
+        timeSpan.textContent = timeText;
+        metaEl.appendChild(timeSpan);
+      }
+      if (Number.isFinite(entry.messageCount) && entry.messageCount > 0) {
+        const countSpan = document.createElement('span');
+        countSpan.className = 'thread-count';
+        countSpan.textContent = entry.messageCount + ' 条';
+        metaEl.appendChild(countSpan);
+      }
+      button.title = (entry.title || '') + ' · ' + (entry.updatedAt || '') +
+        ' · ' + (entry.messageCount || 0) + ' 条';
+      button.appendChild(titleEl);
+      if (metaEl.childNodes.length > 0) button.appendChild(metaEl);
+      button.addEventListener('click', function () {
+        selectView('chat');
+        openThread(entry.threadId);
+        renderThreadList();
+        if (isNarrowViewport()) setSidebarCollapsed(true);
+      });
+      li.appendChild(button);
+      threadList.appendChild(li);
+    }
+  }
+
+  if (threadSearchInput) {
+    threadSearchInput.addEventListener('input', function () {
+      threadSearchQuery = threadSearchInput.value;
+      renderThreadList();
+    });
+  }
+  if (threadSearchClear) {
+    threadSearchClear.addEventListener('click', function () {
+      threadSearchQuery = '';
+      if (threadSearchInput) threadSearchInput.value = '';
+      renderThreadList();
+      if (threadSearchInput) threadSearchInput.focus();
+    });
+  }
+
   function refreshThreadList() {
     if (!channel) return Promise.resolve();
     return channel.request('thread/list', { scope: 'cwd' }).then(function (reply) {
       knownThreads = (reply.result && reply.result.threads) || [];
-      threadList.textContent = '';
-      el('history-empty').hidden = knownThreads.length > 0;
-      for (const entry of knownThreads.slice(0, 50)) {
-        const li = document.createElement('li');
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.textContent = entry.title || entry.firstUserText || String(entry.threadId).slice(0, 12);
-        button.title = (entry.title || '') + ' · ' + (entry.updatedAt || '') +
-          ' · ' + (entry.messageCount || 0) + ' 条';
-        if (entry.threadId === currentThreadId) li.classList.add('active');
-        button.addEventListener('click', function () {
-          selectView('chat');
-          openThread(entry.threadId);
-          for (const row of threadList.children) row.classList.toggle('active', row === li);
-        });
-        li.appendChild(button);
-        threadList.appendChild(li);
-      }
+      renderThreadList();
     }).catch(function () { /* 列表失败不掀聊天 */ });
   }
 
@@ -218,28 +1056,173 @@
     threadIdLabel.title = threadIdLabel.textContent;
     resetTranscript();
     setTurnRunning(false, '');
-    // 领域快照恢复(§六:刷新恢复走 thread/read,不靠页面攒的账)。
     channel.request('thread/read', { threadId: threadId, lastSeq: 0 }).then(function (reply) {
       const result = reply.result || {};
       if (result.sourceFormat === 'v2') {
         appendBubble('tool', '旧账', '这场是旧格式账,只支持新会话');
         return;
       }
-      for (const entry of result.items || []) {
-        renderHistoryItem(entry);
+      for (const item of result.items || []) {
+        renderHistoryItem(item);
       }
+      scrollToBottom(true);
     }).catch(function (error) {
       appendBubble('error', '历史读取失败', String(error.message || error));
     });
   }
 
+  // ---- 节点健康与检查器 ----
+  function updateNodeHealthUI() {
+    const activeJobs = jobsState.filter(function (j) { return j.status === 'running'; }).length;
+    const health = core.normalizeNodeHealth({
+      connected: isConnected,
+      recovering: isRecovering,
+      automationAvailable: taskSnapshot.automationAvailable,
+      turnRunning: turnRunning,
+      activeJobs: activeJobs,
+      uiSeq: Math.max(uiSeq, lastEventSeq),
+      bootId: lastEventBootId,
+      nodes: externalNodes,
+      detail: connDetailText,
+    });
+
+    if (nodeHealthPill) {
+      nodeHealthPill.className = 'health-pill ' + health.tone;
+      nodeHealthPill.title = '节点状态: ' + health.state + ' (' + health.label + ') · uiSeq ' + health.uiSeq;
+    }
+    if (nodeHealthLabel) nodeHealthLabel.textContent = health.state;
+    if (uiSeqBadge) uiSeqBadge.textContent = 'seq ' + health.uiSeq;
+
+    if (inspectorNodeBadge) inspectorNodeBadge.className = 'health-pill ' + health.tone;
+    if (inspectorNodeState) inspectorNodeState.textContent = health.state + ' · ' + health.label;
+    if (inspectorUiSeq) inspectorUiSeq.textContent = String(health.uiSeq);
+    if (inspectorConnDetail) inspectorConnDetail.textContent = connDetailText;
+    if (inspectorBootId) inspectorBootId.textContent = health.bootId ? health.bootId.slice(0, 16) : '-';
+
+    if (inspectorBadge) {
+      const needsAttention = pendingApprovals.length > 0 || activeJobs > 0 || health.state === 'Degraded';
+      inspectorBadge.hidden = !needsAttention;
+    }
+
+    if (inspectorNodeList) {
+      inspectorNodeList.textContent = '';
+      for (const node of health.nodes) {
+        const li = document.createElement('li');
+        li.className = 'inspector-node-item';
+        const head = document.createElement('div');
+        head.className = 'inspector-job-head';
+        const name = document.createElement('span');
+        name.className = 'inspector-job-title';
+        name.textContent = node.label;
+        const badge = document.createElement('span');
+        badge.className = 'health-pill ' + node.tone;
+        badge.textContent = node.state;
+        head.appendChild(name);
+        head.appendChild(badge);
+        li.appendChild(head);
+        if (node.detail) {
+          const d = document.createElement('div');
+          d.className = 'hint';
+          d.textContent = node.detail;
+          li.appendChild(d);
+        }
+        inspectorNodeList.appendChild(li);
+      }
+    }
+  }
+
+  function renderInspectorJobs() {
+    if (!inspectorJobList || !inspectorJobEmpty) return;
+    inspectorJobList.textContent = '';
+    inspectorJobEmpty.hidden = jobsState.length > 0;
+    for (const job of jobsState.slice(0, 30)) {
+      const li = document.createElement('li');
+      li.className = 'inspector-job-card';
+
+      const head = document.createElement('div');
+      head.className = 'inspector-job-head';
+      const title = document.createElement('span');
+      title.className = 'inspector-job-title';
+      title.textContent = job.title;
+      title.title = job.title;
+      const kindChip = document.createElement('span');
+      kindChip.className = 'state-chip';
+      kindChip.textContent = job.kindLabel;
+      const statusChip = document.createElement('span');
+      statusChip.className = 'status-pill ' + job.status;
+      statusChip.textContent = job.statusLabel;
+      head.appendChild(title);
+      head.appendChild(kindChip);
+      head.appendChild(statusChip);
+      li.appendChild(head);
+
+      const logBox = document.createElement('pre');
+      logBox.className = 'inspector-job-log';
+      logBox.textContent = job.logsPreview || '';
+      logBox.hidden = !job.logsPreview;
+      li.appendChild(logBox);
+
+      const actions = document.createElement('div');
+      actions.className = 'inspector-job-actions';
+      const logBtn = document.createElement('button');
+      logBtn.type = 'button';
+      logBtn.textContent = logBox.hidden ? '日志' : '收起日志';
+      logBtn.addEventListener('click', function () {
+        if (logBox.hidden) {
+          logBox.hidden = false;
+          logBtn.textContent = '收起日志';
+          if (!logBox.textContent && channel && job.jobId) {
+            logBox.textContent = '读取中…';
+            channel.request('task/read', { jobId: job.jobId }).then(function (reply) {
+              const occs = (reply.result && reply.result.occurrences) || [];
+              const lines = [];
+              for (const o of occs.slice(0, 5)) {
+                lines.push((stateLabel[o.state] || o.state) + (o.outcome ? ' · ' + (outcomeLabel[o.outcome] || o.outcome) : '') + (o.detail ? ' · ' + o.detail : ''));
+                if (o.result && o.result.replyText) lines.push(String(o.result.replyText).slice(0, 300));
+              }
+              logBox.textContent = lines.join('\n') || '暂无日志输出。';
+            }).catch(function () {
+              logBox.textContent = '日志读取失败。';
+            });
+          }
+        } else {
+          logBox.hidden = true;
+          logBtn.textContent = '日志';
+        }
+      });
+      actions.appendChild(logBtn);
+
+      if (job.canStop && job.jobId) {
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'danger-btn';
+        stopBtn.textContent = '停止';
+        stopBtn.addEventListener('click', function () {
+          cancelTask(job.jobId, job.revision, stopBtn);
+        });
+        actions.appendChild(stopBtn);
+      }
+      li.appendChild(actions);
+      inspectorJobList.appendChild(li);
+    }
+  }
+
+  function renderInspector() {
+    updateNodeHealthUI();
+    renderInspectorJobs();
+  }
+
   // ---- 连接与认证 ----
-  function setConn(text, on) {
+  function setConn(text, on, recovering) {
+    isConnected = Boolean(on);
+    isRecovering = Boolean(recovering);
+    connDetailText = text;
     connState.textContent = text;
     connState.className = 'state ' + (on ? 'on' : 'off');
-    el('runtime-label').textContent = on ? '本地运行' : '等待连接';
+    el('runtime-label').textContent = on ? '本地运行' : (recovering ? '重连中' : '等待连接');
     el('runtime-pill').classList.toggle('connected', on);
     el('runtime-pill').title = text;
+    updateNodeHealthUI();
   }
 
   let noticePreviousFocus = null;
@@ -279,7 +1262,17 @@
     }
   });
 
+  function noteUiSeq(params) {
+    if (!params) return;
+    if (Number.isFinite(params.uiSeq) && params.uiSeq > uiSeq) uiSeq = params.uiSeq;
+    if (Number.isFinite(params.seq) && params.seq > uiSeq) uiSeq = params.seq;
+  }
+
   function attachChannelHandlers() {
+    channel.onEvent('*', function (params) {
+      noteUiSeq(params);
+      updateNodeHealthUI();
+    });
     channel.onEvent('item/started', function (params) { handleItemEvent('item/started', params); });
     channel.onEvent('item/delta', function (params) { handleItemEvent('item/delta', params); });
     channel.onEvent('item/completed', function (params) { handleItemEvent('item/completed', params); });
@@ -290,21 +1283,61 @@
     });
     channel.onEvent('permission/request', function (params) {
       if (params.threadId && params.threadId !== currentThreadId) return;
-      appendApprovalRow(params);
+      appendStreamApprovalCard(params, 'permission');
     });
-    // W2:任务/审批事件(实时推送;错过走 assistant/events/read 补账)。
-    // params.seq 是服务端事件账的游标——实时见过即推进,重连补账不重发。
     channel.onEvent('assistant/task/event', function (params) {
       noteEventSeq(params);
+      if (params && params.jobId) {
+        jobsState = core.reduceJobState(jobsState, { type: 'upsert', job: params.job || params });
+        renderInspector();
+      }
       scheduleTaskRefresh();
+    });
+    channel.onEvent('assistant/job/event', function (params) {
+      noteEventSeq(params);
+      jobsState = core.reduceJobState(jobsState, {
+        type: params && params.jobId ? 'upsert' : 'snapshot',
+        job: (params && params.job) || params,
+        tasks: params && params.tasks,
+      });
+      renderInspector();
+    });
+    channel.onEvent('experiment/event', function (params) {
+      noteEventSeq(params);
+      jobsState = core.reduceJobState(jobsState, {
+        type: 'upsert',
+        job: Object.assign({ kind: 'experiment' }, (params && params.job) || params || {}),
+      });
+      renderInspector();
+    });
+    channel.onEvent('node/status', function (params) {
+      noteEventSeq(params);
+      if (params && Array.isArray(params.nodes)) {
+        externalNodes = params.nodes.slice();
+      } else if (params && (params.nodeId || params.id)) {
+        const nid = String(params.nodeId || params.id);
+        const idx = externalNodes.findIndex(function (n) { return String(n.nodeId || n.id) === nid; });
+        if (idx >= 0) externalNodes[idx] = Object.assign({}, externalNodes[idx], params);
+        else externalNodes.push(params);
+      }
+      updateNodeHealthUI();
+    });
+    channel.onEvent('assistant/node/status', function (params) {
+      noteEventSeq(params);
+      if (params && Array.isArray(params.nodes)) {
+        externalNodes = params.nodes.slice();
+      }
+      updateNodeHealthUI();
     });
     channel.onEvent('assistant/approval/request', function (params) {
       noteEventSeq(params);
       upsertPendingApproval(params);
+      appendStreamApprovalCard(params, 'approval');
     });
     channel.onEvent('assistant/approval/resolved', function (params) {
       noteEventSeq(params);
       resolvePendingApproval(params);
+      updateStreamApprovalResolved(params);
     });
   }
 
@@ -313,13 +1346,11 @@
       port: Number(window.location.port) || 80,
       path: takeoverArmed ? '/ws?takeover=1' : '/ws',
       onDisconnect: function () {
-        setConn('已断线(任务仍在跑,重连后补账)', false);
+        setConn('已断线(任务仍在跑,重连后补账)', false, true);
         setTurnRunning(false, '');
         scheduleReconnect();
       },
       onOccupied: function () {
-        // 刷新/断线立刻重连会撞上"服务端还没读到旧连接 EOF"的窗口——
-        // 先自救重试一次;仍占用才是真有别的页面连着,给接管对话。
         if (!occupiedAutoRetried) {
           occupiedAutoRetried = true;
           setTimeout(function () { connectChannel(); }, 400);
@@ -343,19 +1374,23 @@
       }
       takeoverArmed = false;
       occupiedAutoRetried = false;
-      setConn('已连接', true);
+      setConn('已连接', true, false);
       channel.request('assistant/status', {}).then(function (reply) {
         const status = reply.result || {};
+        lastEventBootId = status.bootId || lastEventBootId;
+        if (Array.isArray(status.nodes)) externalNodes = status.nodes.slice();
+        if (Number.isFinite(status.uiSeq)) uiSeq = Math.max(uiSeq, status.uiSeq);
         assistantMeta.textContent = status.cwd || ('工作空间 · ' + (status.profile || 'default'));
         assistantMeta.title = assistantMeta.textContent;
         const info = el('assistant-info');
         info.textContent = '';
         const automation = status.automation || {};
         const automationLine = automation.available
-          ? '可用(单次任务/审批/结果)'
+          ? '可用(单次/周期任务/审批/结果)'
           : ('不可用:' + (automation.reason || '未知原因'));
         const rows = [
-          ['工作目录', status.cwd || ''], ['bootId', status.bootId || ''],
+          ['工作目录', status.cwd || ''],
+          ['bootId', status.bootId || ''],
           ['断线合同', 'detached(关页不停任务)'],
           ['任务面', automationLine],
         ];
@@ -367,27 +1402,22 @@
         taskSnapshot.automationAvailable = automation.available !== false;
         taskFaceHint.hidden = automation.available !== false;
         if (!taskSnapshot.automationAvailable) {
-          taskFaceHint.textContent = '任务面不可用:' + (automation.reason || '未知原因') +
-            '。聊天不受影响。';
+          taskFaceHint.textContent = '任务面不可用:' + (automation.reason || '未知原因') + '。聊天不受影响。';
           taskForm.querySelector('button[type=submit]').disabled = true;
         }
-        // 重连补账(§六 W2):按 (bootId, lastSeq) 补齐断线期间错过的
-        // 任务/审批事件;bootId 不符/缺口被挤出 → 服务端 reset=true,
-        // 页面清本地投影快照重读(页面不是账本)。
+        updateNodeHealthUI();
         catchUpMissedEvents(status.bootId || '');
       }).catch(function () { /* 状态失败不掀 */ });
       refreshThreadList().then(function () {
         const last = sessionStorage.getItem('assistant.lastThread');
         const known = knownThreads.some(function (t) { return t.threadId === last; });
-        if (last && known) {
-          openThread(last);
-        }
+        if (last && known) openThread(last);
       });
       refreshConfigStatus();
       refreshTasks();
       refreshApprovals();
     }).catch(function (error) {
-      setConn('连不上', false);
+      setConn('连不上', false, false);
       showNotice('连接失败',
         String(error.message || error) + '。若会话已过期,从 lubancode assistant 打印的新地址进入。');
     });
@@ -402,7 +1432,7 @@
     }, 2000);
   }
 
-  // ---- 模型配置(首配流程;保存与测试分开显示,§五) ----
+  // ---- 模型配置 ----
   const uaPresetSelect = el('config-ua-preset');
   const uaInput = el('config-user-agent');
   let uaPresetsLoaded = false;
@@ -473,12 +1503,8 @@
         ? ('已配置:' + (status.provider || '?') + ' · ' + (status.model || '?') +
           ' · ' + (status.baseUrl || '') + ' · 密钥:' + where + uaSuffix)
         : '还没配模型——填下面的表单,保存后即可聊天。';
-      if (status.baseUrl && !el('config-base-url').value) {
-        el('config-base-url').value = status.baseUrl;
-      }
-      if (status.model && !el('config-model').value) {
-        el('config-model').value = status.model;
-      }
+      if (status.baseUrl && !el('config-base-url').value) el('config-base-url').value = status.baseUrl;
+      if (status.model && !el('config-model').value) el('config-model').value = status.model;
       if (typeof status.userAgent === 'string' && uaInput && !uaInput.dataset.dirty) {
         uaInput.value = status.userAgent;
         syncUaSelectFromInput();
@@ -486,14 +1512,8 @@
     }).catch(function () { /* 状态失败不掀 */ });
   }
 
-  if (uaInput) {
-    uaInput.addEventListener('change', function () { uaInput.dataset.dirty = '1'; });
-  }
-  if (uaPresetSelect) {
-    uaPresetSelect.addEventListener('change', function () {
-      if (uaInput) uaInput.dataset.dirty = '1';
-    });
-  }
+  if (uaInput) uaInput.addEventListener('change', function () { uaInput.dataset.dirty = '1'; });
+  if (uaPresetSelect) uaPresetSelect.addEventListener('change', function () { if (uaInput) uaInput.dataset.dirty = '1'; });
 
   configForm.addEventListener('submit', function (event) {
     event.preventDefault();
@@ -511,7 +1531,7 @@
         return;
       }
       configSaveResult.textContent = '已保存(' + ((reply.result && reply.result.model) || '') + ')';
-      el('config-api-key').value = ''; // 提交即忘,不留页面
+      el('config-api-key').value = '';
       if (uaInput) delete uaInput.dataset.dirty;
       refreshConfigStatus();
     }).catch(function (error) {
@@ -534,11 +1554,11 @@
   stopAssistantButton.addEventListener('click', function () {
     if (!channel) return;
     showNotice('停止助理?',
-      '会停掉整个助理进程;在跑的任务按打断收口。只停当前任务用聊天页的"停止任务"。',
+      '会停掉整个助理进程;在跑的任务按打断收口。只停当前任务用聊天页的"停止"。',
       '确认停止', function () {
         channel.request('shutdown', {}).then(function () {
-          setConn('助理已停止', false);
-        }).catch(function () { /* 进程退出会断线,走 onDisconnect */ });
+          setConn('助理已停止', false, false);
+        }).catch(function () { /* 进程退出会断线 */ });
       });
   });
 
@@ -549,7 +1569,7 @@
     if (startingThread) return startingThread;
     selectView('chat');
     newThreadButton.disabled = true;
-    const opId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
+    const opId = newOperationId();
     startingThread = channel.request('thread/start', { clientOperationId: opId }).then(function (reply) {
       if (reply.error) {
         appendBubble('error', '开会话失败', reply.error.message || '');
@@ -567,6 +1587,7 @@
       resetTranscript();
       setTurnRunning(false, '');
       refreshThreadList();
+      if (isNarrowViewport()) setSidebarCollapsed(true);
       sayInput.focus();
       return Boolean(currentThreadId);
     }).catch(function (error) {
@@ -601,7 +1622,7 @@
     sayInput.value = '';
     sayInput.style.height = '';
     appendBubble('user', '你', text);
-    const opId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
+    const opId = newOperationId();
     setTurnRunning(true, '');
     channel.request('turn/start', {
       threadId: currentThreadId,
@@ -631,16 +1652,14 @@
   });
   sayInput.addEventListener('input', function () {
     sayInput.style.height = 'auto';
-    sayInput.style.height = Math.min(sayInput.scrollHeight, 180) + 'px';
+    sayInput.style.height = Math.min(sayInput.scrollHeight, 220) + 'px';
   });
 
   // ---- W2:任务 / 结果 / 审批 / 补账;W4:周期/暂停/恢复/run-now ----
-
   function newOperationId() {
     return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now());
   }
 
-  // ---- W4:创建表单的计划形态切换(只画确实交付的能力) ----
   const scheduleKind = el('task-schedule-kind');
   const scheduleOnce = el('task-schedule-once');
   const scheduleInterval = el('task-schedule-interval');
@@ -653,23 +1672,20 @@
     scheduleOnce.hidden = kind !== 'once';
     scheduleInterval.hidden = kind !== 'interval';
     scheduleCron.hidden = kind !== 'cron';
-    // misfire/heartbeat 只对周期任务有意义(once 一锤子买卖)。
     scheduleMisfireWrap.hidden = kind === 'once';
     notifyWrap.hidden = kind === 'once';
   }
   scheduleKind.addEventListener('change', applyScheduleKind);
   applyScheduleKind();
 
-  // 实时事件带的服务端游标:见过即推进(重连补账从这之后续,不重发)。
   function noteEventSeq(params) {
     if (params && Number.isFinite(params.seq) && params.seq > lastEventSeq) {
       lastEventSeq = params.seq;
       lastEventBootId = lastEventBootId || '';
     }
+    noteUiSeq(params);
   }
 
-  // 断线补账:按 (bootId, lastSeq) 读事件账。reset(服务端重启/缺口挤出)
-  // → 清本地投影,快照重读;正常 → 增量应用,游标前进。
   function catchUpMissedEvents(currentBootId) {
     if (!channel) return;
     const bootId = lastEventBootId || currentBootId;
@@ -684,16 +1700,16 @@
         }
         for (const entry of result.events || []) {
           applyAssistantEvent(entry.method, entry.params || {});
-          if (entry.seq > lastEventSeq) {
-            lastEventSeq = entry.seq;
-          }
+          if (entry.seq > lastEventSeq) lastEventSeq = entry.seq;
+          if (entry.seq > uiSeq) uiSeq = entry.seq;
         }
         if (result.reset) {
           refreshTasks();
           refreshApprovals();
         }
         renderApprovals();
-      }).catch(function () { /* 补账失败不掀;快照刷新兜底 */ });
+        updateNodeHealthUI();
+      }).catch(function () { /* 补账失败不掀 */ });
   }
 
   function applyAssistantEvent(method, params) {
@@ -706,7 +1722,6 @@
     }
   }
 
-  // 任务列表刷新的节流(事件风暴不逐枚重画)。
   function scheduleTaskRefresh() {
     if (taskRefreshTimer) return;
     taskRefreshTimer = setTimeout(function () {
@@ -720,8 +1735,10 @@
     return channel.request('task/list', {}).then(function (reply) {
       if (reply.error) return;
       taskSnapshot.tasks = (reply.result && reply.result.tasks) || [];
+      jobsState = core.reduceJobState(jobsState, { type: 'snapshot', tasks: taskSnapshot.tasks });
       renderTasks();
       renderResults();
+      renderInspector();
     }).catch(function () { /* 列表失败不掀 */ });
   }
 
@@ -731,6 +1748,7 @@
       if (reply.error) return;
       pendingApprovals = (reply.result && reply.result.pending) || [];
       renderApprovals();
+      updateNodeHealthUI();
     }).catch(function () { /* 失败不掀 */ });
   }
 
@@ -748,15 +1766,10 @@
     return span;
   }
 
-  // W4:计划摘要一行(单次/每 N 秒/cron;下次到期与 misfire 政策)。
   function scheduleLine(task) {
     const schedule = task.schedule || {};
-    if (schedule.kind === 'interval') {
-      return '周期:每 ' + schedule.intervalSeconds + ' 秒';
-    }
-    if (schedule.kind === 'cron') {
-      return 'cron: ' + (schedule.cronExpr || '?') + '(' + (schedule.timezone || 'UTC') + ')';
-    }
+    if (schedule.kind === 'interval') return '周期:每 ' + schedule.intervalSeconds + ' 秒';
+    if (schedule.kind === 'cron') return 'cron: ' + (schedule.cronExpr || '?') + '(' + (schedule.timezone || 'UTC') + ')';
     return '单次';
   }
 
@@ -797,21 +1810,16 @@
       }
       card.appendChild(head);
 
-      // W4:计划摘要行(单次任务也带,口径统一)。
       const scheduleRow = document.createElement('div');
       scheduleRow.className = 'schedule-line';
       let line = scheduleLine(task);
       const nextText = nextDueText(task);
-      if (nextText && task.state !== 'cancelled') {
-        line += ' · ' + nextText;
-      }
+      if (nextText && task.state !== 'cancelled') line += ' · ' + nextText;
       const misfire = (task.schedule || {}).misfirePolicy;
       if ((task.schedule || {}).kind !== 'once' && misfire && misfireLabel[misfire]) {
         line += ' · ' + misfireLabel[misfire];
       }
-      if ((task.schedule || {}).notifyOnChange) {
-        line += ' · 有变化才投递';
-      }
+      if ((task.schedule || {}).notifyOnChange) line += ' · 有变化才投递';
       scheduleRow.textContent = line;
       card.appendChild(scheduleRow);
 
@@ -825,47 +1833,33 @@
       detailHost.hidden = true;
       detailButton.addEventListener('click', function () {
         detailHost.hidden = !detailHost.hidden;
-        if (!detailHost.hidden && detailHost.textContent === '') {
-          fillTaskDetail(task.jobId, detailHost);
-        }
+        if (!detailHost.hidden && detailHost.textContent === '') fillTaskDetail(task.jobId, detailHost);
       });
       ops.appendChild(detailButton);
-      // W4:立即执行(只对 active 画——V2 语义 paused 任务的 occurrence
-      // 不认领,暂停中手动触发也不会跑,不画假按钮;cancelled 终态同)。
       if (task.state === 'active') {
         const runNowButton = document.createElement('button');
         runNowButton.type = 'button';
         runNowButton.textContent = '立即执行';
-        runNowButton.addEventListener('click', function () {
-          runNowTask(task.jobId, runNowButton);
-        });
+        runNowButton.addEventListener('click', function () { runNowTask(task.jobId, runNowButton); });
         ops.appendChild(runNowButton);
-      }
-      if (task.state === 'active') {
         const pauseButton = document.createElement('button');
         pauseButton.type = 'button';
         pauseButton.textContent = '暂停';
-        pauseButton.addEventListener('click', function () {
-          stateTask('task/pause', task.jobId, task.revision, pauseButton);
-        });
+        pauseButton.addEventListener('click', function () { stateTask('task/pause', task.jobId, task.revision, pauseButton); });
         ops.appendChild(pauseButton);
       }
       if (task.state === 'paused') {
         const resumeButton = document.createElement('button');
         resumeButton.type = 'button';
         resumeButton.textContent = '恢复';
-        resumeButton.addEventListener('click', function () {
-          stateTask('task/resume', task.jobId, task.revision, resumeButton);
-        });
+        resumeButton.addEventListener('click', function () { stateTask('task/resume', task.jobId, task.revision, resumeButton); });
         ops.appendChild(resumeButton);
       }
       if (task.state === 'active' || task.state === 'paused') {
         const cancelButton = document.createElement('button');
         cancelButton.type = 'button';
         cancelButton.textContent = '取消任务';
-        cancelButton.addEventListener('click', function () {
-          cancelTask(task.jobId, task.revision, cancelButton);
-        });
+        cancelButton.addEventListener('click', function () { cancelTask(task.jobId, task.revision, cancelButton); });
         ops.appendChild(cancelButton);
       }
       card.appendChild(ops);
@@ -902,7 +1896,6 @@
         let text = (stateLabel[occurrence.state] || occurrence.state) +
           (occurrence.outcome ? ' · ' + (outcomeLabel[occurrence.outcome] || occurrence.outcome) : '') +
           (occurrence.detail ? ' · ' + occurrence.detail : '');
-        // W4:heartbeat 观察账(有变化才投递的任务:变化/投递如实展示)。
         if (occurrence.observed) {
           text += ' · 观察:' + (occurrence.observed.changed ? '有变化' : '无变化') +
             (occurrence.observed.delivered ? '(已投递)' : '(未投递)');
@@ -935,14 +1928,13 @@
     }).then(function (reply) {
       if (reply.error) {
         button.disabled = false;
-        button.textContent = '取消失败(核对后重试)';
+        button.textContent = '取消失败';
         return;
       }
       refreshTasks();
     }).catch(function () { button.disabled = false; });
   }
 
-  // W4:立即执行(幂等键每次点击一枚——用户显式重跑才创建新工作身份)。
   function runNowTask(jobId, button) {
     if (!channel) return;
     button.disabled = true;
@@ -959,7 +1951,6 @@
     }).catch(function () { button.disabled = false; });
   }
 
-  // W4:暂停/恢复(透传 V2 的 CAS 命令;失败带人话,revision 不符提示重试)。
   function stateTask(method, jobId, revision, button) {
     if (!channel) return;
     button.disabled = true;
@@ -999,8 +1990,8 @@
       card.appendChild(head);
       if (result.replyText) {
         const body = document.createElement('div');
-        body.className = 'detail';
-        body.textContent = result.replyText;
+        body.className = 'detail md-content';
+        renderMarkdownInto(body, result.replyText);
         card.appendChild(body);
       }
       resultListEl.appendChild(card);
@@ -1010,22 +2001,21 @@
 
   function upsertPendingApproval(params) {
     if (!params || !params.requestId) return;
-    const known = pendingApprovals.some(function (item) { return item.requestId === params.requestId; });
-    if (!known) {
+    if (!pendingApprovals.some(function (item) { return item.requestId === params.requestId; })) {
       pendingApprovals.push(params);
     }
     renderApprovals();
+    updateNodeHealthUI();
   }
 
   function resolvePendingApproval(params) {
     if (!params || !params.requestId) return;
     pendingApprovals = pendingApprovals.filter(function (item) { return item.requestId !== params.requestId; });
     resolvedApprovals.unshift(params);
-    if (resolvedApprovals.length > 20) {
-      resolvedApprovals.length = 20;
-    }
+    if (resolvedApprovals.length > 20) resolvedApprovals.length = 20;
     renderApprovals();
-    scheduleTaskRefresh();  // 审批落定,任务要继续跑
+    updateNodeHealthUI();
+    scheduleTaskRefresh();
   }
 
   function renderApprovals() {
@@ -1035,81 +2025,47 @@
     approvalBadge.hidden = pending.length === 0;
     approvalBadge.textContent = pending.length > 0 ? String(pending.length) : '';
     for (const item of pending) {
-      approvalListEl.appendChild(buildApprovalCard(item, true));
+      approvalListEl.appendChild(buildApprovalCard(item, {
+        actionable: true,
+        asListItem: true,
+        onDecision: function (requestId, decision, reason, clickedBtn, _card, controls) {
+          respondApproval(requestId, decision, clickedBtn, reason, function (okResult) {
+            if (!okResult) {
+              controls.acceptBtn.disabled = false;
+              controls.declineBtn.disabled = false;
+              controls.reasonInput.disabled = false;
+            }
+          });
+        },
+      }));
     }
     for (const item of resolvedApprovals) {
-      approvalListEl.appendChild(buildApprovalCard(item, false));
+      approvalListEl.appendChild(buildApprovalCard(item, { actionable: false, asListItem: true }));
     }
   }
 
-  function buildApprovalCard(item, actionable) {
-    const card = document.createElement('li');
-    card.className = 'approval-card' + (actionable ? '' : ' resolved');
-    const head = document.createElement('div');
-    head.className = 'head';
-    const tool = document.createElement('span');
-    tool.className = 'tool';
-    tool.textContent = item.toolName || '工具';
-    head.appendChild(tool);
-    if (actionable) {
-      head.appendChild(chip('等审批', 'warn'));
-    } else {
-      const outcomeText = item.outcome === 'accepted' ? '已批准'
-        : item.outcome === 'declined' ? '已拒绝'
-          : item.outcome === 'timeout_declined' ? '超时拒绝(未执行)' : (item.outcome || '已收口');
-      const outcome = document.createElement('span');
-      outcome.className = 'outcome' + (item.outcome === 'timeout_declined' ? ' timeout' : '');
-      outcome.textContent = outcomeText;
-      head.appendChild(outcome);
-    }
-    card.appendChild(head);
-    if (item.inputPreview) {
-      const preview = document.createElement('div');
-      preview.className = 'input-preview';
-      preview.textContent = item.inputPreview;
-      card.appendChild(preview);
-    }
-    if (item.jobId) {
-      const job = document.createElement('div');
-      job.className = 'hint';
-      job.textContent = '任务:' + String(item.jobId).slice(0, 24) + (item.occurrenceId ? ' · 执行 ' + String(item.occurrenceId).slice(0, 20) : '');
-      card.appendChild(job);
-    }
-    if (actionable) {
-      const ops = document.createElement('div');
-      ops.className = 'ops';
-      const accept = document.createElement('button');
-      accept.type = 'button';
-      accept.textContent = '批准';
-      accept.addEventListener('click', function () {
-        respondApproval(item.requestId, 'accept', accept);
-      });
-      const decline = document.createElement('button');
-      decline.type = 'button';
-      decline.textContent = '拒绝';
-      decline.addEventListener('click', function () {
-        respondApproval(item.requestId, 'decline', decline);
-      });
-      ops.appendChild(accept);
-      ops.appendChild(decline);
-      card.appendChild(ops);
-    }
-    return card;
-  }
-
-  function respondApproval(requestId, decision, button) {
+  function respondApproval(requestId, decision, button, reason, callback) {
     if (!channel) return;
-    button.disabled = true;
-    channel.request('approval/respond', { requestId: requestId, decision: decision })
+    if (button) button.disabled = true;
+    const payload = { requestId: requestId, decision: decision };
+    if (reason) payload.reason = reason;
+    channel.request('approval/respond', payload)
       .then(function (reply) {
         if (reply.error || !reply.result || reply.result.resolved !== true) {
-          button.disabled = false;
-          button.textContent = '答复迟到(已失效)';
+          if (button) {
+            button.disabled = false;
+            button.textContent = '答复迟到(已失效)';
+          }
           refreshApprovals();
+          if (callback) callback(false);
           return;
         }
         refreshApprovals();
-      }).catch(function () { button.disabled = false; });
+        if (callback) callback(true);
+      }).catch(function () {
+        if (button) button.disabled = false;
+        if (callback) callback(false);
+      });
   }
 
   taskForm.addEventListener('submit', function (event) {
@@ -1121,15 +2077,11 @@
       taskCreateResult.textContent = '任务面不可用(见设置页运行信息)';
       return;
     }
-    // W4:按计划形态组装参数(单次/interval/cron 透传 V2 语义;坏规格
-    // 服务端明拒,这里不做客户端"猜测式"校验)。
     const kind = scheduleKind.value;
     const request = { prompt: prompt, clientOperationId: newOperationId() };
     if (kind === 'once') {
       const minutes = Number(el('task-due-in-minutes').value) || 0;
-      if (minutes > 0) {
-        request.dueAtMs = Date.now() + minutes * 60 * 1000;
-      }
+      if (minutes > 0) request.dueAtMs = Date.now() + minutes * 60 * 1000;
     } else if (kind === 'interval') {
       const seconds = Number(el('task-interval-seconds').value) || 0;
       if (seconds <= 0) {
@@ -1145,15 +2097,11 @@
       }
       request.cronExpr = cronExpr;
       const timezone = el('task-timezone').value.trim();
-      if (timezone) {
-        request.timezone = timezone;
-      }
+      if (timezone) request.timezone = timezone;
     }
     if (kind !== 'once') {
       request.misfirePolicy = el('task-misfire').value;
-      if (el('task-notify-on-change').checked) {
-        request.notifyOnChange = true;
-      }
+      if (el('task-notify-on-change').checked) request.notifyOnChange = true;
     }
     taskCreateResult.textContent = '提交中…';
     const opId = request.clientOperationId;
@@ -1168,7 +2116,6 @@
       taskPrompt.value = '';
       refreshTasks();
     }).catch(function (error) {
-      // 网络不明:幂等键在,原键重试不双建(§六)。
       taskCreateResult.textContent = '提交出错(' + String(error.message || error) + ');重试会复用同一操作号,不会建两个任务';
       sessionStorage.setItem('assistant.retryTaskOp', opId);
       sessionStorage.setItem('assistant.retryTaskPrompt', prompt);
@@ -1178,7 +2125,7 @@
   el('task-refresh-button').addEventListener('click', function () { refreshTasks(); });
   el('result-refresh-button').addEventListener('click', function () { refreshTasks(); });
 
-  // ---- W3:渠道面(只读四态投影 + 待批准配对 + 转发批准/拒绝) ----
+  // ---- W3:渠道面 ----
   const channelAccountList = el('channel-account-list');
   const channelEmptyHint = el('channel-empty-hint');
   const pairingList = el('pairing-list');
@@ -1192,7 +2139,6 @@
     const four = account.fourState || {};
     const box = document.createElement('div');
     box.className = 'four-state';
-    // paired 三态:布尔 + "unreadable"(账在但读不懂——如实,不当"未配对")。
     const steps = [
       ['config_saved', four.config_saved === true, null],
       ['online', four.online === true, null],
@@ -1227,15 +2173,11 @@
     const approve = document.createElement('button');
     approve.type = 'button';
     approve.textContent = '批准';
-    approve.addEventListener('click', function () {
-      respondPairing(account, entry, 'approve', approve);
-    });
+    approve.addEventListener('click', function () { respondPairing(account, entry, 'approve', approve); });
     const reject = document.createElement('button');
     reject.type = 'button';
     reject.textContent = '拒绝';
-    reject.addEventListener('click', function () {
-      respondPairing(account, entry, 'reject', reject);
-    });
+    reject.addEventListener('click', function () { respondPairing(account, entry, 'reject', reject); });
     ops.appendChild(approve);
     ops.appendChild(reject);
     li.appendChild(ops);
@@ -1248,7 +2190,7 @@
     channel.request('channel/pairing/respond', {
       channelId: account.channelId,
       accountId: account.accountId,
-      token: entry.senderId,  // 待审清单按 sender 身份认(与 CLI 的单参数口同一条账)
+      token: entry.senderId,
       action: action,
     }).then(function (reply) {
       if (reply.error) {
@@ -1261,7 +2203,6 @@
     }).catch(function () { button.disabled = false; });
   }
 
-  // 按配对码批准(码在对方收到的提示里;单参数口与 CLI 同一条账)。
   el('pairing-by-code-form').addEventListener('submit', function (event) {
     event.preventDefault();
     if (!channel) return;
@@ -1273,14 +2214,14 @@
     if (!code) return;
     const parts = (channelSelect.value || '').split('/');
     const buttons = form.querySelectorAll('button[type=submit]');
-    for (const button of buttons) { button.disabled = true; }
+    for (const button of buttons) button.disabled = true;
     channel.request('channel/pairing/respond', {
       channelId: parts[0] || 'qqbot',
       accountId: parts[1] || 'main',
       token: code,
       action: 'approve',
     }).then(function (reply) {
-      for (const button of buttons) { button.disabled = false; }
+      for (const button of buttons) button.disabled = false;
       if (reply.error) {
         resultSpan.textContent = '失败:' + (reply.error.message || '');
         return;
@@ -1292,7 +2233,7 @@
       codeInput.value = '';
       refreshChannels();
     }).catch(function (error) {
-      for (const button of buttons) { button.disabled = false; }
+      for (const button of buttons) button.disabled = false;
       resultSpan.textContent = '出错:' + String(error.message || error);
     });
   });
@@ -1314,7 +2255,7 @@
           ? ('渠道配置读不了:' + result.channelsError)
           : '还没有配置渠道账号。用 lubancode im / lubancode channel setup 配置后,这里展示在线与配对状态。';
       }
-      let pairings = [];
+      const pairings = [];
       for (const account of accounts) {
         const card = document.createElement('li');
         card.className = 'task-card';
@@ -1339,10 +2280,7 @@
       }
       pairingList.textContent = '';
       pairingEmptyHint.hidden = pairings.length > 0;
-      for (const item of pairings) {
-        pairingList.appendChild(buildPairingRow(item.entry, item.account));
-      }
-      // 按码批准的渠道选择项跟着配置走(没配账号就留空,表单交不了)。
+      for (const item of pairings) pairingList.appendChild(buildPairingRow(item.entry, item.account));
       const codeChannel = el('pairing-code-channel');
       codeChannel.textContent = '';
       for (const account of accounts) {
@@ -1356,7 +2294,7 @@
 
   el('channel-refresh-button').addEventListener('click', function () { refreshChannels(); });
 
-  // ---- W4:系统托管只读投影(install.json + 实例活态;执行走 CLI) ----
+  // ---- W4:系统托管只读投影 ----
   function refreshServiceStatus() {
     if (!channel) return;
     const line = el('service-status-line');
@@ -1389,8 +2327,13 @@
   el('service-refresh-button').addEventListener('click', function () { refreshServiceStatus(); });
 
   // ---- 视图切换 ----
-  const views = { chat: el('chat-view'), config: el('config-view'), tasks: el('tasks-view'),
-    results: el('results-view'), approvals: el('approvals-view') };
+  const views = {
+    chat: el('chat-view'),
+    config: el('config-view'),
+    tasks: el('tasks-view'),
+    results: el('results-view'),
+    approvals: el('approvals-view'),
+  };
   function selectView(name) {
     for (const key of Object.keys(views)) views[key].hidden = key !== name;
     document.querySelectorAll('#topnav button[data-view]').forEach(function (button) {
@@ -1404,18 +2347,20 @@
     button.addEventListener('click', function () {
       const name = button.dataset.view;
       selectView(name);
-      if (name === 'config') refreshConfigStatus();
-      if (name === 'tasks' || name === 'results') refreshTasks();
-      if (name === 'approvals') refreshApprovals();
+      if (isNarrowViewport()) setSidebarCollapsed(true);
       if (name === 'config') {
+        refreshConfigStatus();
         refreshChannels();
         refreshServiceStatus();
       }
+      if (name === 'tasks' || name === 'results') refreshTasks();
+      if (name === 'approvals') refreshApprovals();
     });
   });
 
   // ---- 启动:fragment 换 cookie → 连 WS ----
   window.addEventListener('DOMContentLoaded', function () {
+    updateNodeHealthUI();
     const fragment = core.readBootstrapFragment();
     const boot = fragment
       ? core.exchangeBootstrap(fragment).then(function (result) {
@@ -1426,7 +2371,7 @@
         showNotice('进入链接已失效', result.reason);
         return false;
       })
-      : Promise.resolve(true); // 无 fragment:可能带着上次的 cookie,直接连。
+      : Promise.resolve(true);
     boot.then(function (authed) {
       if (!authed) return;
       connectChannel();

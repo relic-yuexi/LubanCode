@@ -1,6 +1,8 @@
 // /workflow 命令终端薄壳实现(自然语言编排单第 1 批)。
 
 #include "app/commands/workflow_commands.hpp"
+#include "api/usage_totals.hpp"
+#include "app/usage_summary.hpp"
 #include "app/commands/agent_commands.hpp"  // ComputeAgentScanRoots:`agent:` 节点校验表的 Catalog 根
 #include "app/tool_runtime.hpp"  // ResolveCustomAgentMaterial(阶段 6:agent 节点解析钉快照)
 #include "package/mounting.hpp"               // MountWorkflowSources(阶段 3 包层挂载)
@@ -449,7 +451,9 @@ public:
             if (node->tool_calls > 0) {
                 entry.state += " · " + std::to_string(node->tool_calls) + " 次工具";
             }
-            if (node->tokens > 0) {
+            if (node->tokens_overflow) {
+                entry.state += " · " + lubancode::cli::FormatTokenCount(std::nullopt) + " tokens";
+            } else if (node->tokens > 0) {
                 entry.state += " · " + lubancode::cli::FormatTokenCount(node->tokens) + " tokens";
             } else if (entry.running) {
                 entry.state += " · tokens 未报告";
@@ -481,8 +485,12 @@ public:
         const double seconds = std::chrono::duration<double>(end - node.started_at).count();
         std::string state = node.phase;
         if (node.tool_calls > 0) state += " · " + std::to_string(node.tool_calls) + " 次工具";
-        state += node.tokens > 0 ? " · " + lubancode::cli::FormatTokenCount(node.tokens) + " tokens"
-                                : " · tokens 未报告";
+        if (node.tokens_overflow) {
+            state += " · " + lubancode::cli::FormatTokenCount(std::nullopt) + " tokens";
+        } else {
+            state += node.tokens > 0 ? " · " + lubancode::cli::FormatTokenCount(node.tokens) + " tokens"
+                                     : " · tokens 未报告";
+        }
         state += " · " + lubancode::cli::FormatSeconds((std::max)(0.0, seconds));
         lines.push_back("  " + theme_.stats + state + theme_.reset);
 
@@ -656,6 +664,7 @@ private:
         std::chrono::steady_clock::time_point started_at{};
         std::chrono::steady_clock::time_point ended_at{};
         std::int64_t tokens = 0;
+        bool tokens_overflow = false;
         int tool_calls = 0;
         bool hidden = false;
         std::vector<DetailItem> details;
@@ -734,6 +743,7 @@ private:
             node.started_at = std::chrono::steady_clock::now();
             node.ended_at = node.started_at;
             node.tokens = 0;
+            node.tokens_overflow = false;
             node.tool_calls = 0;
             const int attempt = payload.value("attempt", 1);
             if (attempt <= 1) {
@@ -769,6 +779,9 @@ private:
         node.entry.cancelled = outcome == "cancelled";
         node.ended_at = std::chrono::steady_clock::now();
         node.tokens = payload.value("tokens", node.tokens);
+        if (payload.contains("tokens_overflow") && payload["tokens_overflow"].is_boolean()) {
+            node.tokens_overflow = node.tokens_overflow || payload["tokens_overflow"].get<bool>();
+        }
         if (outcome == "success") node.phase = "已办结";
         else if (outcome == "empty") node.phase = "已办结 · 无输出";
         else if (outcome == "cancelled") node.phase = "已取消";
@@ -843,12 +856,16 @@ private:
                     }
                 }
                 break;
-            case lubancode::runtime::ServerEventKind::UsageUpdated:
-                node.tokens += event.payload.value("input_tokens", std::int64_t{0}) +
-                               event.payload.value("cache_read_tokens", std::int64_t{0}) +
-                               event.payload.value("cache_creation_tokens", std::int64_t{0}) +
-                               event.payload.value("output_tokens", std::int64_t{0});
+            case lubancode::runtime::ServerEventKind::UsageUpdated: {
+                lubancode::api::Usage usage;
+                usage.input_tokens = event.payload.value("input_tokens", std::int64_t{0});
+                usage.cache_read_tokens = event.payload.value("cache_read_tokens", std::int64_t{0});
+                usage.cache_creation_tokens = event.payload.value("cache_creation_tokens", std::int64_t{0});
+                usage.output_tokens = event.payload.value("output_tokens", std::int64_t{0});
+                lubancode::app::CheckedAccumulateTokenCounter(
+                    node.tokens, node.tokens_overflow, lubancode::api::CheckedTotalTokens(usage));
                 break;
+            }
             case lubancode::runtime::ServerEventKind::QuestionRequested:
             case lubancode::runtime::ServerEventKind::ApprovalRequested:
                 node.phase = "等待用户";
@@ -1673,7 +1690,9 @@ std::string RunWorkflowById(const WorkflowCommandContext& context, const std::st
     out << run_mark << " " << entry->definition.name << " [" << entry->definition.id << "] " << theme.stats
         << lubancode::workflow::ToString(summary.state) << theme.reset << " · "
         << summary.duration_ms / 1000 << "." << (summary.duration_ms % 1000) / 100 << "s · tokens "
-        << summary.tokens_used << "\n";
+        << (summary.tokens_overflow ? lubancode::cli::FormatTokenCount(std::nullopt)
+                                    : std::to_string(summary.tokens_used))
+        << "\n";
     for (const auto& [node_id, record] : summary.nodes) {
         const char* mark = record.state == lubancode::workflow::NodeState::Succeeded  ? "✓"
                            : record.state == lubancode::workflow::NodeState::Failed    ? "×"

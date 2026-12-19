@@ -261,6 +261,7 @@ public:
         std::int64_t input_tokens = 0;
         std::int64_t output_tokens = 0;
         std::int64_t cached_tokens = 0;  // cache_read + cache_creation
+        bool cached_tokens_overflow = false;
         std::int64_t extract_wall_ms = 0;
         std::size_t review_candidates = 0;  // 进待审区的候选数
         std::size_t auto_queued = 0;        // auto 档直写排队数(修复单 §五 D:只数排队,不冒充入库)
