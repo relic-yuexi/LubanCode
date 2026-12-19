@@ -889,9 +889,13 @@ ParsedCliArgs ParseCliArgs(const std::vector<std::string>& args) {
                     assistant.profile = args[++extra];
                     continue;
                 }
+                if (args[extra] == "--studio") {
+                    assistant.studio = true;
+                    continue;
+                }
                 parsed.action = CliAction::BadAssistant;
                 parsed.error_text = "assistant 认不得参数 \"" + args[extra] +
-                                    "\":只认 --no-open / --port <端口号> / --profile <名>";
+                                    "\":只认 --no-open / --port <端口号> / --profile <名> / --studio";
                 return parsed;
             }
             parsed.action = CliAction::RunAssistant;

@@ -10,6 +10,7 @@
 //      exit 走宽限收口,释放监听与锁。
 #include "app/assistant_host.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -39,11 +40,14 @@
 
 #include <nlohmann/json.hpp>
 
+#include "agent/prompts.hpp"
 #include "app/assistant_channels.hpp"
 #include "app/assistant_remote_facade.hpp"
 #include "app/assistant_tasks.hpp"
+#include "app/assistant_workspaces.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
+#include "app/node_turn_executor.hpp"
 #include "app/tool_runtime.hpp"
 #include "app/version.hpp"
 #include "app_server/connection_snapshot.hpp"
@@ -487,6 +491,13 @@ constexpr const char* kMethodExperimentCancel = "experiment/cancel";
 constexpr const char* kMethodExperimentLogs = "experiment/logs";
 constexpr const char* kMethodResultReadFull = "result/read_full";
 constexpr const char* kMethodApprovalExtractMaterial = "approval/extract_material";
+// Studio multi-workspace, live thread snapshot, and direct approval sync.
+constexpr const char* kMethodWorkspaceList = "workspace/list";
+constexpr const char* kMethodWorkspaceAdd = "workspace/add";
+constexpr const char* kMethodWorkspaceRemove = "workspace/remove";
+constexpr const char* kMethodWorkspaceInspect = "workspace/inspect";
+constexpr const char* kMethodThreadActive = "thread/active";
+constexpr const char* kMethodPermissionRespond = "permission/respond";
 
 struct AssistantIdentity {
     std::string boot_id;
@@ -792,6 +803,12 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodExperimentLogs);
     capabilities["methods"].push_back(kMethodResultReadFull);
     capabilities["methods"].push_back(kMethodApprovalExtractMaterial);
+    capabilities["methods"].push_back(kMethodWorkspaceList);
+    capabilities["methods"].push_back(kMethodWorkspaceAdd);
+    capabilities["methods"].push_back(kMethodWorkspaceRemove);
+    capabilities["methods"].push_back(kMethodWorkspaceInspect);
+    capabilities["methods"].push_back(kMethodThreadActive);
+    capabilities["methods"].push_back(kMethodPermissionRespond);
     return result;
 }
 
@@ -841,9 +858,33 @@ int RunAssistantMode(const AssistantCliArgs& args) {
 
     // ---- 3. 随包网页资源定位(发布包:exe 旁 web/assistant;开发/测试:
     // LUBANCODE_ASSISTANT_WEB 指源码树副本;再退当前目录) ----
+    bool studio_mode = args.studio;
+    if (!studio_mode) {
+        if (const char* env_studio = std::getenv("LUBANCODE_ASSISTANT_STUDIO");
+            env_studio != nullptr) {
+            const std::string val(env_studio);
+            studio_mode = (val == "1" || val == "true");
+        }
+    }
     std::filesystem::path assets_root;
-    if (const char* env_web = std::getenv("LUBANCODE_ASSISTANT_WEB");
-        env_web != nullptr && *env_web != '\0') {
+    if (studio_mode) {
+        if (const char* env_studio_web = std::getenv("LUBANCODE_ASSISTANT_STUDIO_WEB");
+            env_studio_web != nullptr && *env_studio_web != '\0') {
+            assets_root = tools::Utf8ToPath(env_studio_web);
+        } else if (const auto executable = platform::ExecutablePath(); executable.has_value()) {
+            const std::filesystem::path beside_exe =
+                (executable->parent_path() / ".." / "apps" / "desktop" / "dist").lexically_normal();
+            std::error_code ec;
+            if (std::filesystem::exists(beside_exe, ec) && !ec) {
+                assets_root = beside_exe;
+            } else {
+                assets_root = std::filesystem::path("apps") / "desktop" / "dist";
+            }
+        } else {
+            assets_root = std::filesystem::path("apps") / "desktop" / "dist";
+        }
+    } else if (const char* env_web = std::getenv("LUBANCODE_ASSISTANT_WEB");
+               env_web != nullptr && *env_web != '\0') {
         assets_root = tools::Utf8ToPath(env_web);
     } else {
         if (const auto executable = platform::ExecutablePath(); executable.has_value()) {
@@ -862,7 +903,12 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     app_server::LocalWebOptions web_options;
     web_options.port = args.port;
     web_options.assets_root = assets_root;
-    web_options.manifest = app_server::AssistantWebManifest();
+    if (studio_mode) {
+        web_options.manifest = app_server::StudioWebManifest();
+        web_options.max_asset_bytes = 8 * 1024 * 1024;
+    } else {
+        web_options.manifest = app_server::AssistantWebManifest();
+    }
     web_options.validate_session = [web_auth](const std::string& value) {
         return web_auth->ValidateSession(value);
     };
@@ -1004,7 +1050,12 @@ int RunAssistantMode(const AssistantCliArgs& args) {
         request.cwd_utf8 = cwd_utf8;
         request.config = snapshot.get();
         request.backend_factory = [snapshot]() { return BuildBackend(*snapshot); };
-        request.system_prompt = app_server::kAppServerDefaultSystemPrompt;
+        request.registry_factory = [cwd_utf8]() {
+            return BuildSessionCwdToolRegistry(cwd_utf8);
+        };
+        request.system_prompt =
+            agent::DefaultPersona() +
+            "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
         request.max_steps_per_turn = app_server::ResolveMaxStepsPerTurn(config_state->Snapshot());
         return app_server::AssembleSession(std::move(request));
     };
@@ -1145,14 +1196,105 @@ int RunAssistantMode(const AssistantCliArgs& args) {
         }
     }
 
+    // ---- 7d. Studio multi-project workspace face ----
+    auto server_holder = std::make_shared<std::atomic<app_server::Server*>>(nullptr);
+    AssistantWorkspaceFace::Options workspace_options;
+    workspace_options.workspaces_root = tools::Utf8ToPath(*state_root) / "workspaces";
+    workspace_options.state_root = tools::Utf8ToPath(*state_root);
+    workspace_options.profile_dir = profile_dir;
+    workspace_options.event_sink = [event_hub](const std::string& method,
+                                               const nlohmann::json& params) {
+        event_hub->Push(method, params);
+    };
+    workspace_options.active_threads_provider = [server_holder]() {
+        if (app_server::Server* srv = server_holder->load(std::memory_order_acquire);
+            srv != nullptr) {
+            return srv->GetActiveThreadsSnapshot();
+        }
+        return nlohmann::json{{"threads", nlohmann::json::array()}};
+    };
+    auto workspace_face = std::make_shared<AssistantWorkspaceFace>(std::move(workspace_options));
+
     server_options.extra_method_registrar =
         [config_state, identity, task_face, automation_backend,
-         channel_face, remote_facade](app_server::Dispatcher& dispatcher) {
+         channel_face, remote_facade, workspace_face,
+         server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
                                      automation_backend, remote_facade);
             RegisterAssistantTaskMethods(dispatcher, task_face);
             RegisterAssistantChannelMethods(dispatcher, channel_face);
             RegisterAssistantRemoteMethods(dispatcher, remote_facade);
+            RegisterAssistantWorkspaceMethods(dispatcher, workspace_face);
+            dispatcher.RegisterMethod(
+                kMethodThreadActive,
+                [server_holder](const app_server::IncomingRequest& request,
+                                app_server::DispatchContext&) -> std::optional<nlohmann::json> {
+                    if (!request.params.is_object()) {
+                        return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                                     "thread/active: params 须是对象");
+                    }
+                    if (app_server::Server* srv = server_holder->load(std::memory_order_acquire);
+                        srv != nullptr) {
+                        return app_server::MakeResult(request.id, srv->GetActiveThreadsSnapshot());
+                    }
+                    return app_server::MakeResult(
+                        request.id, nlohmann::json{{"threads", nlohmann::json::array()}});
+                });
+            dispatcher.RegisterMethod(
+                kMethodPermissionRespond,
+                [server_holder](const app_server::IncomingRequest& request,
+                                app_server::DispatchContext&) -> std::optional<nlohmann::json> {
+                    const nlohmann::json& params = request.params;
+                    if (!params.is_object() || !params.contains("requestId") ||
+                        !params["requestId"].is_string() ||
+                        params["requestId"].get<std::string>().empty()) {
+                        return app_server::MakeError(
+                            request.id, app_server::kErrInvalidParams,
+                            "permission/respond: params 须是对象且带非空 requestId");
+                    }
+                    app_server::Server* srv = server_holder->load(std::memory_order_acquire);
+                    if (srv == nullptr) {
+                        return app_server::MakeError(
+                            request.id, app_server::kErrStaleRequestId,
+                            "permission/respond: 服务未就绪或已收口",
+                            nlohmann::json{{"code", "stale_request_id"}});
+                    }
+                    const app_server::InteractionResolution res = srv->RespondToInteraction(params);
+                    if (!res.ok) {
+                        if (res.error_code == "invalid_params") {
+                            return app_server::MakeError(
+                                request.id, app_server::kErrInvalidParams, res.error_message,
+                                nlohmann::json{{"code", "invalid_params"}});
+                        }
+                        return app_server::MakeError(
+                            request.id, app_server::kErrStaleRequestId,
+                            res.error_message.empty() ? "stale_request_id" : res.error_message,
+                            nlohmann::json{{"code", "stale_request_id"}});
+                    }
+                    std::string decision_str;
+                    if (res.kind == app_server::PendingInteraction::Kind::Approval) {
+                        switch (res.approval.decision) {
+                            case runtime::InteractionDecision::Accept:
+                                decision_str = std::string(app_server::kDecisionAccept);
+                                break;
+                            case runtime::InteractionDecision::AcceptForSession:
+                                decision_str = std::string(app_server::kDecisionAcceptForSession);
+                                break;
+                            case runtime::InteractionDecision::Decline:
+                                decision_str = std::string(app_server::kDecisionDecline);
+                                break;
+                            case runtime::InteractionDecision::Cancel:
+                                decision_str = std::string(app_server::kDecisionCancel);
+                                break;
+                        }
+                    } else {
+                        decision_str = res.question.error.empty() ? "answered" : "cancel";
+                    }
+                    return app_server::MakeResult(
+                        request.id, nlohmann::json{{"ok", true},
+                                                   {"requestId", res.request_id},
+                                                   {"decision", decision_str}});
+                });
         };
     server_options.initialize_result_extender = [](nlohmann::json result) {
         return ExtendInitializeResult(std::move(result));
@@ -1163,6 +1305,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
         std::move(server_options),
         [config_state]() { return BuildBackend(config_state->Snapshot().config); },
         nullptr);
+    server_holder->store(&server, std::memory_order_release);
 
     // 事件出口:hub 进账后推当前活连接(server 快照连接,线程安全);
     // 没人听就只进账,断线不丢——重连走 assistant/events/read 补账。
@@ -1179,13 +1322,43 @@ int RunAssistantMode(const AssistantCliArgs& args) {
         std::deque<std::unique_ptr<app_server::WsTransport::Session>> queue;
         std::mutex current_mutex;  // 守 current(接管/收口要跨线程 Close)
         app_server::WsTransport::Session* current = nullptr;
+        std::mutex multiplex_mutex;
+        std::vector<app_server::WsTransport::Session*> multiplex_sessions;
+        std::vector<std::thread> multiplex_threads;
         bool done = false;
     };
     ServeState serve_state;
 
     std::thread accept_thread([&] {
-        web_server.Run([&serve_state](std::unique_ptr<app_server::WsTransport::Session> session,
-                                      const app_server::ws::HttpRequestHead& head) {
+        web_server.Run([&serve_state, &server](
+                           std::unique_ptr<app_server::WsTransport::Session> session,
+                           const app_server::ws::HttpRequestHead& head) {
+            if (app_server::ws::QueryParam(head.query, "multiplex") == "1") {
+                app_server::WsTransport::Session* session_ptr = session.get();
+                std::lock_guard<std::mutex> mlock(serve_state.multiplex_mutex);
+                if (AssistantStopFlag().load()) {
+                    session_ptr->CloseGracefully();
+                    return;
+                }
+                serve_state.multiplex_sessions.push_back(session_ptr);
+                serve_state.multiplex_threads.emplace_back(
+                    [&server, &serve_state, session_ptr,
+                     owned = std::move(session)]() mutable {
+                        const app_server::Server::WsServeOutcome outcome =
+                            server.ServeWsSessionMultiplexed(owned);
+                        {
+                            std::lock_guard<std::mutex> lock(serve_state.multiplex_mutex);
+                            auto& list = serve_state.multiplex_sessions;
+                            list.erase(std::remove(list.begin(), list.end(), session_ptr),
+                                       list.end());
+                        }
+                        owned.reset();
+                        if (outcome == app_server::Server::WsServeOutcome::ExitRequested) {
+                            AssistantStopFlag().store(true);
+                        }
+                    });
+                return;
+            }
             // 接管旗(?takeover=1):显式接管只换控制连接,不停后台任务
             //(§六);旧连接被 Close,在跑回合照旧(Detached)。
             const bool takeover = app_server::ws::QueryParam(head.query, "takeover") == "1";
@@ -1235,6 +1408,14 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             std::lock_guard<std::mutex> lock(serve_state.current_mutex);
             if (serve_state.current != nullptr) {
                 serve_state.current->Close();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(serve_state.multiplex_mutex);
+            for (app_server::WsTransport::Session* session_ptr : serve_state.multiplex_sessions) {
+                if (session_ptr != nullptr) {
+                    session_ptr->Close();
+                }
             }
         }
     });
@@ -1290,13 +1471,36 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     web_server.Stop();
     accept_thread.join();
     AssistantStopFlag().store(true);
+    {
+        std::lock_guard<std::mutex> lock(serve_state.multiplex_mutex);
+        for (app_server::WsTransport::Session* session_ptr : serve_state.multiplex_sessions) {
+            if (session_ptr != nullptr) {
+                session_ptr->Close();
+            }
+        }
+    }
+    {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(serve_state.multiplex_mutex);
+            to_join.swap(serve_state.multiplex_threads);
+        }
+        for (std::thread& thread : to_join) {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    }
     if (watchdog.joinable()) {
         watchdog.join();
     }
+    server_holder->store(nullptr, std::memory_order_release);
     server.Shutdown();
     // 任务底座收口:先摘事件出口(sink 捕的是 server 裸指针,不给晚到
     // 的 Push 悬空机会)→ 审批悬着的按拒绝醒 → 泵线程收 → 泵关账 →
     // 放 gateway 锁。
+    workspace_face->SetActiveThreadsProvider(nullptr);
+    workspace_face->SetEventSink(nullptr);
     if (remote_facade != nullptr) {
         remote_facade->StopControlHttpServer();
         remote_facade->SetEventSink(nullptr);

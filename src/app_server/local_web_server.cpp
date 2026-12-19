@@ -103,6 +103,15 @@ std::vector<WebAsset> AssistantWebManifest() {
     };
 }
 
+std::vector<WebAsset> StudioWebManifest() {
+    return {
+        {"/", "text/html; charset=utf-8"},
+        {"/index.html", "text/html; charset=utf-8"},
+        {"/studio.css", "text/css; charset=utf-8"},
+        {"/studio_app.js", "application/javascript; charset=utf-8"},
+    };
+}
+
 bool LocalWebServer::HostIsLocalLoopback(const std::string& host_header, int port) {
     const std::string lowered = LowerAscii(host_header);
     return lowered == "127.0.0.1:" + std::to_string(port) ||

@@ -224,7 +224,7 @@ struct AssistantCliArgs {
     int port = 0;            // --port N:0 = 系统分配
     bool port_given = false;
     std::string profile;     // --profile <名>;空 = default
-
+    bool studio = false;     // --studio:启用 Studio 多工作区界面 manifest
 };
 
 // kanban 子命令(会话看板单):`lubancode kanban [--no-open] [--output <路径>]`。

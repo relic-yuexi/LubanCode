@@ -193,6 +193,23 @@ struct ScopeExit {
 
 }  // namespace
 
+std::unique_ptr<tools::ToolRegistry> BuildSessionCwdToolRegistry(
+    const std::string& cwd_utf8,
+    std::shared_ptr<tools::IRipgrepRunner> search_runner) {
+    if (!search_runner) {
+        search_runner = std::make_shared<tools::BundledRipgrepRunner>();
+    }
+    auto registry = std::make_unique<tools::ToolRegistry>();
+    for (const char* tool_name : kLocalToolNames) {
+        auto tool = runtime::assembly::CreateLocalTool(tool_name, search_runner);
+        if (tool != nullptr) {
+            registry->Register(
+                std::make_unique<SessionCwdTool>(std::move(tool), cwd_utf8));
+        }
+    }
+    return registry;
+}
+
 struct NodeAgentTurnExecutor::LiveSession {
     std::mutex mutex;
     std::string trajectory_session_id;
@@ -432,14 +449,7 @@ NodeAgentTurnExecutor::GetOrOpenSession(const remote::TurnExecutionRequest& req)
 
     live->trajectory_session_id = live->service->trajectory()->session_id();
     live->backend = std::move(backend);
-    live->registry = std::make_unique<tools::ToolRegistry>();
-    for (const char* tool_name : kLocalToolNames) {
-        auto tool = runtime::assembly::CreateLocalTool(tool_name, options_.search_runner);
-        if (tool != nullptr) {
-            live->registry->Register(
-                std::make_unique<SessionCwdTool>(std::move(tool), req.project_path));
-        }
-    }
+    live->registry = BuildSessionCwdToolRegistry(req.project_path, options_.search_runner);
 
     agent::AgentProfile profile;
     profile.system_prompt =

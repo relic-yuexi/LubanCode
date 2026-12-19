@@ -53,6 +53,7 @@ struct WebAsset {
 // 固定 manifest 的标准形状(助理主界面;文件在 web/assistant/)。
 // 换包/加文件:改这里 + 换 assets 目录,不做目录列表。
 std::vector<WebAsset> AssistantWebManifest();
+std::vector<WebAsset> StudioWebManifest();
 
 struct LocalWebOptions {
     int port = 0;                         // 0 = 系统分配;指定端口被占 = Start 明错

@@ -29,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -265,6 +266,11 @@ public:
     // 返回之后。行为与 ServeWsSession 逐字同线。
     WsServeOutcome ServeWsSessionBorrowed(std::unique_ptr<WsTransport::Session>& session);
 
+    // Serves a multiplexed WS session alongside primary/other multiplexed
+    // sessions: broadcasts events to all connected sessions without overwriting
+    // connection_ or interrupting turns on disconnect in Detached mode.
+    WsServeOutcome ServeWsSessionMultiplexed(std::unique_ptr<WsTransport::Session>& session);
+
     // 喂给 ServeWsConnection 的 dispatcher 工厂:每条 WS 连接新铸一只,
     // 方法表与 stdio 那只同源(RegisterMethods + browser 面 + 能力表)。
     std::shared_ptr<Dispatcher> MakeWsDispatcher();
@@ -347,6 +353,11 @@ public:
     // 悬起件上。result 只在 ok 时有意义。
     InteractionResolution HandleInteractionResponse(const IncomingResponse& response);
 
+    // Live thread snapshot: { threads: [{ threadId, cwd, turnRunning, turnId, pendingApprovals }] }.
+    nlohmann::json GetActiveThreadsSnapshot();
+    // Direct approval/question response entry point for host RPC methods.
+    InteractionResolution RespondToInteraction(const nlohmann::json& result_payload);
+
     // goal/loop/plan 的 typed 命令执行体(goal 单合流批):折成
     // ClientCommand 交 CommandService,回执折协议响应。线程模型:goal/
     // loop 的内存状态机自带锁(scheduler)/只归读线程碰(coordinator 与
@@ -415,7 +426,11 @@ private:
     // 活连接(stdio 一条用到退场;WS 每条连接换一只)。回合工作线程经
     // EmitEventSafe 快照访问,换装由 Run/ServeWsConnection 独占做。
     std::shared_ptr<StdioConnection> connection_;
+    std::vector<std::shared_ptr<StdioConnection>> multiplex_connections_;
     std::mutex connection_mutex_;
+    // Serializes concurrent RPC handlers across multiplexed WS sessions.
+    // Never held while blocking on WaitApproval/turn_worker.join() or Shutdown().
+    std::recursive_mutex rpc_dispatch_mutex_;
     // P9 收尾:thread/list|archive|unarchive|delete 的执行体。server 不
     // 另写扫盘路,全从这里走(workspaces 根空 = 没建,搬删一律拒)。
     std::unique_ptr<runtime::SessionCommandService> session_commands_;

@@ -303,10 +303,11 @@ function httpOnce(port, method, target, body, headers) {
 // ---------------------------------------------------------------------------
 
 class WsClient {
-  constructor(port, cookie, takeover) {
+  constructor(port, cookie, takeover, multiplex) {
     this.port = port;
     this.cookie = cookie || '';
     this.takeover = takeover;
+    this.multiplex = multiplex;
     this.socket = null;
     this.buffer = Buffer.alloc(0);
     this.inbox = [];
@@ -319,7 +320,7 @@ class WsClient {
     const self = this;
     const key = crypto.randomBytes(16).toString('base64');
     return new Promise((resolve, reject) => {
-      const target = this.takeover ? '/ws?takeover=1' : '/ws';
+      const target = this.multiplex ? '/ws?multiplex=1' : (this.takeover ? '/ws?takeover=1' : '/ws');
       const lines = [
         'GET ' + target + ' HTTP/1.1',
         'Host: 127.0.0.1:' + self.port,
@@ -2316,6 +2317,201 @@ async function scene12_remoteChatRoutingAndLiveNode(resolved) {
   }
 }
 
+// 幕13 多项目 Studio 与多路复用 WS:验证 --studio 静态清单、workspace/* RPC、
+// 双 /ws?multiplex=1 并发不互斥、跨项目 cwd 隔离工具执行及跨窗口审批同步。
+async function scene13_multiProjectWorkspacesAndMultiplex(resolved, backend) {
+  console.log('幕13 多项目 Studio(--studio)与多路复用 WS 并发隔离闭环');
+  const studioRoot = makeTempRoot('studio');
+  const projA = path.join(studioRoot, 'proj-alpha');
+  const projB = path.join(studioRoot, 'proj-beta');
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  // Initialize git repo in projA so workspace/inspect reports branch & untracked status.
+  const { execFileSync } = require('child_process');
+  try {
+    execFileSync('git', ['init', '-b', 'main', projA], { stdio: 'ignore' });
+  } catch (_) {
+    try { execFileSync('git', ['init', projA], { stdio: 'ignore' }); } catch (__) {}
+  }
+
+  const repoDist = path.resolve(__dirname, '..', '..', 'apps', 'desktop', 'dist');
+  let studioAssetsDir = repoDist;
+  if (!fs.existsSync(path.join(repoDist, 'index.html')) ||
+      !fs.existsSync(path.join(repoDist, 'studio.css')) ||
+      !fs.existsSync(path.join(repoDist, 'studio_app.js'))) {
+    studioAssetsDir = path.join(studioRoot, 'studio-dist-stub');
+    fs.mkdirSync(studioAssetsDir, { recursive: true });
+    fs.writeFileSync(path.join(studioAssetsDir, 'index.html'), '<!doctype html><title>Studio</title><script src="./studio_app.js"></script>');
+    fs.writeFileSync(path.join(studioAssetsDir, 'studio.css'), 'body{margin:0}');
+    fs.writeFileSync(path.join(studioAssetsDir, 'studio_app.js'), 'console.log("studio");');
+  }
+
+  const studioAssistant = new AssistantProcess(
+    resolved,
+    studioRoot,
+    'e2e-studio',
+    ['--studio'],
+    { LUBANCODE_ASSISTANT_STUDIO_WEB: studioAssetsDir });
+
+  let wsA = null;
+  let wsB = null;
+  const prevToolMode = backend.toolMode;
+  try {
+    const url = await studioAssistant.start();
+    ok('幕13 --studio assistant 启动成功', Boolean(url), studioAssistant.stderrTail);
+    const port = Number(/127\.0\.0\.1:(\d+)/.exec(url)[1]);
+
+    // Verify Studio manifest assets & strict CSP wall.
+    const idx = await httpOnce(port, 'GET', '/');
+    const css = await httpOnce(port, 'GET', '/studio.css');
+    const js = await httpOnce(port, 'GET', '/studio_app.js');
+    const legacy = await httpOnce(port, 'GET', '/assistant_app.js');
+    ok('幕13 --studio 托管 /, /studio.css, /studio_app.js 且带 CSP',
+      idx.status === 200 && css.status === 200 && js.status === 200 &&
+      (idx.headers['content-security-policy'] || '').indexOf("default-src 'self'") !== -1,
+      'idx=' + idx.status + ' css=' + css.status + ' js=' + js.status);
+    ok('幕13 --studio 拒绝旧 manifest 外文件(/assistant_app.js 404)',
+      legacy.status === 404, String(legacy.status));
+
+    const fragment = /#b=([0-9a-f]+)/.exec(url)[1];
+    const exchange = await httpOnce(port, 'POST', '/auth/exchange', fragment);
+    ok('幕13 bootstrap 交换成功', exchange.status === 204 || exchange.status === 200);
+    const setCookie = (exchange.headers['set-cookie'] || []).join('\n');
+    const cookie = /lubancode_assistant_session=([^;\s]+)/.exec(setCookie)[1];
+
+    // Open two simultaneous multiplexed WS clients.
+    wsA = new WsClient(port, cookie, false, true);
+    wsB = new WsClient(port, cookie, false, true);
+    await wsA.connect();
+    await wsB.connect();
+    const initA = await wsA.request('initialize', { clientName: 'studio-e2e-a' });
+    const initB = await wsB.request('initialize', { clientName: 'studio-e2e-b' });
+    ok('幕13 双 /ws?multiplex=1 握手同时成功且无 occupied 拒绝',
+      !initA.error && !initB.error &&
+      !wsA.events.some((e) => e.method === 'assistant/connection/occupied') &&
+      !wsB.events.some((e) => e.method === 'assistant/connection/occupied'),
+      JSON.stringify({ initA, initB }));
+    wsA.send({ method: 'initialized' });
+    wsB.send({ method: 'initialized' });
+
+    const methods = (initA.result && initA.result.capabilities && initA.result.capabilities.methods) || [];
+    const requiredStudio = [
+      'workspace/list', 'workspace/add', 'workspace/remove', 'workspace/inspect',
+      'thread/active', 'permission/respond',
+    ];
+    const missingStudio = requiredStudio.filter((m) => methods.indexOf(m) === -1);
+    ok('幕13 capabilities.methods 声明全部 6 个 Studio 方法', missingStudio.length === 0,
+      '缺少: ' + missingStudio.join(','));
+
+    // Register two separate projects and verify live workspace/updated broadcast.
+    const addA = await wsA.request('workspace/add', { path: projA, displayName: 'Alpha' });
+    const addB = await wsB.request('workspace/add', { path: projB, displayName: 'Beta' });
+    ok('幕13 workspace/add 登记两个项目',
+      !addA.error && addA.result && addA.result.workspace &&
+      !addB.error && addB.result && addB.result.workspace,
+      JSON.stringify({ addA, addB }));
+    const keyA = addA.result.workspace.workspaceKey;
+    const keyB = addB.result.workspace.workspaceKey;
+    const wsUpd = await wsB.waitForEvent('workspace/updated', (p) => p.workspaceKey === keyA, 5000);
+    ok('幕13 wsB 收到 wsA 触发的 workspace/updated 广播', !!wsUpd, JSON.stringify(wsUpd));
+
+    const listed = await wsB.request('workspace/list', {});
+    ok('幕13 workspace/list 含双项目',
+      !listed.error && listed.result && Array.isArray(listed.result.workspaces) &&
+      listed.result.workspaces.some((w) => w.workspaceKey === keyA && w.pinned === true) &&
+      listed.result.workspaces.some((w) => w.workspaceKey === keyB && w.pinned === true),
+      JSON.stringify(listed));
+
+    fs.writeFileSync(path.join(projA, 'untracked.txt'), 'probe');
+    const inspectA = await wsA.request('workspace/inspect', { workspaceKey: keyA });
+    ok('幕13 workspace/inspect 检出 git 未跟踪文件',
+      !inspectA.error && inspectA.result && inspectA.result.gitOk === true &&
+      inspectA.result.dirtyCount >= 1 &&
+      Array.isArray(inspectA.result.files) &&
+      inspectA.result.files.some((f) => f.path.indexOf('untracked.txt') !== -1),
+      JSON.stringify(inspectA));
+
+    // Configure fake model backend and run concurrent tool turns in projA & projB.
+    const cfg = await wsA.request('config/model/set', {
+      wire: 'anthropic',
+      baseUrl: 'http://127.0.0.1:' + backend.port + '/',
+      apiKey: 'sk-studio-fake-key',
+      model: 'fake-model',
+    });
+    ok('幕13 config/model/set 成功', !cfg.error, JSON.stringify(cfg));
+
+    const tA = await wsA.request('thread/start', { cwd: projA, clientOperationId: 'STUDIO-TH-A' });
+    const tB = await wsB.request('thread/start', { cwd: projB, clientOperationId: 'STUDIO-TH-B' });
+    ok('幕13 双项目 thread/start 成功',
+      !tA.error && !tB.error && tA.result.threadId !== tB.result.threadId,
+      JSON.stringify({ tA, tB }));
+    const threadA = tA.result.threadId;
+    const threadB = tB.result.threadId;
+
+    backend.toolMode = true;
+    const sA = await wsA.request('turn/start', {
+      threadId: threadA, text: '请写文件到 hello-a.txt', clientOperationId: 'STUDIO-TURN-A',
+    });
+    const sB = await wsB.request('turn/start', {
+      threadId: threadB, text: '请写文件到 hello-b.txt', clientOperationId: 'STUDIO-TURN-B',
+    });
+    ok('幕13 双项目并发 turn/start 受理', !sA.error && !sB.error, JSON.stringify({ sA, sB }));
+
+    const permAOnB = await wsB.waitForEvent('permission/request', (p) => p.threadId === threadA, 10000);
+    const permBOnA = await wsA.waitForEvent('permission/request', (p) => p.threadId === threadB, 10000);
+    ok('幕13 双窗口均广播收到对方项目的 permission/request',
+      !!permAOnB && !!permBOnA,
+      JSON.stringify({ permAOnB, permBOnA }));
+
+    const active = await wsB.request('thread/active', {});
+    ok('幕13 thread/active 暴露两场活跃回合及挂起审批',
+      !active.error && active.result && Array.isArray(active.result.threads) &&
+      active.result.threads.some((t) => t.threadId === threadA && t.pendingApprovals.length > 0) &&
+      active.result.threads.some((t) => t.threadId === threadB && t.pendingApprovals.length > 0),
+      JSON.stringify(active));
+
+    // Cross-window approval: wsB approves threadA, wsA approves threadB!
+    const respA = await wsB.request('permission/respond', {
+      requestId: permAOnB.params.requestId, decision: 'accept',
+    });
+    const respB = await wsA.request('permission/respond', {
+      requestId: permBOnA.params.requestId, decision: 'accept',
+    });
+    ok('幕13 跨窗口 permission/respond 批准成功',
+      !respA.error && respA.result && respA.result.ok === true &&
+      !respB.error && respB.result && respB.result.ok === true,
+      JSON.stringify({ respA, respB }));
+
+    const resAOnA = await wsA.waitForEvent('permission/resolved',
+      (p) => p.requestId === permAOnB.params.requestId && p.decision === 'accept', 5000);
+    const doneA = await wsA.waitForEvent('turn/completed', (p) => p.threadId === threadA, 10000);
+    const doneB = await wsB.waitForEvent('turn/completed', (p) => p.threadId === threadB, 10000);
+    ok('幕13 广播收到 permission/resolved 与双回合终态',
+      !!resAOnA && !!doneA && !!doneB,
+      JSON.stringify({ resAOnA, doneA, doneB }));
+
+    // Confirm relative paths wrote strictly into their own project dirs without chdir crosstalk.
+    ok('幕13 相对路径写文件严格隔离在各自项目目录(零串目录)',
+      fs.existsSync(path.join(projA, 'hello-a.txt')) &&
+      fs.existsSync(path.join(projB, 'hello-b.txt')) &&
+      !fs.existsSync(path.join(projA, 'hello-b.txt')) &&
+      !fs.existsSync(path.join(projB, 'hello-a.txt')));
+
+    const removed = await wsA.request('workspace/remove', { workspaceKey: keyB });
+    ok('幕13 workspace/remove 仅取消固定不删项目文件',
+      !removed.error && removed.result && removed.result.ok === true &&
+      fs.existsSync(path.join(projB, 'hello-b.txt')),
+      JSON.stringify(removed));
+  } finally {
+    backend.toolMode = prevToolMode;
+    if (wsA) wsA.close();
+    if (wsB) wsB.close();
+    studioAssistant.stop();
+    await Promise.race([studioAssistant.exited, sleep(3000)]);
+    fs.rmSync(studioRoot, { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
@@ -2369,6 +2565,7 @@ async function main() {
     await scene10_recurringAndFaces(field, backend);
     await scene11_remoteFacade(field);
     await scene12_remoteChatRoutingAndLiveNode(resolved);
+    await scene13_multiProjectWorkspacesAndMultiplex(resolved, backend);
     await scene6_duplicateAndPorts(resolved, root, field, assistant.exited);
   } catch (error) {
     ok('e2e 主流程跑完(未抛异常)', false, String((error && error.stack) || error));

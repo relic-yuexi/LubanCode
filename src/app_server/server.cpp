@@ -868,6 +868,7 @@ void Server::RegisterMethods(Dispatcher& dispatcher) {
         [this](std::string_view method, bool resume_view) -> MethodHandler {
         return [this, method, resume_view](const IncomingRequest& request, DispatchContext& context)
                    -> std::optional<nlohmann::json> {
+            std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
             std::string thread_id;
             std::uint64_t last_seq = 0;
             bool include_hidden = false;
@@ -1249,6 +1250,7 @@ std::size_t Server::active_thread_count() {
 }
 
 nlohmann::json Server::HandleThreadStart(const nlohmann::json& params, std::string& out_error_code) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
     auto record = std::make_shared<ThreadRecord>(std::string());
     record->cwd = params.value("cwd", std::string());
@@ -1507,6 +1509,7 @@ nlohmann::json Server::HandleThreadStart(const nlohmann::json& params, std::stri
 nlohmann::json Server::HandleThreadResumeExecution(const std::string& source_thread_id,
                                                     const std::string& source_cwd,
                                                     std::string& out_error_code) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
     auto record = std::make_shared<ThreadRecord>(std::string());
     record->cwd = source_cwd.empty() ? options_.cwd : source_cwd;
@@ -1608,6 +1611,7 @@ std::string Server::ThreadMainPathForTest(const std::string& thread_id) {
 }
 
 nlohmann::json Server::HandleThreadList(const nlohmann::json& params) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     // P9 收尾:列举走 SessionCommandService(会话管理器单第六步)——与
     // 终端 picker 共吃一碗饭,同一查询给同一份 id/顺序/状态,server 不
     // 另写第二条扫盘路。
@@ -1635,6 +1639,7 @@ nlohmann::json Server::HandleThreadList(const nlohmann::json& params) {
 nlohmann::json Server::HandleThreadLifecycle(const std::string& method, const std::string& thread_id,
                                              const nlohmann::json& params, std::string& out_error_code,
                                              std::string& out_error_message, std::string& out_state) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
     out_error_message.clear();
     out_state.clear();
@@ -1740,22 +1745,28 @@ nlohmann::json Server::HandleThreadStop(const std::string& thread_id, std::strin
         browser_->CancelActionsForThread(thread_id, "thread/stop");
     }
     std::shared_ptr<ThreadRecord> record;
+    bool need_wait = false;
     {
-        std::lock_guard<std::mutex> lock(threads_mutex_);
-        const auto it = threads_.find(thread_id);
-        if (it == threads_.end()) {
-            out_error_code = "不认识的 threadId: " + thread_id;
-            return nlohmann::json();
+        std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            const auto it = threads_.find(thread_id);
+            if (it == threads_.end()) {
+                out_error_code = "不认识的 threadId: " + thread_id;
+                return nlohmann::json();
+            }
+            record = it->second;
         }
-        record = it->second;
+        record->stop_requested.store(true);
+        record->interrupt_requested.store(true);
+        record->interactions->CancelPending();
+        if (record->session_service != nullptr) record->session_service->RequestExecutionShutdown();
+        need_wait = record->turn_worker.joinable();
     }
-    record->stop_requested.store(true);
-    record->interrupt_requested.store(true);
-    record->interactions->CancelPending();
-    if (record->session_service != nullptr) record->session_service->RequestExecutionShutdown();
-    if (record->turn_worker.joinable()) {
+    if (need_wait) {
         // A deadline limits this request, not the lifetime of an in-process
         // backend. Keep the busy record and ledger until the worker exits.
+        // Do NOT hold rpc_dispatch_mutex_ while waiting/joining.
         record->interrupt_requested.store(true);
         record->interactions->CancelPending();
         if (!WaitForTurnCompletion(*record, options_.interrupt_hard_deadline_ms)) {
@@ -1763,10 +1774,22 @@ nlohmann::json Server::HandleThreadStop(const std::string& thread_id, std::strin
             out_error_code = "thread.stop_pending";
             return nlohmann::json();
         }
-        record->turn_worker.join();
+        std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+        if (record->turn_worker.joinable()) {
+            record->turn_worker.join();
+        }
     }
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     // Only a joined worker permits closing the session's writer. A failed
     // close remains visible as a stopping record; never emit thread/stopped.
+    {
+        std::lock_guard<std::mutex> lock(threads_mutex_);
+        const auto it = threads_.find(thread_id);
+        if (it == threads_.end() || it->second != record) {
+            out_error_code = "不认识的 threadId: " + thread_id;
+            return nlohmann::json();
+        }
+    }
     if (record->session_service != nullptr) {
         const auto closed = record->session_service->Close("thread_stop");
         if (!closed.error_code.empty()) {
@@ -1787,6 +1810,7 @@ nlohmann::json Server::AcceptTurnStart(const std::string& thread_id, const std::
                                        const std::vector<nlohmann::json>& images,
                                        std::string& out_error_code,
                                        const std::string& client_operation_id) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
 
     const std::shared_ptr<ThreadRecord> record = FindThread(thread_id);
@@ -2334,6 +2358,7 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
 
 nlohmann::json Server::HandleTurnInterrupt(const std::string& thread_id, const std::string& turn_id,
                                            std::string& out_error_code) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
     const std::shared_ptr<ThreadRecord> record = FindThread(thread_id);
     if (record == nullptr) {
@@ -2362,6 +2387,7 @@ nlohmann::json Server::HandleOperationRead(const std::string& thread_id,
                                            const std::string& client_operation_id,
                                            const std::string& operation_id,
                                            std::string& out_error_code) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error_code.clear();
     // 应用Worker接入单 P3(GAP-06/07):按操作身份查受理—终态的只读口。
     // 源定位与 thread/read、trace/query 同一条路:活 thread 从账本,冷
@@ -2537,6 +2563,7 @@ nlohmann::json Server::HandleOperationRead(const std::string& thread_id,
 nlohmann::json Server::HandleTypedDomainCommand(const IncomingRequest& request, bool& out_error,
                                                 std::string& out_error_code,
                                                 std::string& out_error_message) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     out_error = false;
     out_error_code.clear();
     out_error_message.clear();
@@ -2659,29 +2686,97 @@ nlohmann::json Server::HandleTypedDomainCommand(const IncomingRequest& request, 
     return receipt.payload;
 }
 
-InteractionResolution Server::HandleInteractionResponse(const IncomingResponse& response) {    // requestId -> 哪场 thread:先扫各 thread 的悬起件(骨架期 thread 数
+InteractionResolution Server::HandleInteractionResponse(const IncomingResponse& response) {
+    // requestId -> 哪场 thread:先扫各 thread 的悬起件(骨架期 thread 数
     // 少,线性可忍;TODO(seq/runtime P4)统一 id 后按 id 前缀直路由)。
+    InteractionResolution result;
+    result.error_code = runtime::kStaleRequestId;
+    result.error_message = "没有在飞的请求配得上这条响应";
+    {
+        std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+        std::vector<std::shared_ptr<ThreadRecord>> records;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            for (const auto& [id, record] : threads_) {
+                records.push_back(record);
+            }
+        }
+        for (const std::shared_ptr<ThreadRecord>& record : records) {
+            if (record->interactions->pending_count() == 0) {
+                continue;
+            }
+            // 只有一场 thread 认领这条响应(其它场报 stale);认领成功即收。
+            const InteractionResolution one = record->interactions->HandleIncomingResponse(response);
+            if (one.ok || one.error_code == "invalid_params") {
+                result = one;
+                break;
+            }
+        }
+    }
+    if (result.ok) {
+        std::string decision_str;
+        if (result.kind == PendingInteraction::Kind::Approval) {
+            switch (result.approval.decision) {
+                case runtime::InteractionDecision::Accept:
+                    decision_str = std::string(kDecisionAccept);
+                    break;
+                case runtime::InteractionDecision::AcceptForSession:
+                    decision_str = std::string(kDecisionAcceptForSession);
+                    break;
+                case runtime::InteractionDecision::Decline:
+                    decision_str = std::string(kDecisionDecline);
+                    break;
+                case runtime::InteractionDecision::Cancel:
+                    decision_str = std::string(kDecisionCancel);
+                    break;
+            }
+        } else {
+            decision_str = result.question.error.empty() ? "answered" : "cancel";
+        }
+        EmitEventSafe("permission/resolved",
+                      nlohmann::json{{"threadId", result.thread_id},
+                                     {"requestId", result.request_id},
+                                     {"kind", result.kind_name},
+                                     {"decision", decision_str}});
+    }
+    return result;
+}
+
+nlohmann::json Server::GetActiveThreadsSnapshot() {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
     std::vector<std::shared_ptr<ThreadRecord>> records;
     {
         std::lock_guard<std::mutex> lock(threads_mutex_);
         for (const auto& [id, record] : threads_) {
+            (void)id;
             records.push_back(record);
         }
     }
-    InteractionResolution result;
-    result.error_code = runtime::kStaleRequestId;
-    result.error_message = "没有在飞的请求配得上这条响应";
+    nlohmann::json threads_json = nlohmann::json::array();
     for (const std::shared_ptr<ThreadRecord>& record : records) {
-        if (record->interactions->pending_count() == 0) {
-            continue;
+        nlohmann::json pending_json = nlohmann::json::array();
+        if (record->interactions != nullptr) {
+            for (nlohmann::json& snap : record->interactions->ListPendingSnapshots()) {
+                pending_json.push_back(std::move(snap));
+            }
         }
-        // 只有一场 thread 认领这条响应(其它场报 stale);认领成功即收。
-        const InteractionResolution one = record->interactions->HandleIncomingResponse(response);
-        if (one.ok) {
-            return one;
-        }
+        threads_json.push_back(nlohmann::json{
+            {"threadId", record->thread_id},
+            {"cwd", record->cwd},
+            {"turnRunning", record->turn_running.load()},
+            {"turnId", record->turn_id},
+            {"pendingApprovals", std::move(pending_json)},
+        });
     }
-    return result;
+    return nlohmann::json{{"threads", std::move(threads_json)}};
+}
+
+InteractionResolution Server::RespondToInteraction(const nlohmann::json& result_payload) {
+    IncomingResponse response;
+    response.id = 0;
+    response.is_error = false;
+    response.result = result_payload;
+    return HandleInteractionResponse(response);
 }
 
 std::function<std::string(const IncomingResponse&)> Server::MakeInteractionResolver() {
@@ -2850,6 +2945,56 @@ Server::WsServeOutcome Server::ServeWsSessionBorrowed(std::unique_ptr<WsTranspor
     return exit_requested ? WsServeOutcome::ExitRequested : WsServeOutcome::Disconnected;
 }
 
+Server::WsServeOutcome Server::ServeWsSessionMultiplexed(
+    std::unique_ptr<WsTransport::Session>& session) {
+    const std::shared_ptr<Dispatcher> dispatcher = MakeWsDispatcher();
+    WsTransport::Session* session_ptr = session.get();
+    auto connection = std::make_shared<StdioConnection>(
+        dispatcher,
+        [session_ptr](const std::string& line) {
+            if (!session_ptr->SendMessage(line)) {
+                Diagnose("WS 写失败(断线),收线");
+            }
+        },
+        [session_ptr]() -> std::string {
+            const std::optional<std::string> message = session_ptr->ReadMessage();
+            if (!message.has_value()) {
+                return std::string();
+            }
+            return *message + "\n";
+        },
+        options_.outbox_capacity);
+    connection->SetPrincipal("user");
+    connection->SetInteractionResolver(MakeInteractionResolver());
+    {
+        std::lock_guard<std::mutex> lock(connection_mutex_);
+        multiplex_connections_.push_back(connection);
+    }
+    struct UnregisterGuard {
+        Server* self;
+        std::shared_ptr<StdioConnection> conn;
+        bool active = true;
+        bool any_remaining = false;
+        void Release() {
+            if (!active) return;
+            active = false;
+            std::lock_guard<std::mutex> lock(self->connection_mutex_);
+            auto& list = self->multiplex_connections_;
+            list.erase(std::remove(list.begin(), list.end(), conn), list.end());
+            any_remaining = (self->connection_ != nullptr) || !list.empty();
+        }
+        ~UnregisterGuard() { Release(); }
+    } guard{this, connection};
+    connection->Run();
+    const bool exit_requested = connection->close_requested();
+    guard.Release();
+    if (options_.work_lifetime == ServerOptions::WorkLifetime::SessionBound &&
+        !guard.any_remaining) {
+        InterruptRunningTurns();
+    }
+    return exit_requested ? WsServeOutcome::ExitRequested : WsServeOutcome::Disconnected;
+}
+
 std::shared_ptr<Dispatcher> Server::MakeWsDispatcher() {
     const std::shared_ptr<Dispatcher> dispatcher = std::make_shared<Dispatcher>();
     dispatcher->SetInitializeResultFactory([this]() {
@@ -2869,12 +3014,19 @@ std::shared_ptr<Dispatcher> Server::MakeWsDispatcher() {
 
 void Server::EmitEventSafe(std::string_view method, const nlohmann::json& params) {
     std::shared_ptr<StdioConnection> connection;
+    std::vector<std::shared_ptr<StdioConnection>> multiplexed;
     {
         std::lock_guard<std::mutex> lock(connection_mutex_);
         connection = connection_;
+        multiplexed = multiplex_connections_;
     }
     if (connection != nullptr) {
         connection->EmitEvent(method, params);
+    }
+    for (const std::shared_ptr<StdioConnection>& conn : multiplexed) {
+        if (conn != nullptr) {
+            conn->EmitEvent(method, params);
+        }
     }
 }
 
@@ -2952,6 +3104,7 @@ void Server::Shutdown() {
 // 直驱(Feed 响应信封)与生产同路。
 void Server::AttachForTest(std::unique_ptr<StdioConnection> connection) {
     connection->SetInteractionResolver(MakeInteractionResolver());
+    std::lock_guard<std::mutex> lock(connection_mutex_);
     connection_ = std::move(connection);
 }
 
