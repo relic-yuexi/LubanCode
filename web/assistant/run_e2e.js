@@ -1163,19 +1163,215 @@ async function scene10_recurringAndFaces(field, backend) {
 }
 
 // ---------------------------------------------------------------------------
+// 纯内核单测(零 C++ 构建依赖;覆盖安全 Markdown/代码块/审批卡/检索/状态 reducer)
+// ---------------------------------------------------------------------------
+
+function runCoreUnitTests() {
+  console.log('内核单测:安全 Markdown / 代码块 / 审批卡片 / 会话筛选 / 节点与任务 reducer');
+  const core = require('./assistant_core.js');
+
+  // 1. HTML 转义与 XSS 防护
+  const xssPayload = '<script>alert("xss")</script><img src=x onerror=\'alert(1)\'>';
+  const escaped = core.escapeHtml(xssPayload);
+  ok('escapeHtml 转义尖括号与引号',
+    escaped.indexOf('<script>') === -1 &&
+    escaped.indexOf('<img') === -1 &&
+    escaped.indexOf('&lt;script&gt;') !== -1 &&
+    escaped.indexOf('&quot;xss&quot;') !== -1 &&
+    escaped.indexOf('&#39;') !== -1, escaped);
+
+  const mdXss = core.renderSafeMarkdownHtml(
+    '你好 <script>alert(1)</script> [点我](javascript:alert(2)) [图](data:text/html,<svg>) [文档](/docs/readme)'
+  );
+  ok('renderSafeMarkdownHtml 中和 script 与危险协议',
+    mdXss.indexOf('<script>') === -1 &&
+    mdXss.indexOf('javascript:') === -1 &&
+    mdXss.indexOf('data:text/html') === -1 &&
+    mdXss.indexOf('&lt;script&gt;') !== -1 &&
+    mdXss.indexOf('href="/docs/readme"') !== -1, mdXss);
+
+  // 2. 块级与行内 Markdown + 代码块(含流式未闭合代码块)
+  const mdSample = [
+    '# 标题一',
+    '这是 **粗体**、*斜体*、***粗斜***、~~删除~~ 与 `inline_code`。',
+    '',
+    '- 项 A',
+    '  - 子项 A1',
+    '- 项 B',
+    '',
+    '1. 第一步',
+    '2. 第二步',
+    '',
+    '> 引用内容',
+    '',
+    '```cpp',
+    'int main() { return x < 1 ? 0 : 1; }',
+    '```',
+  ].join('\n');
+  const rendered = core.renderSafeMarkdownHtml(mdSample);
+  ok('Markdown 渲染标题/粗体/斜体/删除线/行内代码',
+    rendered.indexOf('<h1>标题一</h1>') !== -1 &&
+    rendered.indexOf('<strong>粗体</strong>') !== -1 &&
+    rendered.indexOf('<em>斜体</em>') !== -1 &&
+    rendered.indexOf('<strong><em>粗斜</em></strong>') !== -1 &&
+    rendered.indexOf('<del>删除</del>') !== -1 &&
+    rendered.indexOf('<code>inline_code</code>') !== -1, rendered);
+  ok('Markdown 渲染列表/引用/缩进子项',
+    rendered.indexOf('<ul>') !== -1 &&
+    rendered.indexOf('class="md-indent-1"') !== -1 &&
+    rendered.indexOf('<ol>') !== -1 &&
+    rendered.indexOf('<blockquote>引用内容</blockquote>') !== -1, rendered);
+  ok('Markdown 围栏代码块带语言徽标且转义内部 HTML',
+    rendered.indexOf('data-lang="cpp"') !== -1 &&
+    rendered.indexOf('<span class="md-lang">cpp</span>') !== -1 &&
+    rendered.indexOf('x &lt; 1') !== -1, rendered);
+
+  const streamingBlocks = core.parseMarkdownBlocks('前文\n```python\nprint("hi")');
+  ok('流式未闭合代码块可安全解析为 code_block',
+    streamingBlocks.length === 2 &&
+    streamingBlocks[1].type === 'code_block' &&
+    streamingBlocks[1].lang === 'python' &&
+    streamingBlocks[1].closed === false &&
+    streamingBlocks[1].code === 'print("hi")', JSON.stringify(streamingBlocks));
+
+  // 3. 会话检索与相对时间
+  const sampleThreads = [
+    { threadId: 't-100', title: '修复 CMake 构建', firstUserText: '看下 windows CI', cwd: '/repo/a' },
+    { threadId: 't-200', title: '设计 Web UI', firstUserText: 'ChatGPT 风格布局', cwd: '/repo/b' },
+    { threadId: 't-300', title: '数据库迁移', firstUserText: 'SQLite WAL 调优', cwd: '/repo/c' },
+  ];
+  ok('filterThreads 空查询保留全量', core.filterThreads(sampleThreads, '').length === 3);
+  ok('filterThreads 按标题/首句/ID 大小写不敏感筛选',
+    core.filterThreads(sampleThreads, 'chatgpt').length === 1 &&
+    core.filterThreads(sampleThreads, 'cmake').length === 1 &&
+    core.filterThreads(sampleThreads, 't-300').length === 1 &&
+    core.filterThreads(sampleThreads, '不存在的词').length === 0);
+
+  const now = 1700000000000;
+  ok('formatRelativeTime 覆盖刚刚/分钟/小时/天',
+    core.formatRelativeTime(now - 20000, now) === '刚刚' &&
+    core.formatRelativeTime(now - 5 * 60000, now) === '5 分钟前' &&
+    core.formatRelativeTime(now - 3 * 3600000, now) === '3 小时前' &&
+    core.formatRelativeTime(now - 2 * 86400000, now) === '2 天前');
+
+  // 4. 工具元数据与输出预览截断
+  const toolMeta = core.extractToolMeta({
+    tool: 'run_command',
+    status: 'done',
+    durationMs: 2350,
+    exitCode: 0,
+    input: { cmd: 'ls' },
+    result: 'ok\nline2',
+  });
+  ok('extractToolMeta 提取状态/耗时/退出码',
+    toolMeta.toolName === 'run_command' &&
+    toolMeta.status === 'done' &&
+    toolMeta.durationLabel === '2.4s' &&
+    toolMeta.exitCode === 0, JSON.stringify(toolMeta));
+
+  const longOut = Array.from({ length: 12 }, (_, idx) => 'row-' + (idx + 1)).join('\n');
+  const preview = core.splitOutputPreview(longOut, 4, 200);
+  ok('splitOutputPreview 正确切分预览与全文',
+    preview.truncated === true &&
+    preview.totalLines === 12 &&
+    preview.preview.split('\n').length === 4 &&
+    preview.full === longOut, JSON.stringify(preview));
+
+  // 5. 审批卡片规范化
+  const approval = core.normalizeApprovalCard({
+    requestId: 'appro-42',
+    toolName: 'write_file',
+    risk: 'high',
+    summary: '写入配置文件',
+    inputPreview: '{"path":"a.json"}',
+    createdAtMs: now - 5000,
+    timeoutMs: 30000,
+    localFallback: true,
+    jobId: 'job-99',
+  }, now);
+  ok('normalizeApprovalCard 规范化风险/摘要/指纹/倒计时/本地回退',
+    approval.requestId === 'appro-42' &&
+    approval.risk === 'high' &&
+    approval.riskLabel === '高风险' &&
+    approval.summary === '写入配置文件' &&
+    approval.argDigest.indexOf('fnv:') === 0 &&
+    approval.remainingSeconds === 25 &&
+    approval.localFallback === true, JSON.stringify(approval));
+
+  // 6. 节点健康归一化
+  ok('normalizeNodeHealth 覆盖五态与 uiSeq',
+    core.normalizeNodeHealth({ connected: false, uiSeq: 1 }).state === 'Offline' &&
+    core.normalizeNodeHealth({ connected: true, uiSeq: 5 }).state === 'Healthy' &&
+    core.normalizeNodeHealth({ connected: true, automationAvailable: false, uiSeq: 6 }).state === 'Degraded' &&
+    core.normalizeNodeHealth({ connected: true, turnRunning: true, uiSeq: 7 }).state === 'Busy' &&
+    core.normalizeNodeHealth({ connected: false, recovering: true, uiSeq: 8 }).state === 'Recovering' &&
+    core.normalizeNodeHealth({ connected: true, uiSeq: 42 }).uiSeq === 42);
+
+  // 7. 任务/实验与 UI 状态 reducer
+  let ui = core.createAssistantUiState();
+  ui = core.reduceAssistantUiState(ui, {
+    method: 'connection/state',
+    params: { connected: true, bootId: 'boot-1', uiSeq: 10 },
+  });
+  ui = core.reduceAssistantUiState(ui, {
+    method: 'experiment/event',
+    params: { seq: 12, jobId: 'exp-1', title: 'Sweep LR', status: 'running', logsPreview: 'epoch 1' },
+  });
+  ui = core.reduceAssistantUiState(ui, {
+    method: 'assistant/approval/request',
+    params: { seq: 13, requestId: 'appro-1', toolName: 'exec_shell', inputPreview: 'rm -rf tmp' },
+  });
+  ok('reduceAssistantUiState 推进 uiSeq、追踪实验任务与审批',
+    ui.uiSeq === 13 &&
+    ui.nodeHealth.state === 'Busy' &&
+    ui.jobs.length === 1 &&
+    ui.jobs[0].kind === 'experiment' &&
+    ui.jobs[0].status === 'running' &&
+    ui.approvals.length === 1 &&
+    ui.approvals[0].risk === 'high', JSON.stringify(ui));
+
+  ui = core.reduceAssistantUiState(ui, {
+    method: 'assistant/approval/resolved',
+    params: { seq: 14, requestId: 'appro-1', outcome: 'accepted' },
+  });
+  const afterLog = core.reduceJobState(ui.jobs, { type: 'log', jobId: 'exp-1', line: 'epoch 2' });
+  ok('reduceAssistantUiState 收口审批且 reduceJobState 追加日志',
+    ui.uiSeq === 14 &&
+    ui.approvals.length === 0 &&
+    ui.resolvedApprovals.length === 1 &&
+    ui.resolvedApprovals[0].outcome === 'accepted' &&
+    afterLog[0].logsPreview === 'epoch 1\nepoch 2', JSON.stringify({ ui, afterLog }));
+}
+
+// ---------------------------------------------------------------------------
 // 主流程
 // ---------------------------------------------------------------------------
 
 async function main() {
   const args = process.argv.slice(2);
   let binary = null;
+  let unitOnly = false;
   for (let i = 0; i < args.length; ++i) {
     if (args[i] === '--binary' && i + 1 < args.length) {
       binary = args[++i];
+    } else if (args[i] === '--unit-only') {
+      unitOnly = true;
     }
   }
+
+  runCoreUnitTests();
+  if (failed > 0) {
+    console.log('\n内核单测合计: ' + passed + ' 过 / ' + failed + ' 败');
+    process.exit(1);
+  }
+  if (unitOnly) {
+    console.log('\n合计: ' + passed + ' 过 / ' + failed + ' 败');
+    return;
+  }
+
   const resolved = findBinary(binary);
   if (!resolved) {
+    console.log('\n内核单测合计: ' + passed + ' 过 / ' + failed + ' 败');
     console.log('SKIP: 找不到 lubancode 可执行文件(--binary <路径> 指定)');
     process.exit(0);
   }
