@@ -53,6 +53,7 @@ DOC architecture/channels/channel-manifest.md
 DOC architecture/channels/configuration.md
 DOC architecture/channels/message-contracts.md
 DOC architecture/channels/security.md
+DOC architecture/context-signal-and-ideas.md
 DOC architecture/context/compaction.md
 DOC architecture/context/v3-action-summary.md
 DOC architecture/context/v3-capacity-recovery.md
