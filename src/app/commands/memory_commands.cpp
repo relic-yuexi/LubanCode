@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "accounting/purpose.hpp"  // RequestPurpose(Token 账本单 A1)
+#include "api/usage_observation.hpp"
 #include "app/memory_extract.hpp"  // ClassifyTaskType/BuildTurnTranscript 一族
 #include "app/model_router.hpp"
 #include "cli/console_input.hpp"
@@ -935,8 +936,15 @@ void SettleTurnMemory(const SessionTailContext& ctx, const TurnMemoryExtractor::
     ledger_outcome.usage_reported = outcome.accounting.usage_reported;
     ledger_outcome.input_tokens = outcome.accounting.usage.input_tokens;
     ledger_outcome.output_tokens = outcome.accounting.usage.output_tokens;
-    ledger_outcome.cached_tokens = outcome.accounting.usage.cache_read_tokens +
-                                    outcome.accounting.usage.cache_creation_tokens;
+    const auto cached_sum = api::usage_observation::CheckedAdd(
+        outcome.accounting.usage.cache_read_tokens,
+        outcome.accounting.usage.cache_creation_tokens);
+    if (cached_sum) {
+        ledger_outcome.cached_tokens = *cached_sum;
+    } else {
+        ledger_outcome.cached_tokens = outcome.accounting.usage.cache_read_tokens;
+        ledger_outcome.cached_tokens_overflow = true;
+    }
     ledger_outcome.extract_wall_ms = outcome.extract_wall_ms;
 
     if (!outcome.ok) {

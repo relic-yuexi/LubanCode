@@ -6,9 +6,11 @@
 #include "runtime/goal_coordinator.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 #include <utility>
 
+#include "api/usage_totals.hpp"
 #include "hooks/hash.hpp"
 #include "platform/json_safe.hpp"  // DumpJsonSanitized:goal 事件落档的编码窄边界
 #include "runtime/budget_gate.hpp"  // 三种宿主共用的预算闸与连撞计数
@@ -197,6 +199,9 @@ nlohmann::json GoalCoordinator::Status(std::int64_t now_ms) const {
         spent["elapsed_limit_ms"] = *task_->budget.max_elapsed_ms;
     }
     spent["usage"] = task_->usage.to_json();
+    if (task_->usage.tokens_overflow) {
+        spent["usage"]["tokens_overflow"] = true;
+    }
     j["spent"] = std::move(spent);
     j["no_progress_streak"] = task_->counters.no_progress_streak;
     j["same_blocker_streak"] = task_->counters.same_blocker_streak;
@@ -925,8 +930,17 @@ bool GoalCoordinator::CheckBudgetHeadroom(std::int64_t now_ms, std::string* reas
         if (!task_->budget.max_total_tokens.has_value() || !task_->usage.usage_reported) {
             return std::nullopt;
         }
-        return task_->usage.input_tokens + task_->usage.output_tokens +
-               task_->usage.cache_read_tokens + task_->usage.cache_creation_tokens;
+        if (task_->usage.tokens_overflow) {
+            return (std::numeric_limits<std::int64_t>::max)();
+        }
+        const auto total = api::CheckedTotalTokens(api::Usage{
+            task_->usage.input_tokens,
+            task_->usage.output_tokens,
+            task_->usage.cache_read_tokens,
+            task_->usage.cache_creation_tokens,
+            task_->usage.reasoning_tokens,
+        });
+        return total ? *total : (std::numeric_limits<std::int64_t>::max)();
     }();
     switch (gate.CheckHeadroom(task_->counters.iterations_started,
                                started ? std::optional<std::int64_t>(elapsed) : std::nullopt,

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <map>
 
+#include "api/usage_observation.hpp"
+
 namespace lubancode::runtime::goal {
 
 // ---------------------------------------------------------------------------
@@ -314,13 +316,30 @@ GoalBudget GoalBudget::from_json(const nlohmann::json& j) {
 }
 
 void GoalUsage::Add(const GoalUsage& other) {
-    input_tokens += other.input_tokens;
-    output_tokens += other.output_tokens;
-    cache_read_tokens += other.cache_read_tokens;
-    cache_creation_tokens += other.cache_creation_tokens;
-    reasoning_tokens += other.reasoning_tokens;
-    request_count += other.request_count;
-    duration_ms += other.duration_ms;
+    auto checked_add = [this](std::int64_t& target, std::int64_t delta) {
+        if (tokens_overflow) return;
+        const auto next = api::usage_observation::CheckedAdd(target, delta);
+        if (next) target = *next;
+        else tokens_overflow = true;
+    };
+    if (other.tokens_overflow) {
+        tokens_overflow = true;
+    }
+    checked_add(input_tokens, other.input_tokens);
+    checked_add(output_tokens, other.output_tokens);
+    checked_add(cache_read_tokens, other.cache_read_tokens);
+    checked_add(cache_creation_tokens, other.cache_creation_tokens);
+    checked_add(reasoning_tokens, other.reasoning_tokens);
+    if (const auto next = api::usage_observation::CheckedAdd(request_count, other.request_count)) {
+        request_count = *next;
+    } else {
+        tokens_overflow = true;
+    }
+    if (const auto next = api::usage_observation::CheckedAdd(duration_ms, other.duration_ms)) {
+        duration_ms = *next;
+    } else {
+        tokens_overflow = true;
+    }
     usage_reported = usage_reported || other.usage_reported;
 }
 
