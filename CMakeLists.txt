@@ -983,6 +983,8 @@ add_library(lubancode_engine STATIC
   src/gateway/automation_store.cpp
   src/gateway/automation_schedule.cpp
   src/gateway/heartbeat.cpp
+  src/gateway/context_signal.cpp
+  src/gateway/idea_inbox.cpp
   src/gateway/reply_outbox.cpp
   src/gateway/work_pump.cpp
   # 常驻总装 V4:服务安装与常驻运维——平台服务单元生成(schtasks XML/
