@@ -4,6 +4,7 @@
 #include "runtime/goal_evaluator.hpp"
 
 #include "agent/sample_model.hpp"  // SampleModel 原语:采样的公共路(批一·病四)
+#include "api/usage_observation.hpp"
 #include "hooks/hash.hpp"          // Sha256Hex:证据集 hash 与判词审计
 #include "trajectory/v3/writer.hpp"  // V3Writer:内部请求服务的账面
 
@@ -200,11 +201,17 @@ nlohmann::json EvidenceHashEntry(const GoalEvidence& ev) {
 // 一次采样的 usage 进 GoalUsage(BackgroundCallAccounting 口径:五项累加、
 // usage_reported 只置不撤;request_count 调用方按次 +1)。
 void AddSampleUsage(GoalUsage& total, const api::Usage& usage, bool reported) {
-    total.input_tokens += usage.input_tokens;
-    total.output_tokens += usage.output_tokens;
-    total.cache_read_tokens += usage.cache_read_tokens;
-    total.cache_creation_tokens += usage.cache_creation_tokens;
-    total.reasoning_tokens += usage.output_reasoning_tokens;
+    auto checked_add = [&total](std::int64_t& target, std::int64_t delta) {
+        if (total.tokens_overflow) return;
+        const auto next = api::usage_observation::CheckedAdd(target, delta);
+        if (next) target = *next;
+        else total.tokens_overflow = true;
+    };
+    checked_add(total.input_tokens, usage.input_tokens);
+    checked_add(total.output_tokens, usage.output_tokens);
+    checked_add(total.cache_read_tokens, usage.cache_read_tokens);
+    checked_add(total.cache_creation_tokens, usage.cache_creation_tokens);
+    checked_add(total.reasoning_tokens, usage.output_reasoning_tokens);
     total.usage_reported = total.usage_reported || reported;
 }
 

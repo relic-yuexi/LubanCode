@@ -4,6 +4,8 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <expected>
 #include <filesystem>
@@ -47,9 +49,13 @@ public:
 };
 
 std::filesystem::path TempDir(const std::string& tag) {
+    static std::atomic<std::uint64_t> seq{0};
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     std::error_code ec;
     const auto dir = std::filesystem::temp_directory_path(ec) /
-                     ("lubancode_cmd_test_" + tag + "_" + std::to_string(::rand()));
+                     ("lubancode_cmd_test_" + tag + "_" + std::to_string(stamp) + "_" +
+                      std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
+    std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);
     return dir;
 }
@@ -1612,4 +1618,7 @@ TEST_CASE("HandleUserAgentCommand: /ua 支持预设切换、自定义串与清�
                                            config_file_path, theme);
     CHECK(config_result.config.user_agent.empty());
     CHECK(lubancode::config::FindProvider(config_result.config.providers, "kimi-code")->user_agent.empty());
+
+    std::error_code ec;
+    std::filesystem::remove_all(home, ec);
 }

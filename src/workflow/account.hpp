@@ -215,6 +215,7 @@ struct RecoveredExecution {
     std::string outcome;              // "" 未收口 | success | empty | failed | cancelled | skipped
     std::string error_code;
     std::int64_t tokens = 0;
+    bool tokens_overflow = false;
 };
 
 struct RecoveryState {
@@ -236,6 +237,7 @@ struct RecoveryState {
     std::vector<OutputCommitRecord> dangling_candidates;
     nlohmann::json inputs = nlohmann::json::object();
     std::int64_t tokens_used = 0;  // 已收口执行带回的 token 账(计数不归零)
+    bool tokens_overflow = false;
     int dispatch_count = 0;        // 已派发执行数(预算恢复的近似底数)
 };
 

@@ -109,6 +109,7 @@ struct NodeExecResult {
     // agent 节点派的自定义 Agent 的 resolved 名(阶段 5;空 = 非自定义
     // 路或未解析)。回执身份用——journal 与事件不冒用户写的短名。
     std::string agent_name;
+    bool tokens_overflow = false;
 };
 
 // 执行器:一只节点种类的落地。宿主(tool/llm/agent/approval...)各给实现;
@@ -136,6 +137,7 @@ struct NodeRunRecord {
     std::int64_t started_ms = 0;
     std::int64_t ended_ms = 0;
     std::int64_t tokens_used = 0;
+    bool tokens_overflow = false;
 };
 
 // 一场 run 的总账。
@@ -151,6 +153,7 @@ struct WorkflowRunSummary {
     std::int64_t tokens_used = 0;
     int tool_calls = 0;
     std::map<std::string, NodeRunRecord> nodes;
+    bool tokens_overflow = false;
 };
 
 // runtime 的装配材料。executors 按 NodeKind 配;EventSink 可空(没画面
@@ -225,6 +228,7 @@ private:
         WorkflowRunAccount* account = nullptr;
         std::map<std::string, OutputCommitRecord> dangling_by_node;
         std::int64_t seed_tokens = 0;
+        bool seed_tokens_overflow = false;
         int seed_steps = 0;
     };
 

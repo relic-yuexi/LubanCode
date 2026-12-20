@@ -407,7 +407,6 @@ TEST_CASE("ParseCliArgs: --harness-* / --hermetic / --print-harness 落位与坏
 TEST_CASE("ToolRuntime: minimal 装配期严格只挂四件基础原语,单点消融精确增减") {
     TempDirGuard temp("tool-runtime");
     StubBackend backend;
-    lubancode::cli::Theme theme;
 
     lubancode::config::Config config;
     config.model = "test-model";
@@ -431,7 +430,8 @@ TEST_CASE("ToolRuntime: minimal 装配期严格只挂四件基础原语,单点�
         opts.with_ask_user = true;
         opts.harness = MakeHarnessSpecForPreset(HarnessPreset::Minimal);
 
-        ToolRuntime runtime(config, theme, backend, skills, "skills-seg", temp.path.string(), opts);
+        ToolRuntime runtime(config, backend, skills, "skills-seg",
+                            ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, opts);
         const std::set<std::string> expected = {"edit_file", "read_file", "run_command", "write_file"};
         CHECK(RegisteredToolNames(runtime.main_registry()) == expected);
         CHECK(RegisteredToolNames(runtime.sub_registry()) == expected);
@@ -458,7 +458,8 @@ TEST_CASE("ToolRuntime: minimal 装配期严格只挂四件基础原语,单点�
 
         ToolRuntime::Options opts;
         opts.harness = *spec;
-        ToolRuntime runtime(config, theme, backend, skills, "skills-seg", temp.path.string(), opts);
+        ToolRuntime runtime(config, backend, skills, "skills-seg",
+                            ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, opts);
         const std::set<std::string> expected = {
             "edit_file", "read_file", "run_command", "search", "todo_write", "write_file",
         };
@@ -470,7 +471,8 @@ TEST_CASE("ToolRuntime: minimal 装配期严格只挂四件基础原语,单点�
     {
         ToolRuntime::Options opts;
         opts.harness = MakeHarnessSpecForPreset(HarnessPreset::Standard);
-        ToolRuntime runtime(config, theme, backend, skills, "skills-seg", temp.path.string(), opts);
+        ToolRuntime runtime(config, backend, skills, "skills-seg",
+                            ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, opts);
         lubancode::runtime::IdAuthority ids;
         lubancode::runtime::ToolTraceHub trace_hub(ids);
         runtime.AttachUndoTool(&trace_hub);
@@ -516,12 +518,12 @@ TEST_CASE("AssembleSystemPrompt: minimal 薄提示词零混淆泄露,默认拼�
     {
         TempDirGuard temp("prompt-minimal");
         StubBackend backend;
-        lubancode::cli::Theme theme;
         lubancode::config::Config config;
 
         ToolRuntime::Options rt_opts;
         rt_opts.harness = MakeHarnessSpecForPreset(HarnessPreset::Minimal);
-        ToolRuntime runtime(config, theme, backend, {}, std::string(), temp.path.string(), rt_opts);
+        ToolRuntime runtime(config, backend, {}, std::string(),
+                            ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, rt_opts);
 
         lubancode::agent::PromptOptions opts;
         opts.cwd = "D:/repo";
@@ -564,7 +566,6 @@ TEST_CASE("AssembleSystemPrompt: minimal 薄提示词零混淆泄露,默认拼�
     {
         TempDirGuard temp("prompt-web-cap");
         StubBackend backend;
-        lubancode::cli::Theme theme;
         lubancode::config::Config no_search_cfg;
         HarnessResolveInput in;
         in.cli_profile = "minimal";
@@ -574,7 +575,8 @@ TEST_CASE("AssembleSystemPrompt: minimal 薄提示词零混淆泄露,默认拼�
 
         ToolRuntime::Options rt_opts;
         rt_opts.harness = *spec;
-        ToolRuntime runtime_fetch_only(no_search_cfg, theme, backend, {}, std::string(), temp.path.string(), rt_opts);
+        ToolRuntime runtime_fetch_only(no_search_cfg, backend, {}, std::string(),
+                                       ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, rt_opts);
         CHECK(runtime_fetch_only.main_registry().Find("web_fetch") != nullptr);
         CHECK(runtime_fetch_only.main_registry().Find("web_search") == nullptr);
         CHECK_FALSE(BuildHarnessPromptCapabilities(runtime_fetch_only.main_registry()).web);
@@ -582,8 +584,8 @@ TEST_CASE("AssembleSystemPrompt: minimal 薄提示词零混淆泄露,默认拼�
         lubancode::config::Config with_search_cfg;
         with_search_cfg.search.provider = "tavily";
         with_search_cfg.search.api_key = "k";
-        ToolRuntime runtime_with_search(with_search_cfg, theme, backend, {}, std::string(), temp.path.string(),
-                                        rt_opts);
+        ToolRuntime runtime_with_search(with_search_cfg, backend, {}, std::string(),
+                                        ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, rt_opts);
         CHECK(runtime_with_search.main_registry().Find("web_search") != nullptr);
         CHECK(BuildHarnessPromptCapabilities(runtime_with_search.main_registry()).web);
     }
@@ -593,13 +595,13 @@ TEST_CASE("Trajectory Export: AttachHarnessSnapshot 随 V3 环境快照落进 ha
     TempDirGuard temp("v3-export");
     FixedV3Clock clock;
     StubBackend backend;
-    lubancode::cli::Theme theme;
     lubancode::config::Config config;
 
     const HarnessSpec spec = MakeHarnessSpecForPreset(HarnessPreset::Minimal);
     ToolRuntime::Options rt_opts;
     rt_opts.harness = spec;
-    ToolRuntime runtime(config, theme, backend, {}, std::string(), temp.path.string(), rt_opts);
+    ToolRuntime runtime(config, backend, {}, std::string(),
+                        ToolAssemblyPlan{.cwd_utf8 = temp.path.string()}, rt_opts);
 
     const std::string session_id = "20261209-120000-HARNES";
     const std::filesystem::path session_dir = temp.path / session_id;

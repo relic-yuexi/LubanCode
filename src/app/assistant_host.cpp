@@ -40,6 +40,7 @@
 #include <nlohmann/json.hpp>
 
 #include "app/assistant_channels.hpp"
+#include "app/assistant_remote_facade.hpp"
 #include "app/assistant_tasks.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
@@ -467,6 +468,25 @@ constexpr const char* kMethodChannelList = "channel/list";
 constexpr const char* kMethodChannelStatus = "channel/status";
 constexpr const char* kMethodChannelPairingRespond = "channel/pairing/respond";
 constexpr const char* kMethodServiceStatus = "gateway/service/status";
+// 分布式 Control/Node、ExperimentRunner、两层全文同步与审批最小材料方法面。
+constexpr const char* kMethodNodeList = "node/list";
+constexpr const char* kMethodNodeEnrollToken = "node/enroll_token";
+constexpr const char* kMethodNodeRegister = "node/register";
+constexpr const char* kMethodNodeHeartbeat = "node/heartbeat";
+constexpr const char* kMethodRemoteSessionOpen = "remote/session/open";
+constexpr const char* kMethodRemoteSessionList = "remote/session/list";
+constexpr const char* kMethodRemoteTurnStart = "remote/turn/start";
+constexpr const char* kMethodRemoteTurnInterrupt = "remote/turn/interrupt";
+constexpr const char* kMethodRemoteStreamRead = "remote/stream/read";
+constexpr const char* kMethodRemoteApprovalList = "remote/approval/list";
+constexpr const char* kMethodRemoteApprovalRespond = "remote/approval/respond";
+constexpr const char* kMethodExperimentList = "experiment/list";
+constexpr const char* kMethodExperimentStart = "experiment/start";
+constexpr const char* kMethodExperimentGet = "experiment/get";
+constexpr const char* kMethodExperimentCancel = "experiment/cancel";
+constexpr const char* kMethodExperimentLogs = "experiment/logs";
+constexpr const char* kMethodResultReadFull = "result/read_full";
+constexpr const char* kMethodApprovalExtractMaterial = "approval/extract_material";
 
 struct AssistantIdentity {
     std::string boot_id;
@@ -511,12 +531,14 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                               const std::shared_ptr<AssistantConfigState>& config_state,
                               const AssistantIdentity& identity,
                               const std::shared_ptr<AssistantAutomationFace>& task_face,
-                              const std::shared_ptr<RebuildableBackend>& automation_backend) {
+                              const std::shared_ptr<RebuildableBackend>& automation_backend,
+                              const std::shared_ptr<AssistantRemoteFacade>& remote_facade) {
     // assistant/status:实例健康快照(页头用;停止助理走既有 shutdown)。
     dispatcher.RegisterMethod(
         kMethodAssistantStatus,
-        [identity, task_face](const app_server::IncomingRequest& request,
-                              app_server::DispatchContext&) -> std::optional<nlohmann::json> {
+        [identity, task_face, remote_facade](const app_server::IncomingRequest& request,
+                                             app_server::DispatchContext&)
+            -> std::optional<nlohmann::json> {
             if (!request.params.is_object()) {
                 return app_server::MakeError(request.id, app_server::kErrInvalidParams,
                                              "assistant/status: params 须是对象");
@@ -537,6 +559,12 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                 automation["reason"] = task_face->unavailable_reason();
             }
             result["automation"] = std::move(automation);
+            if (remote_facade != nullptr) {
+                remote_facade->AugmentStatus(result);
+            } else {
+                result["nodes"] = nlohmann::json::array();
+                result["uiSeq"] = 0;
+            }
             return app_server::MakeResult(request.id, std::move(result));
         });
 
@@ -745,6 +773,25 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodChannelStatus);
     capabilities["methods"].push_back(kMethodChannelPairingRespond);
     capabilities["methods"].push_back(kMethodServiceStatus);
+    // 分布式 Control/Node、ExperimentRunner、全文同步与审批最小材料方法面。
+    capabilities["methods"].push_back(kMethodNodeList);
+    capabilities["methods"].push_back(kMethodNodeEnrollToken);
+    capabilities["methods"].push_back(kMethodNodeRegister);
+    capabilities["methods"].push_back(kMethodNodeHeartbeat);
+    capabilities["methods"].push_back(kMethodRemoteSessionOpen);
+    capabilities["methods"].push_back(kMethodRemoteSessionList);
+    capabilities["methods"].push_back(kMethodRemoteTurnStart);
+    capabilities["methods"].push_back(kMethodRemoteTurnInterrupt);
+    capabilities["methods"].push_back(kMethodRemoteStreamRead);
+    capabilities["methods"].push_back(kMethodRemoteApprovalList);
+    capabilities["methods"].push_back(kMethodRemoteApprovalRespond);
+    capabilities["methods"].push_back(kMethodExperimentList);
+    capabilities["methods"].push_back(kMethodExperimentStart);
+    capabilities["methods"].push_back(kMethodExperimentGet);
+    capabilities["methods"].push_back(kMethodExperimentCancel);
+    capabilities["methods"].push_back(kMethodExperimentLogs);
+    capabilities["methods"].push_back(kMethodResultReadFull);
+    capabilities["methods"].push_back(kMethodApprovalExtractMaterial);
     return result;
 }
 
@@ -951,9 +998,10 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // 活配置装配:一场 thread 一次,吃当时的快照(首配后新场用新账)。
     // 无部署档 = 显式零工具默认档(与 RunAppServerMode 同规矩;助理的
     // 工具面扩编是后续批次,不冒充)。
-    server_options.assembly_factory = [config_state]() {
+    server_options.assembly_factory = [config_state](const std::string& cwd_utf8) {
         auto snapshot = std::make_shared<config::Config>(config_state->Snapshot().config);
         app_server::SessionAssemblyRequest request;
+        request.cwd_utf8 = cwd_utf8;
         request.config = snapshot.get();
         request.backend_factory = [snapshot]() { return BuildBackend(*snapshot); };
         request.system_prompt = app_server::kAppServerDefaultSystemPrompt;
@@ -1050,13 +1098,61 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     };
     auto channel_face = std::make_shared<AssistantChannelFace>(std::move(channel_options));
 
+    // ---- 7c. 分布式 Control/Node 门面、可选 ExperimentRunner 桥、两层全文同步与审批最小材料 ----
+    std::shared_ptr<AssistantRemoteFacade> remote_facade;
+    {
+        AssistantRemoteFacade::Options remote_options;
+        remote_options.state_dir = profile_dir / "remote_control";
+        remote_options.default_project_path = platform::CurrentDirUtf8();
+        std::string control_listen;
+        if (const char* env_listen = std::getenv("LUBANCODE_ASSISTANT_CONTROL_LISTEN");
+            env_listen != nullptr && *env_listen != '\0') {
+            control_listen = env_listen;
+        }
+        if (const char* env_secret = std::getenv("LUBANCODE_ASSISTANT_CONTROL_SECRET");
+            env_secret != nullptr && *env_secret != '\0') {
+            remote_options.shared_node_secret = env_secret;
+        }
+        if (const char* runner_root = std::getenv("LUBANCODE_ASSISTANT_RUNNER_STATE_ROOT");
+            runner_root != nullptr && *runner_root != '\0') {
+            remote_options.runner_state_root = tools::Utf8ToPath(runner_root);
+        }
+        if (const char* runner_id = std::getenv("LUBANCODE_ASSISTANT_RUNNER_ID");
+            runner_id != nullptr && *runner_id != '\0') {
+            remote_options.runner_id = runner_id;
+        }
+        remote_options.event_sink = [event_hub](const std::string& method,
+                                                const nlohmann::json& params) {
+            event_hub->Push(method, params);
+        };
+        auto created_remote = AssistantRemoteFacade::Create(std::move(remote_options));
+        if (created_remote.has_value()) {
+            remote_facade = std::move(*created_remote);
+            if (!control_listen.empty()) {
+                auto started = remote_facade->StartControlHttpServer(control_listen);
+                if (started.has_value()) {
+                    std::fprintf(stderr, "  远端控制面: %s\n",
+                                 remote_facade->control_listen_url().c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 "[assistant] 远端控制面监听启动失败: %s(本地聊天不受影响)\n",
+                                 started.error().c_str());
+                }
+            }
+        } else {
+            std::fprintf(stderr, "[assistant] 远端节点门面不可用: %s(聊天线不受影响)\n",
+                         created_remote.error().c_str());
+        }
+    }
+
     server_options.extra_method_registrar =
         [config_state, identity, task_face, automation_backend,
-         channel_face](app_server::Dispatcher& dispatcher) {
+         channel_face, remote_facade](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
-                                     automation_backend);
+                                     automation_backend, remote_facade);
             RegisterAssistantTaskMethods(dispatcher, task_face);
             RegisterAssistantChannelMethods(dispatcher, channel_face);
+            RegisterAssistantRemoteMethods(dispatcher, remote_facade);
         };
     server_options.initialize_result_extender = [](nlohmann::json result) {
         return ExtendInitializeResult(std::move(result));
@@ -1201,6 +1297,10 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // 任务底座收口:先摘事件出口(sink 捕的是 server 裸指针,不给晚到
     // 的 Push 悬空机会)→ 审批悬着的按拒绝醒 → 泵线程收 → 泵关账 →
     // 放 gateway 锁。
+    if (remote_facade != nullptr) {
+        remote_facade->StopControlHttpServer();
+        remote_facade->SetEventSink(nullptr);
+    }
     event_hub->set_sink(nullptr);
     automation_runtime.reset();
     lock.Release();

@@ -565,11 +565,13 @@ bool GoalSessionWiring::PumpV3Continuation(std::int64_t now_ms) {
             spent.request_count = metrics->request_count;
             // metrics 不带实报口径:token 全 0 时不冒充实报(usage_reported
             // 留 false——预算尺对没账可对的 token 不拿 0 充数,§4.67.7)。
-            spent.usage_reported = metrics->input_tokens + metrics->output_tokens +
-                                       metrics->cache_read_tokens +
-                                       metrics->cache_creation_tokens +
-                                       metrics->reasoning_tokens >
-                                   0;
+            spent.tokens_overflow = metrics->tokens_overflow;
+            spent.usage_reported = metrics->tokens_overflow ||
+                                   metrics->input_tokens != 0 ||
+                                   metrics->output_tokens != 0 ||
+                                   metrics->cache_read_tokens != 0 ||
+                                   metrics->cache_creation_tokens != 0 ||
+                                   metrics->reasoning_tokens != 0;
             const auto recorded = goal_service_->RecordGoalUsage(
                 iteration_id, "main_turn", spent,
                 goal_service_->current()->state_revision, nlohmann::json{});

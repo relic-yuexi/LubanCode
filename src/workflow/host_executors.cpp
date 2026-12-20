@@ -14,6 +14,7 @@
 #include "agent/sample_model.hpp"
 #include "agent/tool_trace.hpp"  // kErrPermissionDeclined:旧稳定码的映射锚
 #include "agent/turn_harness.hpp"  // DriveTurn:agent 节点的 turn 推进入口
+#include "api/usage_totals.hpp"
 #include "platform/wall_clock.hpp"  // trace 与批头事件须共用一枚墙钟
 #include "runtime/async_tool_runtime.hpp"  // 异步工具 P2:llm/agent 节点请求边界消费同一 Planner
 #include "runtime/trajectory_session.hpp"  // node attempt 账(workflow 会话归属统一单)
@@ -22,6 +23,26 @@
 #include "tools/path_utils.hpp"         // Utf8ToPath:材料里的 cwd 串转路径
 
 namespace lubancode::workflow {
+namespace {
+
+void AccumulateWorkflowTokens(std::int64_t& total, bool& overflow,
+                              std::optional<std::int64_t> delta) noexcept {
+    if (overflow) return;
+    const auto next = delta ? api::usage_observation::CheckedAdd(total, *delta) : std::nullopt;
+    if (next) total = *next;
+    else overflow = true;
+}
+
+std::optional<std::int64_t> PayloadTotalTokens(const nlohmann::json& payload) {
+    api::Usage usage;
+    usage.input_tokens = payload.value("input_tokens", std::int64_t{0});
+    usage.cache_read_tokens = payload.value("cache_read_tokens", std::int64_t{0});
+    usage.cache_creation_tokens = payload.value("cache_creation_tokens", std::int64_t{0});
+    usage.output_tokens = payload.value("output_tokens", std::int64_t{0});
+    return api::CheckedTotalTokens(usage);
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // tool
@@ -270,6 +291,7 @@ NodeExecResult AgentExecutor::Execute(const NodeExecRequest& request) {
 
     std::string text;
     std::int64_t tokens = 0;
+    bool tokens_overflow = false;
     // 事件流(批二余款:显示出水只有这只口)。适配器常起——结果要观察正文
     // 与 usage 记账(result 的 text/tokens 从流里取);装了 sink 的节点再把
     // 同一份流落会话 sink——turn_id 用本次 run 的 run_id(节点嵌套轮,与
@@ -350,10 +372,11 @@ NodeExecResult AgentExecutor::Execute(const NodeExecRequest& request) {
         runtime::EventSink* sink = options_.event_sink;
         std::string* text_out = &text;
         std::int64_t* tokens_out = &tokens;
+        bool* tokens_overflow_out = &tokens_overflow;
         const std::string node_run_id = request.node_run_id;
         const std::string node_id = request.node->id;
         const std::string node_label = request.node->label;
-        events.Attach([sink, text_out, tokens_out, node_run_id, node_id,
+        events.Attach([sink, text_out, tokens_out, tokens_overflow_out, node_run_id, node_id,
                        node_label](const runtime::ServerEvent& event) {
             switch (event.kind) {
                 case runtime::ServerEventKind::ItemDelta:
@@ -362,10 +385,8 @@ NodeExecResult AgentExecutor::Execute(const NodeExecRequest& request) {
                     }
                     break;
                 case runtime::ServerEventKind::UsageUpdated:
-                    *tokens_out += event.payload.value("input_tokens", std::int64_t{0}) +
-                                   event.payload.value("cache_read_tokens", std::int64_t{0}) +
-                                   event.payload.value("cache_creation_tokens", std::int64_t{0}) +
-                                   event.payload.value("output_tokens", std::int64_t{0});
+                    AccumulateWorkflowTokens(*tokens_out, *tokens_overflow_out,
+                                             PayloadTotalTokens(event.payload));
                     break;
                 default:
                     break;
@@ -496,6 +517,7 @@ NodeExecResult AgentExecutor::Execute(const NodeExecRequest& request) {
         node_turn->EndTurn(turn_ok, drive.cancelled, drive.ok ? std::string() : drive.error);
     }
     result.tokens_used = tokens;
+    result.tokens_overflow = tokens_overflow;
     if (!drive.ok) {
         result.error_code = "agent_error";
         result.error_message = drive.error.substr(0, 500);
@@ -645,7 +667,8 @@ NodeExecResult LlmExecutor::ExecuteWithPrompt(const NodeExecRequest& request, co
         events.Start(round == 1 ? request.run_id : request.run_id + "-r" + std::to_string(round));
         events.OnModelStepStarted(round - 1);
         const agent::SampleResult sampled = agent::SampleModel(*binding.backend, sample, sample_options);
-        result.tokens_used += api::TotalInputTokens(sampled.usage) + sampled.usage.output_tokens;
+        AccumulateWorkflowTokens(result.tokens_used, result.tokens_overflow,
+                                 api::CheckedTotalTokens(sampled.usage));
         if (sampled.usage_reported) {
             api::UsageReport usage;
             usage.usage = sampled.usage;
@@ -903,6 +926,7 @@ NodeExecResult SubflowExecutor::Execute(const NodeExecRequest& request) {
         result.output = sub.result;
         result.ok = true;
         result.tokens_used = sub.tokens_used;
+        result.tokens_overflow = sub.tokens_overflow;
         return result;
     }
     // 错误不能穿墙变成一串文本(单子 Edge 一节):稳定 code 交回父图。

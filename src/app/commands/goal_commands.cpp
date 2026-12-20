@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "api/usage_totals.hpp"
 #include "app/hook_runtime.hpp"
 #include "cli/console_input.hpp"
 #include "cli/i18n.hpp"
@@ -178,9 +179,16 @@ GoalCommandOutcome FormatGoalStatus(const lubancode::runtime::goal::GoalCoordina
         if (spent.contains("usage")) {
             const nlohmann::json& usage = spent.at("usage");
             if (usage.value("usage_reported", false)) {
-                const std::int64_t total = usage.value("input_tokens", std::int64_t{0}) +
-                                           usage.value("output_tokens", std::int64_t{0});
-                line += " · token " + std::to_string(total) + " reported";
+                const auto total = usage.value("tokens_overflow", false)
+                                       ? std::nullopt
+                                       : api::usage_observation::CheckedAdd(
+                                             usage.value("input_tokens", std::int64_t{0}),
+                                             usage.value("output_tokens", std::int64_t{0}));
+                if (total) {
+                    line += " · token " + std::to_string(*total) + " reported";
+                } else {
+                    line += " · token 未知（溢出）";
+                }
             } else {
                 line += " · token 未报告";
             }
@@ -376,8 +384,15 @@ GoalCommandOutcome FormatGoalV3Status(
             line += "/" + std::to_string(*snapshot.budget.max_iterations) + " 轮上限";
         }
         if (snapshot.usage.usage_reported) {
-            const std::int64_t total = snapshot.usage.input_tokens + snapshot.usage.output_tokens;
-            line += " · token " + std::to_string(total) + " reported";
+            const auto total = snapshot.usage.tokens_overflow
+                                   ? std::nullopt
+                                   : api::usage_observation::CheckedAdd(snapshot.usage.input_tokens,
+                                                                        snapshot.usage.output_tokens);
+            if (total) {
+                line += " · token " + std::to_string(*total) + " reported";
+            } else {
+                line += " · token 未知（溢出）";
+            }
         } else {
             line += " · token 未报告";
         }

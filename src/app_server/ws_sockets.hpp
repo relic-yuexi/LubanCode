@@ -26,7 +26,7 @@ public:
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
 
-    bool valid() const { return handle_ != kInvalidHandle; }
+    bool valid() const { return handle_.load(std::memory_order_acquire) != kInvalidHandle; }
     void Close();
 
     // 阻塞读一段(最多 capacity 字节)。返回真读到的字节数;0 = 对端有序
@@ -64,7 +64,7 @@ private:
     friend class Listener;
     friend Socket ConnectTcp(const std::string& host, int port, std::string& error);
     explicit Socket(std::int64_t handle) : handle_(handle) {}
-    std::int64_t handle_ = kInvalidHandle;
+    std::atomic<std::int64_t> handle_{kInvalidHandle};
 };
 
 // 监听器:bind + listen + 带超时的 accept。
