@@ -49,9 +49,9 @@ LubanCode 把模型接到本地工具上。模型判断下一步，程序负责�
 你的任务 -> 项目指令 -> 模型 -> 工具/子代理/Workflow -> 验证 -> 会话与轨迹
 ```
 
-日常可拿它修 bug、补测试、审 diff。要接自己的前端，可用 app-server；要编排固定流程，可用强类型 Workflow；要研究 Agent 运行过程，可导出轨迹，也可给自建模型做兼容诊断。
+日常可拿它修 bug、补测试、审 diff。要接自己的前端，可用 app-server；要多项目多会话同屏办公，可用 `lubancode assistant`（含 `--studio` 模式与 [`apps/desktop/`](apps/desktop/README.md) 的 Tauri v2 跨平台桌面壳）；要跨机调度或托管长实验，可用 `lubancode control` / `lubancode node` 与 `luban-runner`；要嵌入自有宿主，可用 `LubanCore` C++23 SDK（`include/lubancore/`）；要编排固定流程，可用强类型 Workflow；要研究 Agent 运行过程，可导出轨迹，也可给自建模型做兼容诊断。
 
-想从 QQ、飞书等聊天平台交代任务，统一走 Gateway。当前已有 `lubancode gateway run/status/stop` 与自动任务入口，QQ、飞书适配器尚未接通。[渠道 README](docs/architecture/channels/README.md#启动与多渠道) 写明启动命令、配置归属和后续扩展方式；平台接线完成后，同一 Gateway 可管理多个渠道账号。
+想从聊天平台交代任务，统一走 Gateway。当前已提供 `lubancode gateway`（持久任务、周期调度、主动心跳与服务托管）以及基于 `lubancode im` / `channel setup qqbot` 接通的 [QQ 助理](docs/features/qq-assistant.md)；其余平台可按 [渠道 README](docs/architecture/channels/README.md#启动与多渠道) 扩展，同一 Gateway 可管理多个渠道账号。
 
 ## 轻在哪儿
 
@@ -115,6 +115,8 @@ Claude Code 与 Codex CLI 各有完整产品生态。Pi 用 TypeScript 写扩展
 | **上下文与存档** | v3 会话账同存消息与运行事件，usage 记用量，artifact 收大块内容；支持压缩、恢复与 Markdown 导出。 |
 | **界面语言** | 跟随系统；内置简体中文与英文；`/language` 即时切换；外部 JSON 语言包可添新语言。 |
 | **扩展与定制** | Skills、Workflow、MCP、LSP、Lua、进程插件、C ABI 插件、hooks、主题与 SOUL。 |
+| **多项目 Studio 与常驻助理** | `lubancode assistant` 本地 Web 助理、`--studio` 多工作区分屏工作台与 Tauri v2 桌面壳（`apps/desktop/`），支持 `/ws?multiplex=1` 多窗口复用、全局审批收件箱与会话级 `cwd` 工具隔离。 |
+| **远端节点与可嵌入 SDK** | `lubancode control` / `lubancode node` 分布式执行（主动登记、默认 preview / 双门显式 full 结果同步、`luban-runner` 长实验托管）与可嵌入 `LubanCore` C++23 SDK（`include/lubancore/`、`luban-worker`）。 |
 
 ## 安装
 
@@ -209,7 +211,13 @@ lubancode --continue
 
 # 管道模式
 git diff --cached | lubancode "替我审一遍这份改动"
+
+# 常驻本地 Web 助理与多项目 Studio 工作台
+lubancode assistant
+lubancode assistant --studio
 ```
+
+`--studio` 会托管预先构建好的 `apps/desktop/dist`；构建与启动 Tauri v2 跨平台桌面壳见 [`apps/desktop/README.md`](apps/desktop/README.md)。
 
 若你管着多家模型服务，直接敲 `/provider add`。68 家预设会自动进搜索页；键入厂家名，选中，再填 Key。地址、协议、默认模型和推理参数由目录带上。全手填仍留在最后一项。手写配置也照旧可用：
 
@@ -297,6 +305,10 @@ LubanCode 留了四扇门：
 | [终端交互](docs/features/terminal/README.md) | 工作动画、消息队列、`ask_user`、确认与编辑匹配。 |
 | [项目指令](docs/features/project-instructions/README.md) | `/init`、`AGENTS.md` 层级、覆盖与大小边界。 |
 | [提示词模块](src/prompts/README.md) | 内置 prompt 如何拆分、嵌入与覆盖。 |
+| [常驻助理与 Studio](docs/features/assistant-web/README.md) | 本地 Web 助理、`--studio` 工作台、多路复用 WS、审批与远端 RPC 面。 |
+| [多项目 Studio 与 Tauri v2 架构](docs/architecture/multi-project-studio-tauri.md) | React 19 双模前端、Tauri v2 跨平台原生壳与多工作区并发底座。 |
+| [远端 Agent 与节点部署](docs/architecture/remote-agent-deployment.md) | Control/Node 拓扑、主动登记、preview/full 同步与 `luban-runner` 托管。 |
+| [LubanCore C++ SDK](docs/development/lubancore-sdk.md) | 可嵌入 C++23 SDK 边界、`luban-worker` 与宿主集成合同。 |
 
 ## CI 与发布
 

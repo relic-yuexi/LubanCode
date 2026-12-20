@@ -13,9 +13,16 @@ lubancode [options]
 lubancode "问题"
 lubancode --output <path> "问题"
 command | lubancode "补充要求"
-lubancode app-server
+lubancode app-server [--app-server-ws <port|host:port>] [--app-server-ws-token <token>] [--app-server-profile <path>]
+lubancode assistant [--no-open] [--port <N>] [--profile <name>] [--studio]
+lubancode kanban [--no-open] [--output <path>]
+lubancode im [--select] [平台] [--account <账号>] [--profile <名>]
+lubancode channel <setup|status|pairing> ...
+lubancode hook <init|validate|test> ...
+lubancode control <serve|token-create|nodes|status> --config <path>
+lubancode node <serve|status> --config <path> [--project <id>=<abs_path>]... [--runner-state-root <dir> --runner-id <id>] [--sandbox host|boxed|nvx]
 lubancode trajectory <verb> <session-id|workspace-key>
-lubancode gateway <run|status|stop> [options]
+lubancode gateway <run|status|stop|job|install|uninstall|start|restart|doctor|logs> [options]
 lubancode update [--check|--dry-run|--rollback] [--prerelease] [--from <发行包>]
 lubancode archive <id|标题>
 lubancode unarchive <id>
@@ -28,9 +35,14 @@ lubancode delete <id|标题> [--force]
 | 一个普通参数 | 作为单发问题；模型仍可调用适用工具。 |
 | 单发加 `--output <path>` | 回合收口后，把这一场派生为 Harness JSONL 写到指定路径；只认带任务正文的单发形态。 |
 | stdin 有管道数据 | 管道正文与命令行问题一同交给模型；输出降为 plain。 |
-| `app-server` | 无界面后台协议模式：stdin/stdout 上逐行 JSON-RPC，不碰终端、不画界面（见 [app-server 协议](../features/app-server/README.md)）。SSH 远程项目经 `ssh <host> lubancode app-server` 拉起。 |
+| `app-server` | 无界面后台协议模式：默认 stdio 上逐行 JSON-RPC，可用 `--app-server-ws` 切换回环/受控 WS（见 [app-server 协议](../features/app-server/README.md)）。SSH 远程项目经 `ssh <host> lubancode app-server` 拉起。 |
+| `assistant` | 常驻本地 Web 助理（仅绑 `127.0.0.1`）；加 `--studio` 托管多项目多会话 Studio 前端（见 [常驻助理与 Studio](../features/assistant-web/README.md)）。 |
+| `kanban` | 扫描全量 workspace 会话索引并生成自包含 HTML 看板（`--no-open` 只打印路径，`--output` 指定落点）。 |
+| `im` / `channel` | 统一 IM 启动与渠道配置入口（`channel setup/status/pairing`）；已接通 [QQ 助理](../features/qq-assistant.md)。 |
+| `hook` | Lua hook 中间件脚手架、静态校验与 fake fixtures 试跑（`init` / `validate` / `test`，见 [Lua Hooks](../features/hooks/README.md)）。 |
+| `control` / `node` | 分布式控制端与远端执行节点入口（见 [远端 Agent 部署](../architecture/remote-agent-deployment.md)）；`node serve` 接入真实 `NodeAgentTurnExecutor` 与可选 `luban-runner` 托管。 |
 | `trajectory` | 验证、回放、用量、清理与导出本地 Trajectory；不发模型请求。 |
-| `gateway` | 前台运行、查询或停止 Gateway 骨架；当前只落 `run/status/stop`，后续运维面不冒充已成。 |
+| `gateway` | 常驻 Gateway 入口：前后台运行与探测（`run/status/stop`）、持久与周期任务管理（`job add/run-now/list/read/update/pause/resume/cancel/import-loop`）及服务托管/体检（`install/uninstall/start/restart/doctor/logs`），见 [Gateway 合同](../architecture/gateway/README.md)。 |
 | `update` | 一键整包更新（见下节）：查版、下载校验、技能保护预检、指针切换、健康检查，全程事务可回滚。 |
 | `archive` / `unarchive` / `delete` | 会话管理子命令，打完结果就退（见下）。 |
 | EOF | 交互模式退出；空行只重新显示提示符。 |
@@ -65,6 +77,13 @@ lubancode delete <id|标题> [--force]
 | `--output <path>` | 单发模式结束后导出 Harness v1 JSONL；交互模式、app-server 与别的子命令带上会拒绝。常与脚本中的 `--yes` 合用。 |
 | `--time-budget <秒>` | 单发整场墙钟预算（正整数秒；也可设环境变量 `LUBANCODE_TIME_BUDGET_SECS`，选项优先）。有预算时提示里报总时长，剩余不足 25% 或 120 秒各提醒一回，`run_command` 单次超时封顶到"剩余减 30 秒"（最少 5 秒），剩 20 秒即不再发请求、照常收口导出。只认带任务正文的单发形态。 |
 | `--config` | 打印最终配置、字段来源、权限摘要和模型目录命中情况；密钥打码。 |
+| `--mode <plan\|default>` | 起手协作模式；非法值直接报错，不静默回退 `default`。 |
+| `--package-dir <path>` | 开发调试用 Package 根目录（可重复，优先级最高），当前仅喂给 `/package` 只读面。 |
+| `--harness-profile <minimal\|standard\|full>` | 评测用分层 Harness 档位；非法档名直接报错。 |
+| `--harness-features <+feat,-feat>` | 逗号分隔消融开关（如 `+memory,-web`）；未知特性名或矛盾依赖直接报错。 |
+| `--harness-tools <list>` | 精细工具增删（`+search,-write_file`）或精确白名单。 |
+| `--hermetic` / `--no-hermetic` | 切换是否隔离个人 `~/.lubancode` 下的 prompt、soul 与扩展。 |
+| `--print-harness` | 以 JSON 打印解析后的 Harness 规格与 SHA-256 摘要后退出。 |
 | `--system-prompt <file>` | 用 UTF-8 `.md/.txt` 替换人格段；运行所需环境与工具规则仍会追加。 |
 | `--reset-system-prompt` | 把 `~/.lubancode/system_prompt.md` 还原成内置版，旧文件留作 `.bak`。 |
 

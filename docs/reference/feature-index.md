@@ -16,9 +16,13 @@
 | 单发 + Harness 输出 | `lubancode --output run.jsonl "问题"` | 同单发；收口后投影 Harness JSONL | Trajectory 运行账 + 指定输出 | 评测、回归与外接 Harness |
 | 管道输入 | `git diff | lubancode "审查"` | plain 输出；不能现场提问 | 不落交互会话 | 串接 shell 工作流 |
 | 无界面后台 | `lubancode app-server` | 双向 JSON-RPC：审批与提问走反向请求 | 有 | 富客户端与 SSH 远程项目 |
-| 诊断模式 | `--config`、`--help`、`--version`、`--check-update` | 不请求模型 | 无 | 排错、版本检查与自动化探测 |
+| 常驻 Web 助理 / 多项目 Studio | `lubancode assistant [--studio]`（及 `apps/desktop/` Tauri v2 壳） | 浏览器或原生桌面壳、`/ws?multiplex=1` 多窗口、工作区分屏与审批收件箱 | 有 | 本地常驻助理、多项目多会话并看 |
+| 分布式控制端 / 执行节点 | `lubancode control` / `lubancode node` | Control 协调与主动登记、Node 真实 Agent 执行、preview/显式 full 与 `luban-runner` 托管 | 执行端本地完整留账 | 跨机项目协作与长实验托管 |
+| 会话看板 | `lubancode kanban` | 只读生成自包含 HTML 看板（按状态分列、按项目分组） | 只读现有索引 | 全局巡览历史会话 |
+| IM 助理入口 | `lubancode im` / `channel setup qqbot` | 单账号配置向导与聊天接入（已接通 QQ，见 [QQ 助理](../features/qq-assistant.md)） | 经 Gateway 落账 | 移动聊天端交代任务与收结果 |
+| 诊断模式 | `--config`、`--help`、`--version`、`--check-update`、`--print-harness` | 不请求模型 | 无 | 排错、版本检查、Harness 消融规格核对 |
 
-Gateway 另有 `lubancode gateway run|status|stop` 前台骨架。它尚未交齐系统服务、持久调度、可靠投递与真渠道，不能把当前 G1 说成完整常驻 Agent；现状与批次见 [Gateway 合同](../architecture/gateway/README.md)。
+Gateway 已提供 `lubancode gateway run|status|stop`、持久/周期任务（`job` 子族）、静默心跳（`HEARTBEAT.md` + 零 Token 探针）及服务托管/体检入口（`install/uninstall/start/restart/doctor/logs`），并已在 QQ 渠道落地 [QQ 助理](../features/qq-assistant.md)；完整边界与真机未验项见 [Gateway 合同](../architecture/gateway/README.md)。另已提供可嵌入 `LubanCore` C++23 SDK（`include/lubancore/`、[开发说明](../development/lubancore-sdk.md)）与 `luban-worker` / `luban-runner`。
 
 ## 模型与协议
 

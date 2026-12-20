@@ -2,7 +2,7 @@
 
 [架构首页](README.md) · [开工讨论单](../../todos/分布式D0开工讨论与分支拆分.todo) · [协作与远端验收](../development/cluster-collaboration.md)
 
-状态：2026-10-02 设计草案。用户场景和 Node 许可加 Session 显式 full 已确认。SDK 持久查询与投影已由 [#257](https://github.com/relic-yuexi/LubanCode/pull/257) 合入功能分支，Worker [#245](https://github.com/relic-yuexi/LubanCode/pull/245) 已验三平台各 18 场进程，仍留 Draft。网络 Control/Node、主动登记和网页尚未交付；下文部署命令、TOML 与网络消息仍是拟议合同。本轮未在本地编译。
+状态：已合入主干核心链路（PR #234 / PR #407）。`LubanCore` SDK、`luban-worker`、`luban-runner`、`lubancode control` / `lubancode node`、真实 `NodeAgentTurnExecutor`、助理内嵌 Control HTTP 与 `remote/*` 方法面、默认 `preview` + 双门显式 `full` 结果同步，以及 Web / Studio 多工作区前端均已落地（详账见文末 §11 与 [SDK 状态](../development/sdk-stage-status.md)）。原生 mTLS/TLS 服务端、自动跨机迁移、中央 DB Session Store 与池化仍属后续阶段；GPU 占用/显存分配明确不纳入本系统。
 
 ## 1. 已确认的边界
 
@@ -226,7 +226,7 @@ GPU 管理明确不属于本工程：不抢卡、不分卡、不维护显存配�
 
 ## 10. 当前代码能复用什么
 
-核查基线：集成分支 `457e9cf5`，代码继承 `main` 的 `893e2b1a`。以下是源码观察，未运行本地测试。
+核查基线：以下条目记录 2026-10-02 设计调研期（集成分支 `457e9cf5`，继承 `main` `893e2b1a`）的初始代码盘点，**不代表当前主干状态**；PR #234 与 PR #407 合入后的已落地能力（含 `BuildSessionCwdToolRegistry` 会话级工具隔离、真实 `NodeAgentTurnExecutor`、内嵌 Control HTTP 与 `remote/*`、Studio 前端）见下方 §11 末段。
 
 - `SessionService::SubmitInput` 已有持久受理、同键去重与异载荷冲突；继续复用，不另造“看 user 行判断是否执行”。
 - AppServer 的 WS `Detached` 已有断线继续回合的分支；`Shutdown` 与 stdio EOF 仍会收口。Node 的网络重连不能析构 Worker 或关闭它的 stdin。

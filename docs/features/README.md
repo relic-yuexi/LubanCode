@@ -20,6 +20,8 @@
 | [PTC](tools/ptc.md) | 程序化工具调用、runner、预算与回落 |
 | [Workflow](workflows/README.md) | 安装、运行、恢复与工作流设计原语 |
 | [自进化闭环](evolution/README.md) | Package 候选、评测、批准、晋升与回滚的闭环契约 |
+| [常驻助理与多项目 Studio](assistant-web/README.md) | 本地 Web 助理、`--studio` 多工作区分屏工作台、Tauri v2 桌面壳、周期任务与远端节点对话 |
+| [QQ 助理](qq-assistant.md) | `lubancode im` / `channel setup qqbot` 配置向导、配对、逻辑会话、权限档位与文件回传 |
 
 项目记忆横跨用户行为与内部数据流。使用命令见
 [会话与上下文](sessions/README.md)，完整设计见
