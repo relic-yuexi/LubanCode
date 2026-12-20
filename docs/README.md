@@ -19,7 +19,9 @@
 | 第一次安装并跑完一场任务 | [三分钟上手](getting-started/quickstart.md) | [排错手册](getting-started/troubleshooting.md) |
 | 看选型、C++ 取舍与同类差异 | [为什么是 LubanCode](getting-started/why-lubancode.md) | [功能总账](reference/feature-index.md) |
 | 看现有功能 | [功能目录](features/README.md) | [功能总账](reference/feature-index.md) |
-| 查 QQ、飞书等渠道如何启动与扩展（接线待完成） | [渠道启动与多渠道](architecture/channels/README.md#启动与多渠道) | [Gateway 合同](architecture/gateway/README.md) |
+| 使用本地 Web 助理、多项目 Studio 或 Tauri 桌面壳 | [常驻助理 Web 主界面](features/assistant-web/README.md) | [多项目 Studio 与 Tauri v2 架构](architecture/multi-project-studio-tauri.md) |
+| 部署远端执行节点、独立实验 Runner 或嵌入 C++ SDK | [远端 Agent 与节点部署](architecture/remote-agent-deployment.md) | [LubanCore C++ SDK](development/lubancore-sdk.md) · [实验 Runner](development/experiment-runner.md) |
+| 查 QQ 及其他渠道如何启动与扩展（QQ 已接通，其余按合同扩展） | [QQ 助理](features/qq-assistant.md) · [渠道启动与多渠道](architecture/channels/README.md#启动与多渠道) | [Gateway 合同](architecture/gateway/README.md) |
 | 查命令、字段、工具参数 | [参考手册](reference/README.md) | [安全模型](development/security.md) |
 | 恢复、压缩或管理上下文 | [会话](features/sessions/README.md) | [压缩机制](features/context/compaction.md) |
 | 接 Provider、Skill、Hook、MCP、LSP 或插件 | [扩展指南](features/extensions/README.md) | [配置手册](reference/configuration.md) |

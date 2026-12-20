@@ -49,7 +49,7 @@ Start `lubancode` inside a repository and describe a task. It loads project inst
 task -> project instructions -> model -> tools/agents/workflows -> verification -> session + trajectory
 ```
 
-Use it for bugs, tests, and diff review. Go deeper and it can run typed workflows, serve a headless app-server, capture agent trajectories, and diagnose local model compatibility. It is both a coding CLI and an Agent Harness you can inspect, extend, and study.
+Use it for bugs, tests, and diff review. Go deeper and it can run typed workflows, serve a headless app-server, launch `lubancode assistant` (with `--studio` and the cross-platform Tauri v2 desktop shell in [`apps/desktop/`](apps/desktop/README.md)), coordinate distributed remote execution (`lubancode control` / `lubancode node` + `luban-runner` long-lived experiment hosting), embed the `LubanCore` C++23 SDK (`include/lubancore/`), capture agent trajectories, and diagnose local model compatibility. It is both a coding CLI and an Agent Harness you can inspect, extend, and study.
 
 ## What lightweight means here
 
@@ -114,6 +114,8 @@ Comparison scope: 2026-09-04, based on the [Claude Code overview](https://code.c
 | **Context and sessions** | The v3 session journal stores messages and runtime events together, usage records token counts, and artifacts hold large content; compaction, resume, and Markdown export. |
 | **Interface languages** | System-language detection, built-in Simplified Chinese and English, live `/language` switching, and external JSON language packs. |
 | **Extensibility** | Skills, workflows, MCP, LSP, Lua, process plugins, C ABI plugins, hooks, themes, and SOUL. |
+| **Studio & web assistant** | `lubancode assistant` local web console, `--studio` multi-project split-pane workbench, and Tauri v2 native desktop shell (`apps/desktop/`) with `/ws?multiplex=1` multi-window sync, global approval inbox, and per-session `cwd` tool isolation. |
+| **Remote nodes & C++ SDK** | `lubancode control` / `lubancode node` distributed execution (outbound enrollment, preview-first / explicit-full result sync, `luban-runner` experiment hosting) and the embeddable `LubanCore` C++23 SDK (`include/lubancore/`, `luban-worker`). |
 
 ## Installation
 
@@ -208,7 +210,13 @@ lubancode --continue
 
 # Pipe input into a task
 git diff --cached | lubancode "Review this change"
+
+# Local web assistant and multi-project Studio workbench
+lubancode assistant
+lubancode assistant --studio
 ```
+
+`--studio` serves the prebuilt frontend in `apps/desktop/dist`; see [`apps/desktop/README.md`](apps/desktop/README.md) to build and run the cross-platform Tauri v2 desktop shell.
 
 For multiple endpoints, run `/provider add`. The 68 presets open in a searchable picker. Type a provider name, select it, and enter the key; the catalog supplies the URL, wire, default model, limits, and provider options. The final item keeps the fully custom wizard. Hand-written configuration remains supported:
 
@@ -295,6 +303,10 @@ See the [extension guide](docs/features/extensions/README.md) for layouts, examp
 | [Terminal UX](docs/features/terminal/README.md) | Work animation, queued input, `ask_user`, approvals and edit matching. Chinese. |
 | [Project instructions](docs/features/project-instructions/README.md) | `/init`, `AGENTS.md` layering, overrides and size limits. Chinese. |
 | [Prompt modules](src/prompts/README.md) | How built-in prompts are split, embedded, seeded and overridden. Chinese. |
+| [Assistant Web & Studio](docs/features/assistant-web/README.md) | Local web assistant, `--studio` workbench, multiplexing WS, approvals and remote RPCs. Chinese. |
+| [Multi-Project Studio & Tauri v2](docs/architecture/multi-project-studio-tauri.md) | Dual-mode React 19 frontend, Tauri v2 native shell and multi-workspace concurrency. Chinese. |
+| [Remote Agent Deployment](docs/architecture/remote-agent-deployment.md) | Control/Node topology, outbound enrollment, preview/full sync and `luban-runner` hosting. Chinese. |
+| [LubanCore C++ SDK](docs/development/lubancore-sdk.md) | Embeddable C++23 SDK boundary, `luban-worker`, and build/integration contracts. Chinese. |
 
 ## CI and releases
 

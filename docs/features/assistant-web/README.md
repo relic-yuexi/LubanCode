@@ -16,8 +16,10 @@ GatewayAutomationPump 进程内直驱)。本页冻结 W0 合同(断线合同、�
 lubancode assistant                     # 系统分配端口,监听就绪才开浏览器
 lubancode assistant --no-open           # 只打印 URL(可复制)
 lubancode assistant --port 8765 --profile default
+lubancode assistant --studio            # 启用 Studio 多工作区分屏工作台前端
 ```
 
+- `--studio`（或环境变量 `LUBANCODE_ASSISTANT_STUDIO=1`）会切换到 Studio 前端资源清单；产物目录按 `LUBANCODE_ASSISTANT_STUDIO_WEB` → `<exe_dir>/../apps/desktop/dist` → `<cwd>/apps/desktop/dist` 顺序查找。Tauri v2 原生桌面壳构建与多端说明见 [`apps/desktop/README.md`](../../../apps/desktop/README.md) 与[多项目 Studio 架构](../../architecture/multi-project-studio-tauri.md)。
 - 只绑 `127.0.0.1`;非回环绑定在启动门拒绝(远程访问是后续批次的设计,
   不靠改 host 参数无声开启)。
 - 不指定端口由系统分配;指定端口被占准确报错(点名端口、说明不偷换),
@@ -60,6 +62,7 @@ lubancode assistant --port 8765 --profile default
 
 聊天线与调度线不共享输入入口:页面输入只经 WS 协议,定时输入只经
 AutomationStore。两线复用同一 SessionService 执行事实与 workspaces 账。
+本机助理聊天会话通过 `BuildSessionCwdToolRegistry` 按会话 `cwd` 独立隔离本地工具（独立 `lubancode app-server` 的默认零工具行为不变）；远端节点会话则经 `AssistantRemoteFacade` 路由到对应 `nodeId`（详见[远端 Agent 部署](../../architecture/remote-agent-deployment.md)）。
 
 **装配缝定案(W2,2026-09-15)**:共用启动服务已由 #82 提取为
 `app/gateway_launch`(GatewayLaunchPlan/RunGatewayWithPlan,gateway run
@@ -112,6 +115,13 @@ AutomationStore。两线复用同一 SessionService 执行事实与 workspaces �
 | `channel/status` | 单账号细图(W3):四态 + 连接明细行 + 脱敏快照 | 四态 = #90 `BuildChannelFourState`(配置/在线/配对/模型);在线裁决 = #81 快照合同(connected 且进程活且新鲜) |
 | `channel/pairing/respond` | 配对批准/拒绝转发(W3):{channelId, accountId, token, action: approve\|reject} | **同一控制面**:锁探测门(#90 JudgePairingGate)→ `GatewayPairingCommand` 命令文件 → 等回执,与 CLI `channel pairing approve\|reject` 同一条路,不另开第二份批准口;无持锁 gateway 明拒不冒充批准 |
 | `gateway/service/status` | 系统托管只读投影(W4 接 V4):install.json(installed/版本/exe)+ gateway 实例活态(锁探活) | **零副作用**(不跑外部命令);安装/卸载执行走 CLI `lubancode gateway service install/uninstall`,注册对账走 `gateway doctor`,页面不代跑 |
+| `workspace/list` · `workspace/add` · `workspace/remove` · `workspace/inspect` | Studio 多项目工作区管理：合并 `studio_workspaces.json` 与 `ScanRooms`、读取 Git 状态并广播 `workspace/updated` | 无 shell `git -C` 探针，非仓库/失败时 `gitOk:false` |
+| `thread/active` | 返回各工作区活跃回合与悬停审批/提问快照，供 Studio 多窗口断线重连对账 | 只读聚合快照 |
+| `permission/respond` | 跨窗口答复悬停审批/提问并广播 `permission/resolved` | 与单窗口交互同走 `InteractionLedger` |
+| `node/list` · `node/enroll_token` · `node/register` · `node/heartbeat` | 内嵌 Control 面（`LUBANCODE_ASSISTANT_CONTROL_LISTEN`）节点登记、限时令牌与心跳状态 | `/api/v1/remote/hello` 支持登记令牌到内存 HMAC 秘钥的零配置绑定 |
+| `remote/session/open` · `remote/session/list` · `remote/turn/start` · `remote/turn/interrupt` · `remote/stream/read` · `remote/approval/list` · `remote/approval/respond` | 远端节点会话开张、回合驱动/中断、增量流读取（含去重/`historyGap`）与按工具类最小材料审批 | 经 `AssistantRemoteFacade` 路由到指定 `nodeId` |
+| `experiment/list` · `experiment/start` · `experiment/get` · `experiment/cancel` · `experiment/logs` | 远端节点独立 `luban-runner` 实验查询、启动、停止与日志查看 | 实验跨 Agent/Worker 重启存活 |
+| `result/read_full` · `approval/extract_material` | 默认 `preview` 之外的双门显式 `full` 工具结果读取（需 Node 许可 + Session 显式启用）与最小审批材料摘取 | 未获 Node 许可或越界一律明拒 |
 
 独立 `app-server` 的方法面与能力表不带这些名字(capabilities.methods
 按模式区分)。
@@ -151,7 +161,7 @@ AutomationStore。两线复用同一 SessionService 执行事实与 workspaces �
   rebinding);Origin 若在场必须同源(防跨站)。`/healthz` 除外(只回
   身份:service/bootId/profile/version/pid,零秘密)。
 - **静态资源**:随包固定 manifest 白名单(`/`、`/index.html`、
-  `/assistant.css`、`/assistant_core.js`、`/assistant_app.js`);表外一
+  `/assistant.css`、`/assistant_core.js`、`/assistant_app.js`;启用 `--studio` 时切换为 `StudioWebManifest()` 白名单:`/`、`/index.html`、`/studio.css`、`/studio_app.js`,单枚资源上限放宽至 8MB);表外一
   律 404(白名单即墙:穿越/编码绕过/目录列表无从谈起)。资源缺失启动
   明错拒启,不起空壳服务。应答带 CSP(本地受控资源、显式列 ws:// 回环)、
   `X-Content-Type-Options: nosniff`、`Cache-Control: no-store`。
@@ -164,14 +174,14 @@ AutomationStore。两线复用同一 SessionService 执行事实与 workspaces �
   artifact 仍回 401,不开放聊天、任务或用户文件。
 - **控制口**:`POST /control/open` 吃锁文件里的 control_secret(同用户
   本地进程才读得到锁文件),回新 bootstrap URL——凭据不进 URL 查询串。
-- **有界**:头部 16KB、POST body 8KB、单枚资源 4MB、单枚 artifact 64MB
+- **有界**:头部 16KB、POST body 8KB、单枚资源 4MB（`--studio` 模式 8MB）、单枚 artifact 64MB
   (与 WS 承载同尺)。
 - **WS 升级**:过同源门 + 会话 cookie 门才应 101;Session 复用
   WsTransport(帧编解码/自动应 ping/close 收线一套账)。
-- **单活跃控制连接 + 显式接管**(§六):第二条控制连接收
+- **单活跃控制连接 + 显式接管 + 多窗口复用**(§六):第二条裸 `/ws` 控制连接收
   `assistant/connection/occupied` 通报后即收线(页面显示"被占用,可接
   管");`/ws?takeover=1` 显式接管——只换控制连接(旧连接被关),不停
-  后台任务(Detached 合同)。
+  后台任务(Detached 合同);Studio 与 Tauri 桌面壳使用 `/ws?multiplex=1` 并发连接，支持多窗口不互踢并广播 `workspace/updated` 与 `permission/resolved` 等事件。
 
 ## 六、页面(web/assistant,随包)
 
