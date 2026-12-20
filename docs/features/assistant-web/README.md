@@ -19,7 +19,7 @@ lubancode assistant --port 8765 --profile default
 lubancode assistant --studio            # 启用 Studio 多工作区分屏工作台前端
 ```
 
-- `--studio`（或环境变量 `LUBANCODE_ASSISTANT_STUDIO=1`）会切换到 Studio 前端资源清单；产物目录按 `LUBANCODE_ASSISTANT_STUDIO_WEB` → `<exe_dir>/../apps/desktop/dist` → `<cwd>/apps/desktop/dist` 顺序查找。Tauri v2 原生桌面壳构建与多端说明见 [`apps/desktop/README.md`](../../../apps/desktop/README.md) 与[多项目 Studio 架构](../../architecture/multi-project-studio-tauri.md)。
+- `--studio`（或环境变量 `LUBANCODE_ASSISTANT_STUDIO=1`）会切换到 Studio 前端资源清单；产物目录按 `LUBANCODE_ASSISTANT_STUDIO_WEB` → `<exe_dir>/web/studio`（发行包）→ `<exe_dir>/../apps/desktop/dist`（开发构建树）→ `<cwd>/apps/desktop/dist` 顺序查找。Tauri v2 原生桌面壳构建与多端说明见 [`apps/desktop/README.md`](../../../apps/desktop/README.md) 与[多项目 Studio 架构](../../architecture/multi-project-studio-tauri.md)。
 - 只绑 `127.0.0.1`;非回环绑定在启动门拒绝(远程访问是后续批次的设计,
   不靠改 host 参数无声开启)。
 - 不指定端口由系统分配;指定端口被占准确报错(点名端口、说明不偷换),

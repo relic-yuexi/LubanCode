@@ -1,0 +1,248 @@
+# Studio (LubanDesk / apps/desktop) CI 与独立发版流水线。
+# 与内核 lubancode (v*) 分流：
+#   - PR / push main 且触及 apps/desktop/** 或本文件时，秒级跑前端类型/单测/构建 + Tauri Rust 检查；
+#   - 推送 studio-v* tag（或手动 workflow_dispatch）时，打包 Windows / macOS / Linux 薄壳安装包
+#     以及 Android debug APK（Tauri v2 Mobile，与桌面壳共享同一套 React 前端与 Rust crate）。
+name: studio
+
+on:
+  push:
+    branches: [main]
+    tags: ["studio-v*"]
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/studio.yml"
+  pull_request:
+    paths:
+      - "apps/desktop/**"
+      - ".github/workflows/studio.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: studio-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  frontend:
+    name: studio-frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --dir apps/desktop typecheck
+
+      - name: Unit tests
+        run: pnpm --dir apps/desktop test
+
+      - name: Build Studio dist
+        run: pnpm --dir apps/desktop build
+
+      - name: Verify Studio dist manifest files
+        run: |
+          set -eu
+          for asset in index.html studio.css studio_app.js; do
+            test -s "apps/desktop/dist/$asset" || { echo "缺 apps/desktop/dist/$asset" >&2; exit 1; }
+          done
+
+      - name: Upload Studio frontend dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-frontend-dist
+          path: apps/desktop/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  rust-check:
+    name: studio-tauri-check (linux)
+    needs: frontend
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux Tauri system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-frontend-dist
+          path: apps/desktop/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+
+      - name: Cargo check (default)
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Cargo check (custom-protocol)
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol
+
+  desktop-release:
+    name: studio-desktop (${{ matrix.name }})
+    needs: [frontend, rust-check]
+    if: startsWith(github.ref, 'refs/tags/studio-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest, bundles: nsis }
+          - { name: macos-arm64, os: macos-latest, bundles: dmg }
+          - { name: macos-x64, os: macos-15-intel, bundles: dmg }
+          - { name: linux-x64, os: ubuntu-24.04, bundles: deb,appimage }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux Tauri system deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            file
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-frontend-dist
+          path: apps/desktop/dist
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Build Tauri v2 Studio bundle
+        shell: bash
+        run: |
+          set -eu
+          cd apps/desktop
+          npx --yes @tauri-apps/cli@2 build --bundles "${{ matrix.bundles }}"
+
+      - name: Collect installers and SHA-256
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p studio-artifacts
+          find apps/desktop/src-tauri/target/release/bundle \
+            -type f \( -name '*-setup.exe' -o -name '*.dmg' -o -name '*.deb' -o -name '*.AppImage' \) \
+            -exec cp {} studio-artifacts/ \;
+          ls -lh studio-artifacts/
+          test -n "$(ls -A studio-artifacts)" || { echo "未生成任何 Studio 安装包" >&2; exit 1; }
+          (cd studio-artifacts && sha256sum * > "studio-${{ matrix.name }}.sha256")
+
+      - name: Upload Studio desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lubandesk-${{ matrix.name }}
+          path: studio-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach to GitHub Release (studio-v tags only)
+        if: startsWith(github.ref, 'refs/tags/studio-v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: studio-artifacts/*
+
+  android-apk:
+    name: studio-android-debug-apk (ubuntu)
+    needs: [frontend, rust-check]
+    if: startsWith(github.ref, 'refs/tags/studio-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: studio-frontend-dist
+          path: apps/desktop/dist
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;27.2.12479018"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri -> target"
+
+      - name: Initialize and build Android debug APK
+        shell: bash
+        run: |
+          set -eu
+          cd apps/desktop
+          if [ ! -d src-tauri/gen/android ]; then
+            npx --yes @tauri-apps/cli@2 android init --ci
+          fi
+          npx --yes @tauri-apps/cli@2 android build --apk --debug --target aarch64
+
+      - name: Collect APK and SHA-256
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p studio-android-artifacts
+          apk="$(find apps/desktop/src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -1)"
+          test -n "$apk" || { echo "未生成 Android APK" >&2; exit 1; }
+          cp "$apk" studio-android-artifacts/lubandesk-android-arm64-debug.apk
+          (cd studio-android-artifacts && sha256sum lubandesk-android-arm64-debug.apk > studio-android-arm64.sha256)
+          ls -lh studio-android-artifacts/
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lubandesk-android-arm64-debug-apk
+          path: studio-android-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach to GitHub Release (studio-v tags only)
+        if: startsWith(github.ref, 'refs/tags/studio-v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: studio-android-artifacts/*
