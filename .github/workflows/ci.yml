@@ -314,6 +314,7 @@ jobs:
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.workflow_threads == 'true'
     name: workflow-tsan (macos-clang)
     runs-on: macos-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
 
@@ -346,20 +347,22 @@ jobs:
       - name: Configure (TSan, workflows domain only)
         shell: bash
         run: |
-          set -x
-          COMMON_FLAGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLUBANCODE_USE_CODELOAD=OFF -DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec -DCMAKE_CXX_FLAGS=-fsanitize=thread -DCMAKE_C_FLAGS=-fsanitize=thread"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && cmake -B build -S . $COMMON_FLAGS \
-               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
-            echo "configured with vcpkg"
-          else
-            echo "vcpkg configure failed or unavailable, falling back to FetchContent"
-            rm -rf build/CMakeCache.txt build/CMakeFiles
-            cmake -B build -S . $COMMON_FLAGS
-          fi
+          set -ex
+          cmake -B build -S . \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DLUBANCODE_USE_VCPKG=OFF \
+            -DLUBANCODE_USE_CODELOAD=OFF \
+            -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
+            -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread" \
+            -DCMAKE_C_FLAGS="-fsanitize=thread"
 
       - name: Build tests (TSan)
         shell: bash
-        run: cmake --build build --config Release --target lubancode_tests --parallel
+        run: cmake --build build --config Release --target lubancode_tests --parallel 3
 
       - name: Stop sccache and show stats
         if: always() && env.SCCACHE_BIN != ''
@@ -2026,7 +2029,7 @@ jobs:
 
       - name: Build tests
         shell: bash
-        run: cmake --build build --config Release --target lubancode_tests --parallel
+        run: cmake --build build --config Release --target lubancode_tests --parallel 3
 
       - name: Stop sccache and show stats
         if: always() && env.SCCACHE_BIN != ''
