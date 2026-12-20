@@ -1,0 +1,24 @@
+import type { DaemonStatus, ExternalTarget, TransportEventPayload } from '../types';
+
+export type TransportEventListener = (event: TransportEventPayload) => void;
+
+export interface RemoteConnectOptions {
+  url: string;
+  token?: string;
+  bootstrapUrl?: string;
+}
+
+export interface StudioTransport {
+  readonly kind: 'tauri' | 'web';
+  connect(): Promise<DaemonStatus>;
+  disconnect(): Promise<void>;
+  getStatus(): Promise<DaemonStatus>;
+  rpc<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
+  respondReverse(id: number, result: Record<string, unknown>): Promise<void>;
+  onEvent(listener: TransportEventListener): () => void;
+  connectProfile?(profile?: string): Promise<DaemonStatus>;
+  connectRemote?(opts: RemoteConnectOptions): Promise<DaemonStatus>;
+  pickProjectFolder?(): Promise<string | null>;
+  openInExternal?(target: ExternalTarget, path: string): Promise<void>;
+  openSecondaryWindow?(opts: { workspaceKey?: string; threadId?: string; title?: string }): Promise<void>;
+}

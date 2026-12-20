@@ -35,6 +35,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -59,6 +60,8 @@ struct PendingInteraction {
     // 答复类型:审批走 ApprovalResponse,提问走 QuestionResponse。
     enum class Kind { Approval, Question };
     Kind kind = Kind::Approval;
+    // Exact params payload emitted with permission/request or user/ask.
+    nlohmann::json params_snapshot;
 };
 
 // 前端对反向请求的响应解析结果。
@@ -66,6 +69,10 @@ struct InteractionResolution {
     bool ok = false;          // false = 报文形状不对(错误码见 error_code)
     std::string error_code;   // kStaleRequestId / kErrInvalidParams / 空
     std::string error_message;
+    std::string thread_id;
+    std::string request_id;
+    PendingInteraction::Kind kind = PendingInteraction::Kind::Approval;
+    std::string kind_name;
     runtime::ApprovalResponse approval;
     runtime::QuestionResponse question;
 };
@@ -162,6 +169,9 @@ public:
     bool IsSessionAllowed(const std::string& tool_name) const;
     // 记一笔会话级放行。
     void AllowForSession(const std::string& tool_name);
+
+    // Thread-safe snapshot of all pending emitted params JSON objects.
+    std::vector<nlohmann::json> ListPendingSnapshots() const;
 
     // 挂起条数(诊断与测试)。
     std::size_t pending_count() const;

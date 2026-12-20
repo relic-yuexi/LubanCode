@@ -74,6 +74,7 @@ DOC development/v3-legacy-audit.md
 DOC architecture/tool-calling-flow.md
 DOC architecture/tools/file-commands.md
 DOC architecture/workflow-runtime.md
+DOC architecture/multi-project-studio-tauri.md
 
 # 开发手册
 DOC development/README.md

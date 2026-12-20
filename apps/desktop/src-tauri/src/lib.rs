@@ -1,0 +1,104 @@
+pub mod commands;
+pub mod daemon;
+
+use std::sync::Arc;
+
+use daemon::DaemonManager;
+#[cfg(desktop)]
+use tauri::Manager;
+
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    } else {
+        let _ = commands::open_secondary_window(app.clone(), None, None, None);
+    }
+}
+
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::App) {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let Ok(show_item) = MenuItem::with_id(app, "show", "Show Studio", true, None::<&str>) else {
+        return;
+    };
+    let Ok(new_win_item) =
+        MenuItem::with_id(app, "new-window", "New Window", true, None::<&str>)
+    else {
+        return;
+    };
+    let Ok(separator) = PredefinedMenuItem::separator(app) else {
+        return;
+    };
+    let Ok(quit_item) = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>) else {
+        return;
+    };
+    let Ok(menu) = Menu::with_items(app, &[&show_item, &new_win_item, &separator, &quit_item])
+    else {
+        return;
+    };
+
+    let mut builder = TrayIconBuilder::with_id("lubancode-studio-tray")
+        .menu(&menu)
+        .tooltip("LubanCode Studio")
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "new-window" => {
+                let _ = commands::open_secondary_window(app.clone(), None, None, None);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    if let Err(err) = builder.build(app) {
+        eprintln!("[lubancode-studio] tray icon unavailable: {err}");
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let daemon_manager = Arc::new(DaemonManager::new());
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(daemon_manager)
+        .setup(|app| {
+            #[cfg(desktop)]
+            setup_tray(app);
+            let _ = app;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::daemon_status,
+            commands::daemon_connect,
+            commands::daemon_connect_remote,
+            commands::daemon_disconnect,
+            commands::daemon_rpc,
+            commands::daemon_respond,
+            commands::pick_project_folder,
+            commands::open_in_external,
+            commands::open_secondary_window,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running LubanCode Studio");
+}

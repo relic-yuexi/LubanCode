@@ -1,0 +1,415 @@
+export type ThemeMode = 'dark' | 'light';
+export type SplitMode = 'single' | 'split';
+export type PaneId = 'primary' | 'secondary';
+export type InspectorTab = 'changes' | 'tasks' | 'settings';
+export type ExternalTarget = 'vscode' | 'cursor' | 'zed' | 'terminal' | 'file_manager';
+
+export interface DaemonStatus {
+  connected: boolean;
+  mode?: string;
+  url?: string;
+  port?: number;
+  profile?: string;
+  pid?: number | null;
+  lastError?: string | null;
+}
+
+export interface WorkspaceSummary {
+  workspaceKey: string;
+  displayName: string;
+  rootPath: string;
+  identityKind?: string;
+  pinned?: boolean;
+  lastOpenedAtMs?: number;
+  branch?: string;
+  dirtyCount?: number;
+  aheadCount?: number;
+  behindCount?: number;
+  gitOk?: boolean;
+  activeSessionCount?: number;
+  totalSessionCount?: number;
+  pendingApprovalCount?: number;
+}
+
+export interface WorkspaceFileEntry {
+  status: string;
+  path: string;
+  staged?: boolean;
+  unstaged?: boolean;
+}
+
+export interface WorkspaceInspectResult {
+  workspaceKey?: string;
+  rootPath: string;
+  gitOk: boolean;
+  branch?: string;
+  aheadCount?: number;
+  behindCount?: number;
+  dirtyCount?: number;
+  files: WorkspaceFileEntry[];
+}
+
+export interface ActiveThreadEntry {
+  threadId: string;
+  cwd?: string;
+  turnRunning?: boolean;
+  turnId?: string;
+  pendingApprovals?: number;
+}
+
+export interface ThreadSummary {
+  threadId: string;
+  cwd?: string;
+  workspaceKey?: string;
+  title?: string;
+  firstUserText?: string;
+  createdAt?: string | number;
+  updatedAt?: string | number;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  archived?: boolean;
+  active?: boolean;
+  turnRunning?: boolean;
+  turnId?: string;
+  pendingApprovals?: number;
+  sourceFormat?: string;
+}
+
+export interface DiffRow {
+  kind: 'context' | 'del' | 'add';
+  text: string;
+  oldNo: number;
+  newNo: number;
+}
+
+export interface DiffTable {
+  path: string;
+  located: boolean;
+  replacedCount: number;
+  oldExists: boolean;
+  addedLines: number;
+  removedLines: number;
+  rows: DiffRow[];
+}
+
+export type StreamItemKind =
+  | 'user'
+  | 'assistant'
+  | 'thinking'
+  | 'tool'
+  | 'command'
+  | 'diff'
+  | 'notice';
+
+export type StreamItemStatus =
+  | 'pending'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'declined'
+  | 'cancelled';
+
+export interface StreamItem {
+  id: string;
+  kind: StreamItemKind;
+  role?: 'user' | 'assistant' | 'system';
+  turnId?: string;
+  toolName?: string;
+  toolCallId?: string;
+  resultId?: string;
+  sessionId?: string;
+  nodeId?: string;
+  text: string;
+  input?: Record<string, unknown> | string | null;
+  resultText?: string;
+  fullResultText?: string;
+  fullResultLoaded?: boolean;
+  resultAvailable?: boolean;
+  isError?: boolean;
+  errorCode?: string;
+  exitCode?: number | null;
+  status: StreamItemStatus;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  diff?: DiffTable;
+  subagentSteps?: number;
+  subagentTools?: number;
+  timestampMs?: number;
+}
+
+export interface TurnUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
+  outputReasoningTokens?: number;
+}
+
+export interface ContextPressure {
+  usedTokens?: number;
+  limitTokens?: number;
+  ratio?: number;
+  level?: string;
+  [key: string]: unknown;
+}
+
+export interface PendingPermissionRequest {
+  source: 'local_permission';
+  requestId: string;
+  rpcId?: number;
+  threadId: string;
+  turnId?: string;
+  tool: string;
+  toolUseId?: string;
+  reason?: string;
+  input?: Record<string, unknown>;
+  createdAtMs: number;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingUserAsk {
+  source: 'local_ask';
+  requestId: string;
+  rpcId?: number;
+  threadId: string;
+  turnId?: string;
+  header?: string;
+  question: string;
+  options: QuestionOption[];
+  multiSelect?: boolean;
+  createdAtMs: number;
+}
+
+export interface PendingAssistantApproval {
+  source: 'assistant_approval';
+  requestId: string;
+  jobId?: string;
+  occurrenceId?: string;
+  toolUseId?: string;
+  toolName: string;
+  inputPreview?: string;
+  timeoutMs?: number;
+  createdAtMs: number;
+}
+
+export interface RemoteApprovalMaterial {
+  requestId: string;
+  sessionId: string;
+  toolName: string;
+  toolClass: string;
+  argumentsSha256: string;
+  policyVersion: string;
+  expiresAtMs?: number;
+  summaryFields?: Record<string, string>;
+  truncated?: boolean;
+  redacted?: boolean;
+  requiresLocalFallback: boolean;
+  fallbackReason?: string;
+}
+
+export interface PendingRemoteApproval {
+  source: 'remote_approval';
+  nodeId: string;
+  requestId: string;
+  material: RemoteApprovalMaterial;
+  recordedAtMs: number;
+}
+
+export type UnifiedApprovalItem =
+  | PendingPermissionRequest
+  | PendingUserAsk
+  | PendingAssistantApproval
+  | PendingRemoteApproval;
+
+export type NodeHealthKind = 'healthy' | 'busy' | 'degraded' | 'recovering' | 'offline';
+
+export interface NodeSummary {
+  nodeId: string;
+  label: string;
+  bootId?: string;
+  state: string;
+  alive?: boolean;
+  online?: boolean;
+  acceptingWork?: boolean;
+  lastContactMs?: number;
+  activeWorkers?: number;
+  workerConcurrencyLimit?: number;
+  activeExperiments?: number;
+  reasonCode?: string;
+  isLocal?: boolean;
+}
+
+export interface RemoteSessionBinding {
+  nodeId: string;
+  projectId: string;
+  projectPath?: string;
+  sessionId: string;
+  resultSyncMode: 'preview' | 'full';
+  policyVersion?: string;
+  sessionPolicyVersion?: string;
+  status?: string;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface RemoteStreamRecord {
+  nodeId: string;
+  sessionId: string;
+  uiStreamId: string;
+  uiSeq: number;
+  sourceId: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  policyVersion: string;
+  recordSha256: string;
+}
+
+export interface RemoteStreamState {
+  seenKeys: Record<string, boolean>;
+  records: RemoteStreamRecord[];
+  lastUiSeq: number;
+  uiStreamId: string;
+  historyGap: boolean;
+}
+
+export interface ExperimentJob {
+  jobId: string;
+  sessionId: string;
+  projectId: string;
+  clientJobId: string;
+  runnerId?: string;
+  state: string;
+  dispatchState?: string;
+  errorCode?: string;
+  cancelRequested?: boolean;
+  cancelDelivered?: boolean;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  exitCode?: number | null;
+  fullLogDisabled?: boolean;
+}
+
+export interface TaskLatestOccurrence {
+  occurrenceId?: string;
+  state?: string;
+  outcome?: string;
+  detail?: string;
+  settledAtMs?: number;
+  result?: Record<string, unknown>;
+}
+
+export interface TaskSummary {
+  jobId: string;
+  prompt: string;
+  state: string;
+  scheduleKind: 'once' | 'interval' | 'cron' | string;
+  dueAtMs?: number;
+  revision?: number;
+  createdAtMs?: number;
+  schedule?: Record<string, unknown>;
+  latest?: TaskLatestOccurrence;
+}
+
+export interface ConfigStatus {
+  configured: boolean;
+  provider?: string;
+  model?: string;
+  wire?: string;
+  baseUrl?: string;
+  apiKeyConfigured?: boolean;
+  keySource?: string;
+  userAgent?: string;
+  userAgentPresets?: Array<{ id: string; name: string; value: string }>;
+}
+
+export interface ChannelAccount {
+  channelId: string;
+  accountId: string;
+  fourState?: Record<string, unknown> | string;
+  online?: boolean;
+  pairingParseOk?: boolean;
+  pendingPairings?: Array<{ senderId: string; expiresAtMs: number }>;
+  fourStateLines?: string[];
+}
+
+export interface GatewayServiceStatus {
+  installed?: boolean;
+  running?: boolean;
+  state?: string;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+export interface PaneSelection {
+  targetType: 'empty' | 'local' | 'remote';
+  workspaceKey?: string;
+  threadId?: string;
+  nodeId?: string;
+  sessionId?: string;
+  projectId?: string;
+  resultSyncMode?: 'preview' | 'full';
+}
+
+export interface ThreadRuntimeData {
+  items: StreamItem[];
+  lastSeq: number;
+  sourceFormat?: string;
+  running: boolean;
+  turnId?: string;
+  usage?: TurnUsage;
+  model?: string;
+  context?: ContextPressure;
+  loaded: boolean;
+  error?: string;
+}
+
+export interface StudioState {
+  theme: ThemeMode;
+  sidebarCollapsed: boolean;
+  inspectorOpen: boolean;
+  inspectorTab: InspectorTab;
+  splitMode: SplitMode;
+  focusedPaneId: PaneId;
+  panes: Record<PaneId, PaneSelection>;
+  daemonStatus: DaemonStatus;
+  workspaces: WorkspaceSummary[];
+  workspaceInspects: Record<string, WorkspaceInspectResult>;
+  threads: ThreadSummary[];
+  activeThreads: Record<string, ActiveThreadEntry>;
+  threadData: Record<string, ThreadRuntimeData>;
+  nodes: NodeSummary[];
+  remoteSessions: RemoteSessionBinding[];
+  remoteStreams: Record<string, RemoteStreamState>;
+  remoteTurnRunning: Record<string, boolean>;
+  remoteReadyResults: Record<string, boolean>;
+  localPermissions: PendingPermissionRequest[];
+  localQuestions: PendingUserAsk[];
+  assistantApprovals: PendingAssistantApproval[];
+  remoteApprovals: PendingRemoteApproval[];
+  tasks: TaskSummary[];
+  experiments: ExperimentJob[];
+  experimentsConfigured: boolean;
+  configStatus: ConfigStatus | null;
+  channels: ChannelAccount[];
+  channelsHint?: string;
+  channelsError?: string;
+  serviceStatus: GatewayServiceStatus | null;
+  collapsedWorkspaces: Record<string, boolean>;
+  drafts: Record<string, string>;
+  composerTargetNode: Record<PaneId, string>; // 'local' or nodeId
+  composerFullResult: Record<PaneId, boolean>;
+  selectedWorkspaceKey?: string;
+  lastError?: string | null;
+}
+
+export interface TransportEventPayload {
+  kind: 'rpc_event' | 'rpc_request' | 'daemon_status' | 'reconnected';
+  method?: string;
+  id?: number;
+  params?: Record<string, unknown>;
+  status?: DaemonStatus;
+}

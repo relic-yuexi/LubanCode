@@ -39,9 +39,19 @@ class Backend;
 
 namespace lubancode::tools {
 class IRipgrepRunner;
+class ToolRegistry;
 }
 
 namespace lubancode::app {
+
+// Builds a ToolRegistry containing the local builtin tools (read_file,
+// write_file, edit_file, search, run_command) wrapped with SessionCwdTool so
+// relative paths and command cwd resolve against cwd_utf8 without calling
+// process-global chdir(). Constructs a BundledRipgrepRunner when search_runner
+// is null.
+std::unique_ptr<tools::ToolRegistry> BuildSessionCwdToolRegistry(
+    const std::string& cwd_utf8,
+    std::shared_ptr<tools::IRipgrepRunner> search_runner = nullptr);
 
 class NodeAgentTurnExecutor {
 public:

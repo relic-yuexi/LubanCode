@@ -152,18 +152,21 @@ std::shared_ptr<runtime::InteractionFuture> InteractionLedger::AskApproval(
     future->approval_promise =
         std::make_shared<std::promise<std::optional<runtime::ApprovalResponse>>>();
 
+    const nlohmann::json params =
+        MakePermissionRequestParams(thread_id_, turn_id, request_id, request);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Entry entry;
         entry.info = PendingInteraction{request_id, thread_id_, turn_id,
                                         std::string(kMethodPermissionRequest), request.tool_name,
                                         request.tool_use_id,
-                                        PendingInteraction::Kind::Approval};
+                                        PendingInteraction::Kind::Approval,
+                                        params};
         entry.approval_promise = future->approval_promise;
         pending_[request_id] = std::move(entry);
     }
     if (emit) {
-        emit(kMethodPermissionRequest, MakePermissionRequestParams(thread_id_, turn_id, request_id, request));
+        emit(kMethodPermissionRequest, params);
     }
     return future;
 }
@@ -178,23 +181,27 @@ std::shared_ptr<PendingFuture> InteractionLedger::AskQuestion(
     auto future = std::make_shared<PendingFuture>();
     future->question_promise = std::make_shared<std::promise<std::optional<runtime::QuestionResponse>>>();
 
+    const nlohmann::json params =
+        MakeUserAskParams(thread_id_, turn_id, request_id, request);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         Entry entry;
         entry.info = PendingInteraction{request_id, thread_id_, turn_id, std::string(kMethodUserAsk),
                                         std::string(), std::string(),
-                                        PendingInteraction::Kind::Question};
+                                        PendingInteraction::Kind::Question,
+                                        params};
         entry.question_promise = future->question_promise;
         pending_[request_id] = std::move(entry);
     }
     if (emit) {
-        emit(kMethodUserAsk, MakeUserAskParams(thread_id_, turn_id, request_id, request));
+        emit(kMethodUserAsk, params);
     }
     return future;
 }
 
 InteractionResolution InteractionLedger::HandleIncomingResponse(const IncomingResponse& response) {
     InteractionResolution result;
+    result.thread_id = thread_id_;
     // 响应信封不带字符串 id:pending 表按编号配对的路没有(响应 id 是前端
     // 给反向请求回的 request_id 字符串,藏在 result 里)。约定:反向请求
     // 的响应 id 就是 request_id 字符串;入站信封只认数字 id,所以这里
@@ -208,6 +215,7 @@ InteractionResolution InteractionLedger::HandleIncomingResponse(const IncomingRe
         return result;
     }
     const std::string request_id = body["requestId"].get<std::string>();
+    result.request_id = request_id;
 
     std::shared_ptr<std::promise<std::optional<runtime::ApprovalResponse>>> approval_promise;
     std::shared_ptr<std::promise<std::optional<runtime::QuestionResponse>>> question_promise;
@@ -228,6 +236,8 @@ InteractionResolution InteractionLedger::HandleIncomingResponse(const IncomingRe
         question_promise = it->second.question_promise;
         pending_.erase(it);
     }
+    result.kind = kind;
+    result.kind_name = kind == PendingInteraction::Kind::Approval ? "approval" : "question";
 
     if (kind == PendingInteraction::Kind::Approval) {
         runtime::ApprovalResponse approval;
@@ -370,6 +380,17 @@ bool InteractionLedger::IsSessionAllowed(const std::string& tool_name) const {
 void InteractionLedger::AllowForSession(const std::string& tool_name) {
     std::lock_guard<std::mutex> lock(mutex_);
     session_allowed_[tool_name] = true;
+}
+
+std::vector<nlohmann::json> InteractionLedger::ListPendingSnapshots() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<nlohmann::json> out;
+    out.reserve(pending_.size());
+    for (const auto& [id, entry] : pending_) {
+        (void)id;
+        out.push_back(entry.info.params_snapshot);
+    }
+    return out;
 }
 
 std::size_t InteractionLedger::pending_count() const {

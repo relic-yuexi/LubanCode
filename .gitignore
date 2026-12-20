@@ -58,6 +58,13 @@ examples/shells/android/build/
 examples/shells/android/app/build/
 examples/shells/android/local.properties
 
+# Multi-Project Studio (React + Vite + Tauri v2) 构建与依赖产物；
+# Cargo.lock 与 pnpm-lock.yaml 照例进仓。
+apps/desktop/node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
 # Android 壳签名材料(打包发布账 §三):keystore.properties 与密钥库
 # 本身绝不进仓——keytool 生成命令与接线见 examples/shells/README.md
 # 《Android 签名》;CI 只出 debug APK,release 签名在本机配好再出。

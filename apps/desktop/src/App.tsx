@@ -1,0 +1,1132 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  computeUnifiedInbox,
+  createInitialStudioState,
+  ensureThreadResumedBeforeTurn,
+  extractAssistantApprovals,
+  extractRemoteApprovals,
+  groupWorkspacesAndThreads,
+  makeClientOperationId,
+  mapHistoryItemsToStream,
+  parseInitialPaneTarget,
+  studioReducer,
+} from './lib/state';
+import { buildRemoteTurnStartRequest, remoteStreamKey } from './lib/remoteStream';
+import type { SwitcherItem } from './lib/switcher';
+import { createStudioTransport, type StudioTransport } from './transport';
+import type {
+  ActiveThreadEntry,
+  ChannelAccount,
+  ConfigStatus,
+  DiffTable,
+  ExperimentJob,
+  ExternalTarget,
+  GatewayServiceStatus,
+  InspectorTab,
+  NodeSummary,
+  PaneId,
+  PendingAssistantApproval,
+  PendingPermissionRequest,
+  PendingRemoteApproval,
+  PendingUserAsk,
+  RemoteSessionBinding,
+  SplitMode,
+  StreamItem,
+  TaskSummary,
+  ThemeMode,
+  ThreadSummary,
+  WorkspaceInspectResult,
+  WorkspaceSummary,
+} from './types';
+import { Sidebar } from './components/Sidebar';
+import { StudioPane } from './components/StudioPane';
+import { InspectorPanel } from './components/InspectorPanel';
+import { QuickSwitcher } from './components/QuickSwitcher';
+import { AddProjectModal, ConnectionModal } from './components/Modals';
+
+const PREFS_KEY = 'lubancode.studio.prefs.v1';
+
+interface StoredPrefs {
+  theme?: ThemeMode;
+  sidebarCollapsed?: boolean;
+  inspectorOpen?: boolean;
+  inspectorTab?: InspectorTab;
+  splitMode?: SplitMode;
+}
+
+function loadPrefs(): StoredPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as StoredPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePrefs(prefs: StoredPrefs): void {
+  try {
+    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function App() {
+  const initialTarget = useMemo(
+    () =>
+      typeof window !== 'undefined' ? parseInitialPaneTarget(window.location.search) : {},
+    [],
+  );
+
+  const [state, dispatch] = useReducer(studioReducer, undefined, () =>
+    createInitialStudioState(loadPrefs(), initialTarget),
+  );
+
+  const transportRef = useRef<StudioTransport | null>(null);
+  if (!transportRef.current) {
+    transportRef.current = createStudioTransport();
+  }
+  const transport = transportRef.current;
+  const isTauri = transport.kind === 'tauri';
+
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [connModalOpen, setConnModalOpen] = useState(false);
+  const [remoteFullResults, setRemoteFullResults] = useState<Record<string, string>>({});
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 3500);
+  }, []);
+
+  // Keep DOM data-theme & localStorage in sync
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', state.theme);
+    savePrefs({
+      theme: state.theme,
+      sidebarCollapsed: state.sidebarCollapsed,
+      inspectorOpen: state.inspectorOpen,
+      inspectorTab: state.inspectorTab,
+      splitMode: state.splitMode,
+    });
+  }, [
+    state.theme,
+    state.sidebarCollapsed,
+    state.inspectorOpen,
+    state.inspectorTab,
+    state.splitMode,
+  ]);
+
+  // Global Cmd/Ctrl+K shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSwitcherOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const syncWorkspaceInspect = useCallback(
+    async (workspaceKey?: string, path?: string) => {
+      if (!workspaceKey && !path) return;
+      try {
+        const res = await transport.rpc<WorkspaceInspectResult>('workspace/inspect', {
+          ...(workspaceKey ? { workspaceKey } : {}),
+          ...(path ? { path } : {}),
+        });
+        const key = workspaceKey || res.workspaceKey || path || '';
+        if (key && res) {
+          dispatch({ type: 'SET_WORKSPACE_INSPECT', workspaceKey: key, inspect: res });
+        }
+      } catch {
+        // non-fatal
+      }
+    },
+    [transport],
+  );
+
+  const hydrateThread = useCallback(
+    async (threadId: string) => {
+      if (!threadId) return;
+      try {
+        const res = await transport.rpc<{
+          threadId?: string;
+          sourceFormat?: string;
+          lastSeq?: number;
+          items?: unknown[];
+        }>('thread/read', { threadId, lastSeq: 0 });
+        const items = Array.isArray(res.items)
+          ? mapHistoryItemsToStream(threadId, res.items)
+          : [];
+        dispatch({
+          type: 'HYDRATE_THREAD_HISTORY',
+          threadId,
+          lastSeq: typeof res.lastSeq === 'number' ? res.lastSeq : 0,
+          sourceFormat: res.sourceFormat,
+          items,
+        });
+      } catch {
+        // ignore if thread is brand new or unavailable
+      }
+    },
+    [transport],
+  );
+
+  const hydrateRemoteStream = useCallback(
+    async (nodeId: string, sessionId: string) => {
+      if (!nodeId || !sessionId) return;
+      try {
+        const res = await transport.rpc<Record<string, unknown>>('remote/stream/read', {
+          nodeId,
+          sessionId,
+          afterUiSeq: 0,
+        });
+        dispatch({ type: 'INGEST_REMOTE_STREAM', payload: res });
+      } catch {
+        // non-fatal
+      }
+    },
+    [transport],
+  );
+
+  const syncAllSnapshots = useCallback(async () => {
+    const settled = await Promise.allSettled([
+      transport.rpc<Record<string, unknown>>('assistant/status', {}),
+      transport.rpc<{ workspaces?: WorkspaceSummary[] }>('workspace/list', {}),
+      transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all' }),
+      transport.rpc<{ threads?: ActiveThreadEntry[] }>('thread/active', {}),
+      transport.rpc<{ pending?: unknown[] }>('approval/list', {}),
+      transport.rpc<{ approvals?: unknown[] }>('remote/approval/list', {}),
+      transport.rpc<{ nodes?: NodeSummary[] }>('node/list', {}),
+      transport.rpc<{ jobs?: ExperimentJob[]; configured?: boolean }>('experiment/list', {}),
+      transport.rpc<{ sessions?: RemoteSessionBinding[] }>('remote/session/list', {}),
+      transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {}),
+      transport.rpc<ConfigStatus>('config/status', {}),
+      transport.rpc<{ accounts?: ChannelAccount[]; credentialHint?: string; channelsError?: string }>(
+        'channel/list',
+        {},
+      ),
+      transport.rpc<GatewayServiceStatus>('gateway/service/status', {}),
+    ]);
+
+    const val = <T,>(idx: number): T | null => {
+      const r = settled[idx];
+      return r && r.status === 'fulfilled' ? (r.value as T) : null;
+    };
+
+    const statusSnap = val<Record<string, unknown>>(0);
+    const wsSnap = val<{ workspaces?: WorkspaceSummary[] }>(1);
+    const threadListSnap = val<{ threads?: ThreadSummary[] }>(2);
+    const activeSnap = val<{ threads?: ActiveThreadEntry[] }>(3);
+    const apprSnap = val<{ pending?: unknown[] }>(4);
+    const remoteApprSnap = val<{ approvals?: unknown[] }>(5);
+    const nodeSnap = val<{ nodes?: NodeSummary[] }>(6);
+    const expSnap = val<{ jobs?: ExperimentJob[]; configured?: boolean }>(7);
+    const remoteSessSnap = val<{ sessions?: RemoteSessionBinding[] }>(8);
+    const taskSnap = val<{ tasks?: TaskSummary[] }>(9);
+    const cfgSnap = val<ConfigStatus>(10);
+    const chSnap = val<{ accounts?: ChannelAccount[]; credentialHint?: string; channelsError?: string }>(11);
+    const svcSnap = val<GatewayServiceStatus>(12);
+
+    if (wsSnap?.workspaces) {
+      dispatch({ type: 'SET_WORKSPACES', workspaces: wsSnap.workspaces });
+    }
+    if (threadListSnap?.threads) {
+      dispatch({ type: 'SET_THREADS', threads: threadListSnap.threads });
+    }
+    if (activeSnap?.threads) {
+      dispatch({ type: 'SET_ACTIVE_THREADS', active: activeSnap.threads });
+    }
+    if (apprSnap?.pending) {
+      dispatch({
+        type: 'SET_ASSISTANT_APPROVALS',
+        approvals: extractAssistantApprovals(apprSnap.pending),
+      });
+    }
+    if (remoteApprSnap?.approvals) {
+      dispatch({
+        type: 'SET_REMOTE_APPROVALS',
+        approvals: extractRemoteApprovals(remoteApprSnap.approvals),
+      });
+    }
+    if (nodeSnap?.nodes) {
+      dispatch({ type: 'SET_NODES', nodes: nodeSnap.nodes });
+    } else if (statusSnap && Array.isArray(statusSnap.nodes)) {
+      dispatch({ type: 'SET_NODES', nodes: statusSnap.nodes as NodeSummary[] });
+    }
+    if (expSnap) {
+      dispatch({
+        type: 'SET_EXPERIMENTS',
+        jobs: expSnap.jobs ?? [],
+        configured: Boolean(expSnap.configured),
+      });
+    }
+    if (remoteSessSnap?.sessions) {
+      dispatch({ type: 'SET_REMOTE_SESSIONS', sessions: remoteSessSnap.sessions });
+    }
+    if (taskSnap?.tasks) {
+      dispatch({ type: 'SET_TASKS', tasks: taskSnap.tasks });
+    }
+    if (cfgSnap) {
+      dispatch({ type: 'SET_CONFIG_STATUS', status: cfgSnap });
+    }
+    if (chSnap) {
+      dispatch({
+        type: 'SET_CHANNELS',
+        accounts: chSnap.accounts ?? [],
+        hint: chSnap.credentialHint,
+        error: chSnap.channelsError,
+      });
+    }
+    if (svcSnap) {
+      dispatch({ type: 'SET_SERVICE_STATUS', status: svcSnap });
+    }
+
+    // Hydrate initial URL query target or first workspace inspect
+    if (initialTarget.threadId) {
+      void hydrateThread(initialTarget.threadId);
+    }
+    const wsKey = initialTarget.workspaceKey || wsSnap?.workspaces?.[0]?.workspaceKey;
+    if (wsKey) {
+      dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: wsKey });
+      void syncWorkspaceInspect(wsKey);
+    }
+  }, [hydrateThread, initialTarget.threadId, initialTarget.workspaceKey, syncWorkspaceInspect, transport]);
+
+  // Connect transport & subscribe events
+  useEffect(() => {
+    const unsub = transport.onEvent((ev) => {
+      if (ev.kind === 'daemon_status' && ev.status) {
+        dispatch({ type: 'SET_DAEMON_STATUS', status: ev.status });
+        return;
+      }
+      if (ev.kind === 'reconnected') {
+        if (ev.status) {
+          dispatch({ type: 'SET_DAEMON_STATUS', status: ev.status });
+        }
+        void syncAllSnapshots();
+        return;
+      }
+      if ((ev.kind === 'rpc_event' || ev.kind === 'rpc_request') && ev.method) {
+        dispatch({
+          type: 'RPC_EVENT',
+          method: ev.method,
+          params: ev.params ?? {},
+          rpcId: ev.kind === 'rpc_request' ? ev.id : undefined,
+        });
+      }
+    });
+
+    void transport
+      .connect()
+      .then((status) => {
+        dispatch({ type: 'SET_DAEMON_STATUS', status });
+        if (status.connected) {
+          void syncAllSnapshots();
+        }
+      })
+      .catch((err) => {
+        dispatch({
+          type: 'SET_DAEMON_STATUS',
+          status: { connected: false, lastError: err instanceof Error ? err.message : String(err) },
+        });
+      });
+
+    return () => {
+      unsub();
+    };
+  }, [syncAllSnapshots, transport]);
+
+  // Computed sidebar groups and global inbox
+  const { groups, ungrouped } = useMemo(
+    () =>
+      groupWorkspacesAndThreads(
+        state.workspaces,
+        state.threads,
+        state.activeThreads,
+        state.localPermissions,
+        state.localQuestions,
+      ),
+    [state.workspaces, state.threads, state.activeThreads, state.localPermissions, state.localQuestions],
+  );
+
+  const inbox = useMemo(
+    () =>
+      computeUnifiedInbox(
+        state.localPermissions,
+        state.localQuestions,
+        state.assistantApprovals,
+        state.remoteApprovals,
+      ),
+    [state.localPermissions, state.localQuestions, state.assistantApprovals, state.remoteApprovals],
+  );
+
+  const focusedSelection = state.panes[state.focusedPaneId];
+  const activeWorkspace = useMemo(() => {
+    const key = focusedSelection.workspaceKey || state.selectedWorkspaceKey;
+    return state.workspaces.find((w) => w.workspaceKey === key) || state.workspaces[0];
+  }, [focusedSelection.workspaceKey, state.selectedWorkspaceKey, state.workspaces]);
+
+  const activeInspect = activeWorkspace
+    ? state.workspaceInspects[activeWorkspace.workspaceKey]
+    : undefined;
+
+  const sessionDiffs = useMemo<DiffTable[]>(() => {
+    if (focusedSelection.targetType !== 'local' || !focusedSelection.threadId) return [];
+    const td = state.threadData[focusedSelection.threadId];
+    if (!td) return [];
+    return td.items.map((it) => it.diff).filter((d): d is DiffTable => Boolean(d));
+  }, [focusedSelection, state.threadData]);
+
+  // Handlers
+  const handleSelectThread = useCallback(
+    (threadId: string, workspaceKey?: string) => {
+      dispatch({ type: 'SELECT_THREAD_IN_PANE', threadId, workspaceKey });
+      if (workspaceKey) {
+        void syncWorkspaceInspect(workspaceKey);
+      }
+      void hydrateThread(threadId);
+    },
+    [hydrateThread, syncWorkspaceInspect],
+  );
+
+  const handleNewThreadInWorkspace = useCallback(
+    async (ws?: WorkspaceSummary) => {
+      const targetWs = ws ?? activeWorkspace;
+      const cwd = targetWs?.rootPath || '';
+      try {
+        const res = await transport.rpc<{ threadId: string; cwd?: string }>('thread/start', {
+          cwd,
+          clientOperationId: makeClientOperationId('thread'),
+        });
+        if (res.threadId) {
+          dispatch({
+            type: 'SELECT_THREAD_IN_PANE',
+            threadId: res.threadId,
+            workspaceKey: targetWs?.workspaceKey,
+          });
+          dispatch({
+            type: 'RPC_EVENT',
+            method: 'thread/started',
+            params: { threadId: res.threadId, cwd: res.cwd || cwd },
+          });
+        }
+      } catch (err) {
+        showToast(`新建会话失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [activeWorkspace, showToast, transport],
+  );
+
+  const handleAddProjectTrigger = useCallback(async () => {
+    if (transport.pickProjectFolder) {
+      try {
+        const picked = await transport.pickProjectFolder();
+        if (picked) {
+          const res = await transport.rpc<{ workspace?: WorkspaceSummary }>('workspace/add', {
+            path: picked,
+          });
+          if (res.workspace) {
+            dispatch({ type: 'UPSERT_WORKSPACE', workspace: res.workspace });
+            dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: res.workspace.workspaceKey });
+            void syncWorkspaceInspect(res.workspace.workspaceKey);
+          }
+        }
+        return;
+      } catch (err) {
+        showToast(`选择目录失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    setAddProjectOpen(true);
+  }, [showToast, syncWorkspaceInspect, transport]);
+
+  const handleAddProjectSubmit = useCallback(
+    async (path: string, displayName?: string) => {
+      const res = await transport.rpc<{ workspace?: WorkspaceSummary }>('workspace/add', {
+        path,
+        ...(displayName ? { displayName } : {}),
+      });
+      if (res.workspace) {
+        dispatch({ type: 'UPSERT_WORKSPACE', workspace: res.workspace });
+        dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: res.workspace.workspaceKey });
+        void syncWorkspaceInspect(res.workspace.workspaceKey);
+      }
+    },
+    [syncWorkspaceInspect, transport],
+  );
+
+  const handleRemoveWorkspace = useCallback(
+    async (ws: WorkspaceSummary) => {
+      try {
+        await transport.rpc('workspace/remove', { workspaceKey: ws.workspaceKey });
+        dispatch({ type: 'REMOVE_WORKSPACE', workspaceKey: ws.workspaceKey });
+      } catch (err) {
+        showToast(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleSelectNode = useCallback(
+    (node: NodeSummary) => {
+      const existing = state.remoteSessions.find((s) => s.nodeId === node.nodeId);
+      if (existing) {
+        dispatch({
+          type: 'SELECT_REMOTE_IN_PANE',
+          nodeId: existing.nodeId,
+          sessionId: existing.sessionId,
+          projectId: existing.projectId,
+          resultSyncMode: existing.resultSyncMode,
+        });
+        void hydrateRemoteStream(existing.nodeId, existing.sessionId);
+      } else {
+        dispatch({
+          type: 'SELECT_REMOTE_IN_PANE',
+          nodeId: node.nodeId,
+          sessionId: `rsess-${node.nodeId}-new`,
+          projectId: 'default',
+          resultSyncMode: 'preview',
+        });
+      }
+    },
+    [hydrateRemoteStream, state.remoteSessions],
+  );
+
+  const handleSelectRemoteSession = useCallback(
+    (rs: RemoteSessionBinding) => {
+      dispatch({
+        type: 'SELECT_REMOTE_IN_PANE',
+        nodeId: rs.nodeId,
+        sessionId: rs.sessionId,
+        projectId: rs.projectId,
+        resultSyncMode: rs.resultSyncMode,
+      });
+      void hydrateRemoteStream(rs.nodeId, rs.sessionId);
+    },
+    [hydrateRemoteStream],
+  );
+
+  const handleSendInPane = useCallback(
+    async (paneId: PaneId) => {
+      const sel = state.panes[paneId];
+      const draftKey =
+        sel.targetType === 'remote'
+          ? `remote:${sel.nodeId}:${sel.sessionId}`
+          : sel.targetType === 'local'
+            ? `local:${sel.threadId}`
+            : `empty:${paneId}`;
+      const text = (state.drafts[draftKey] || '').trim();
+      if (!text) return;
+
+      const targetNode = state.composerTargetNode[paneId] || 'local';
+      dispatch({ type: 'SET_DRAFT', key: draftKey, value: '' });
+
+      try {
+        if (targetNode !== 'local') {
+          const isExistingRemote =
+            sel.targetType === 'remote' &&
+            sel.nodeId === targetNode &&
+            sel.sessionId &&
+            !sel.sessionId.endsWith('-new');
+          const req = buildRemoteTurnStartRequest({
+            nodeId: targetNode,
+            prompt: text,
+            sessionId: isExistingRemote ? sel.sessionId : undefined,
+            projectId: sel.projectId || 'default',
+            autoOpen: true,
+            resultSyncMode: state.composerFullResult[paneId] ? 'full' : 'preview',
+            clientOperationId: makeClientOperationId('rturn'),
+          });
+          const res = await transport.rpc<{
+            sessionId?: string;
+            nodeId?: string;
+            projectId?: string;
+            resultSyncMode?: 'preview' | 'full';
+          }>('remote/turn/start', req as unknown as Record<string, unknown>);
+          const finalSessionId = res.sessionId || req.sessionId || '';
+          const finalNodeId = res.nodeId || targetNode;
+          if (finalSessionId) {
+            dispatch({
+              type: 'SELECT_REMOTE_IN_PANE',
+              paneId,
+              nodeId: finalNodeId,
+              sessionId: finalSessionId,
+              projectId: res.projectId || req.projectId,
+              resultSyncMode: res.resultSyncMode || req.resultSyncMode,
+            });
+            dispatch({
+              type: 'SET_REMOTE_TURN_RUNNING',
+              nodeId: finalNodeId,
+              sessionId: finalSessionId,
+              running: true,
+            });
+            void hydrateRemoteStream(finalNodeId, finalSessionId);
+          }
+          return;
+        }
+
+        // Local turn start (create thread if empty, auto-resume if cold)
+        let threadId = sel.targetType === 'local' ? sel.threadId : undefined;
+        let wsKey = sel.workspaceKey || activeWorkspace?.workspaceKey;
+        if (!threadId) {
+          const started = await transport.rpc<{ threadId: string; cwd?: string }>('thread/start', {
+            cwd: activeWorkspace?.rootPath || '',
+            clientOperationId: makeClientOperationId('thread'),
+          });
+          threadId = started.threadId;
+          dispatch({ type: 'SELECT_THREAD_IN_PANE', paneId, threadId, workspaceKey: wsKey });
+          dispatch({
+            type: 'RPC_EVENT',
+            method: 'thread/started',
+            params: { threadId, cwd: started.cwd || activeWorkspace?.rootPath || '' },
+          });
+        } else {
+          const isActive = Boolean(state.activeThreads[threadId]);
+          await ensureThreadResumedBeforeTurn({
+            threadId,
+            isActive,
+            rpc: (method, params) => transport.rpc(method, params),
+          });
+        }
+
+        dispatch({ type: 'APPEND_OPTIMISTIC_USER_ITEM', threadId, text });
+        await transport.rpc('turn/start', {
+          threadId,
+          text,
+          clientOperationId: makeClientOperationId('turn'),
+        });
+      } catch (err) {
+        dispatch({ type: 'SET_DRAFT', key: draftKey, value: text });
+        showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [
+      activeWorkspace,
+      hydrateRemoteStream,
+      showToast,
+      state.activeThreads,
+      state.composerFullResult,
+      state.composerTargetNode,
+      state.drafts,
+      state.panes,
+      transport,
+    ],
+  );
+
+  const handleInterruptPane = useCallback(
+    async (paneId: PaneId) => {
+      const sel = state.panes[paneId];
+      try {
+        if (sel.targetType === 'remote' && sel.nodeId && sel.sessionId) {
+          await transport.rpc('remote/turn/interrupt', {
+            nodeId: sel.nodeId,
+            sessionId: sel.sessionId,
+          });
+          dispatch({
+            type: 'SET_REMOTE_TURN_RUNNING',
+            nodeId: sel.nodeId,
+            sessionId: sel.sessionId,
+            running: false,
+          });
+        } else if (sel.targetType === 'local' && sel.threadId) {
+          await transport.rpc('turn/interrupt', {
+            threadId: sel.threadId,
+            turnId: state.threadData[sel.threadId]?.turnId,
+          });
+        }
+      } catch (err) {
+        showToast(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, state.panes, state.threadData, transport],
+  );
+
+  const handleRespondPermission = useCallback(
+    async (
+      item: PendingPermissionRequest,
+      decision: 'accept' | 'acceptForSession' | 'decline' | 'cancel',
+    ) => {
+      dispatch({ type: 'REMOVE_LOCAL_PERMISSION', requestId: item.requestId });
+      const payload = { requestId: item.requestId, decision };
+      try {
+        if (typeof item.rpcId === 'number') {
+          await transport.respondReverse(item.rpcId, payload).catch(() => undefined);
+        }
+        await transport.rpc('permission/respond', payload).catch(() => undefined);
+      } catch (err) {
+        showToast(`审批提交失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleRespondQuestion = useCallback(
+    async (item: PendingUserAsk, answers: string[], cancelled = false) => {
+      dispatch({ type: 'REMOVE_LOCAL_QUESTION', requestId: item.requestId });
+      const payload = cancelled
+        ? { requestId: item.requestId, decision: 'cancel', answers: [] }
+        : { requestId: item.requestId, decision: 'accept', answers };
+      try {
+        if (typeof item.rpcId === 'number') {
+          await transport.respondReverse(item.rpcId, payload).catch(() => undefined);
+        }
+        await transport.rpc('permission/respond', payload).catch(() => undefined);
+      } catch (err) {
+        showToast(`答复提交失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleRespondAssistantApproval = useCallback(
+    async (item: PendingAssistantApproval, decision: 'accept' | 'decline') => {
+      dispatch({ type: 'REMOVE_ASSISTANT_APPROVAL', requestId: item.requestId });
+      try {
+        await transport.rpc('approval/respond', {
+          requestId: item.requestId,
+          decision,
+        });
+      } catch (err) {
+        showToast(`任务审批提交失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleRespondRemoteApproval = useCallback(
+    async (item: PendingRemoteApproval, decision: 'approve' | 'deny') => {
+      if (decision === 'approve' && item.material.requiresLocalFallback) {
+        showToast('此操作要求本地兜底审批，禁止远程放行');
+        return;
+      }
+      dispatch({
+        type: 'REMOVE_REMOTE_APPROVAL',
+        nodeId: item.nodeId,
+        requestId: item.requestId,
+      });
+      try {
+        await transport.rpc('remote/approval/respond', {
+          nodeId: item.nodeId,
+          requestId: item.requestId,
+          sessionId: item.material.sessionId,
+          argumentsSha256: item.material.argumentsSha256,
+          decision,
+        });
+      } catch (err) {
+        showToast(`远端审批提交失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleLoadFullResult = useCallback(
+    async (item: StreamItem) => {
+      if (!item.nodeId || !item.sessionId || !item.toolCallId || !item.resultId) return;
+      try {
+        const res = await transport.rpc<{ content?: string; text?: string; error?: string }>(
+          'result/read_full',
+          {
+            nodeId: item.nodeId,
+            sessionId: item.sessionId,
+            toolCallId: item.toolCallId,
+            resultId: item.resultId,
+            requestIfMissing: true,
+            waitMs: 3000,
+          },
+        );
+        const fullText =
+          typeof res.content === 'string'
+            ? res.content
+            : typeof res.text === 'string'
+              ? res.text
+              : JSON.stringify(res, null, 2);
+        const key = `${item.nodeId}::${item.sessionId}::${item.toolCallId}::${item.resultId}`;
+        setRemoteFullResults((prev) => ({ ...prev, [key]: fullText }));
+        showToast('已加载全文输出');
+      } catch (err) {
+        showToast(`拉取全文失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleSwitcherSelect = useCallback(
+    (item: SwitcherItem) => {
+      if (item.kind === 'workspace' && item.workspaceKey) {
+        dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: item.workspaceKey });
+        dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'changes' });
+        void syncWorkspaceInspect(item.workspaceKey);
+      } else if (item.kind === 'thread' && item.threadId) {
+        handleSelectThread(item.threadId, item.workspaceKey);
+      } else if (item.kind === 'node' && item.nodeId) {
+        const node = state.nodes.find((n) => n.nodeId === item.nodeId);
+        if (node) handleSelectNode(node);
+      } else if (item.kind === 'action') {
+        if (item.actionId === 'new_session') void handleNewThreadInWorkspace();
+        else if (item.actionId === 'add_project') void handleAddProjectTrigger();
+        else if (item.actionId === 'toggle_split') {
+          dispatch({
+            type: 'SET_SPLIT_MODE',
+            mode: state.splitMode === 'split' ? 'single' : 'split',
+          });
+        } else if (item.actionId === 'toggle_theme') {
+          dispatch({
+            type: 'SET_THEME',
+            theme: state.theme === 'dark' ? 'light' : 'dark',
+          });
+        } else if (item.actionId === 'toggle_inspector') {
+          dispatch({ type: 'SET_INSPECTOR_OPEN', open: !state.inspectorOpen });
+        }
+      }
+    },
+    [
+      handleAddProjectTrigger,
+      handleNewThreadInWorkspace,
+      handleSelectNode,
+      handleSelectThread,
+      state.inspectorOpen,
+      state.nodes,
+      state.splitMode,
+      state.theme,
+      syncWorkspaceInspect,
+    ],
+  );
+
+  const renderPane = (paneId: PaneId) => {
+    const sel = state.panes[paneId];
+    const draftKey =
+      sel.targetType === 'remote'
+        ? `remote:${sel.nodeId}:${sel.sessionId}`
+        : sel.targetType === 'local'
+          ? `local:${sel.threadId}`
+          : `empty:${paneId}`;
+
+    const rKey =
+      sel.targetType === 'remote' && sel.nodeId && sel.sessionId
+        ? remoteStreamKey(sel.nodeId, sel.sessionId)
+        : '';
+
+    return (
+      <StudioPane
+        key={paneId}
+        paneId={paneId}
+        selection={sel}
+        isFocused={state.focusedPaneId === paneId}
+        splitMode={state.splitMode}
+        sidebarCollapsed={state.sidebarCollapsed}
+        inspectorOpen={state.inspectorOpen}
+        isTauri={isTauri}
+        workspaces={state.workspaces}
+        threads={state.threads}
+        nodes={state.nodes}
+        threadData={sel.targetType === 'local' && sel.threadId ? state.threadData[sel.threadId] : undefined}
+        remoteStream={rKey ? state.remoteStreams[rKey] : undefined}
+        remoteRunning={rKey ? Boolean(state.remoteTurnRunning[rKey]) : false}
+        remoteReadyResults={state.remoteReadyResults}
+        remoteFullResults={remoteFullResults}
+        panePermissions={
+          sel.targetType === 'local' && sel.threadId
+            ? state.localPermissions.filter((p) => p.threadId === sel.threadId)
+            : []
+        }
+        paneQuestions={
+          sel.targetType === 'local' && sel.threadId
+            ? state.localQuestions.filter((q) => q.threadId === sel.threadId)
+            : []
+        }
+        paneRemoteApprovals={
+          sel.targetType === 'remote' && sel.nodeId && sel.sessionId
+            ? state.remoteApprovals.filter(
+                (a) => a.nodeId === sel.nodeId && a.material.sessionId === sel.sessionId,
+              )
+            : []
+        }
+        draft={state.drafts[draftKey] || ''}
+        composerTarget={state.composerTargetNode[paneId] || 'local'}
+        composerFullResult={Boolean(state.composerFullResult[paneId])}
+        onFocus={() => dispatch({ type: 'FOCUS_PANE', paneId })}
+        onToggleSidebar={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
+        onSetSplitMode={(mode) => dispatch({ type: 'SET_SPLIT_MODE', mode })}
+        onToggleInspector={() => dispatch({ type: 'SET_INSPECTOR_OPEN', open: !state.inspectorOpen })}
+        onDraftChange={(value) => dispatch({ type: 'SET_DRAFT', key: draftKey, value })}
+        onComposerTargetChange={(target) =>
+          dispatch({ type: 'SET_COMPOSER_TARGET', paneId, target })
+        }
+        onComposerFullResultChange={(enabled) =>
+          dispatch({ type: 'SET_COMPOSER_FULL_RESULT', paneId, enabled })
+        }
+        onSend={() => void handleSendInPane(paneId)}
+        onInterrupt={() => void handleInterruptPane(paneId)}
+        onQuickNewSession={() => void handleNewThreadInWorkspace()}
+        onAddProject={() => void handleAddProjectTrigger()}
+        onLoadFullResult={handleLoadFullResult}
+        onOpenExternal={(target: ExternalTarget, path: string) => {
+          void transport.openInExternal?.(target, path).catch((err) => {
+            showToast(`打开外部应用失败: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }}
+        onOpenSecondaryWindow={(opts) => {
+          void transport.openSecondaryWindow?.(opts).catch((err) => {
+            showToast(`打开新窗口失败: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }}
+        onClosePane={
+          paneId === 'secondary'
+            ? () => {
+                dispatch({ type: 'CLEAR_PANE', paneId: 'secondary' });
+                dispatch({ type: 'SET_SPLIT_MODE', mode: 'single' });
+              }
+            : undefined
+        }
+        onRespondPermission={(item, decision) => void handleRespondPermission(item, decision)}
+        onRespondQuestion={(item, answers, cancelled) =>
+          void handleRespondQuestion(item, answers, cancelled)
+        }
+        onRespondRemoteApproval={(item, decision) => void handleRespondRemoteApproval(item, decision)}
+      />
+    );
+  };
+
+  const focusedRemoteKey =
+    focusedSelection.targetType === 'remote' &&
+    focusedSelection.nodeId &&
+    focusedSelection.sessionId
+      ? `${focusedSelection.nodeId}::${focusedSelection.sessionId}`
+      : undefined;
+
+  return (
+    <div
+      className={`studio-shell ${state.sidebarCollapsed ? 'sb-collapsed' : ''} ${state.inspectorOpen ? '' : 'insp-collapsed'}`}
+    >
+      {!state.sidebarCollapsed && (
+        <Sidebar
+          theme={state.theme}
+          daemonStatus={state.daemonStatus}
+          transportKind={transport.kind}
+          inbox={inbox}
+          groups={groups}
+          ungroupedThreads={ungrouped}
+          nodes={state.nodes}
+          remoteSessions={state.remoteSessions}
+          collapsedWorkspaces={state.collapsedWorkspaces}
+          focusedThreadId={
+            focusedSelection.targetType === 'local' ? focusedSelection.threadId : undefined
+          }
+          focusedRemoteKey={focusedRemoteKey}
+          selectedWorkspaceKey={activeWorkspace?.workspaceKey}
+          onToggleCollapse={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
+          onToggleTheme={() =>
+            dispatch({ type: 'SET_THEME', theme: state.theme === 'dark' ? 'light' : 'dark' })
+          }
+          onOpenSwitcher={() => setSwitcherOpen(true)}
+          onOpenConnectionModal={() => setConnModalOpen(true)}
+          onAddProject={() => void handleAddProjectTrigger()}
+          onToggleWorkspaceGroup={(workspaceKey) =>
+            dispatch({ type: 'TOGGLE_WORKSPACE_COLLAPSED', workspaceKey })
+          }
+          onNewThreadInWorkspace={(ws) => void handleNewThreadInWorkspace(ws)}
+          onInspectWorkspace={(ws) => {
+            dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: ws.workspaceKey });
+            dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'changes' });
+            void syncWorkspaceInspect(ws.workspaceKey);
+          }}
+          onRemoveWorkspace={(ws) => void handleRemoveWorkspace(ws)}
+          onSelectThread={handleSelectThread}
+          onSelectNode={handleSelectNode}
+          onSelectRemoteSession={handleSelectRemoteSession}
+          onRespondPermission={(item, decision) => void handleRespondPermission(item, decision)}
+          onRespondQuestion={(item, answers, cancelled) =>
+            void handleRespondQuestion(item, answers, cancelled)
+          }
+          onRespondAssistantApproval={(item, decision) =>
+            void handleRespondAssistantApproval(item, decision)
+          }
+          onRespondRemoteApproval={(item, decision) =>
+            void handleRespondRemoteApproval(item, decision)
+          }
+        />
+      )}
+
+      <main className={`studio-canvas ${state.splitMode === 'split' ? 'canvas-split' : 'canvas-single'}`}>
+        {renderPane('primary')}
+        {state.splitMode === 'split' && (
+          <>
+            <div className="split-divider" aria-hidden="true" />
+            {renderPane('secondary')}
+          </>
+        )}
+      </main>
+
+      {state.inspectorOpen && (
+        <InspectorPanel
+          tab={state.inspectorTab}
+          workspace={activeWorkspace}
+          inspect={activeInspect}
+          sessionDiffs={sessionDiffs}
+          tasks={state.tasks}
+          experiments={state.experiments}
+          experimentsConfigured={state.experimentsConfigured}
+          configStatus={state.configStatus}
+          channels={state.channels}
+          channelsHint={state.channelsHint}
+          channelsError={state.channelsError}
+          serviceStatus={state.serviceStatus}
+          isTauri={isTauri}
+          onTabChange={(tab) => dispatch({ type: 'SET_INSPECTOR_TAB', tab })}
+          onRefreshInspect={() => {
+            if (activeWorkspace) void syncWorkspaceInspect(activeWorkspace.workspaceKey);
+          }}
+          onRefreshTasks={async () => {
+            try {
+              const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
+              if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+              const eRes = await transport.rpc<{ jobs?: ExperimentJob[]; configured?: boolean }>(
+                'experiment/list',
+                {},
+              );
+              dispatch({
+                type: 'SET_EXPERIMENTS',
+                jobs: eRes.jobs ?? [],
+                configured: Boolean(eRes.configured),
+              });
+            } catch {
+              // ignore
+            }
+          }}
+          onCreateTask={async (payload) => {
+            await transport.rpc('task/create', {
+              prompt: payload.prompt,
+              clientOperationId: makeClientOperationId('task'),
+              ...(payload.scheduleKind === 'interval'
+                ? { intervalSeconds: payload.intervalSeconds }
+                : { cronExpr: payload.cronExpr }),
+            });
+            const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
+            if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+          }}
+          onTaskAction={async (action, jobId) => {
+            const params =
+              action === 'run-now'
+                ? { jobId, clientOperationId: makeClientOperationId('runnow') }
+                : { jobId };
+            await transport.rpc(`task/${action}`, params);
+            const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
+            if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+          }}
+          onCancelExperiment={async (jobId) => {
+            await transport.rpc('experiment/cancel', { jobId });
+            const eRes = await transport.rpc<{ jobs?: ExperimentJob[]; configured?: boolean }>(
+              'experiment/list',
+              {},
+            );
+            dispatch({
+              type: 'SET_EXPERIMENTS',
+              jobs: eRes.jobs ?? [],
+              configured: Boolean(eRes.configured),
+            });
+          }}
+          onSaveConfig={async (payload) => {
+            try {
+              await transport.rpc('config/model/set', {
+                baseUrl: payload.baseUrl,
+                model: payload.model,
+                wire: payload.wire,
+                ...(payload.apiKey ? { apiKey: payload.apiKey } : {}),
+                ...(payload.keyEnv ? { keyEnv: payload.keyEnv } : {}),
+              });
+              const cfg = await transport.rpc<ConfigStatus>('config/status', {});
+              dispatch({ type: 'SET_CONFIG_STATUS', status: cfg });
+              return { ok: true, detail: '模型配置已保存（连通性需单独测试）' };
+            } catch (err) {
+              return {
+                ok: false,
+                detail: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }}
+          onTestConfig={async () => {
+            try {
+              const res = await transport.rpc<{ reachable?: boolean; detail?: string }>(
+                'config/test',
+                {},
+              );
+              return {
+                reachable: Boolean(res.reachable),
+                detail: res.detail || (res.reachable ? 'TCP 端点可达' : '不可达'),
+              };
+            } catch (err) {
+              return {
+                reachable: false,
+                detail: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }}
+          onGenerateEnrollToken={async () => {
+            try {
+              const res = await transport.rpc<{
+                token?: string;
+                fingerprint?: string;
+                expiresAtMs?: number;
+              }>('node/enroll_token', {});
+              return res;
+            } catch (err) {
+              return { error: err instanceof Error ? err.message : String(err) };
+            }
+          }}
+          onOpenConnectionModal={() => setConnModalOpen(true)}
+        />
+      )}
+
+      <QuickSwitcher
+        open={switcherOpen}
+        workspaces={state.workspaces}
+        threads={state.threads}
+        nodes={state.nodes}
+        splitMode={state.splitMode}
+        theme={state.theme}
+        onClose={() => setSwitcherOpen(false)}
+        onSelect={handleSwitcherSelect}
+      />
+
+      <AddProjectModal
+        open={addProjectOpen}
+        onClose={() => setAddProjectOpen(false)}
+        onSubmit={handleAddProjectSubmit}
+      />
+
+      <ConnectionModal
+        open={connModalOpen}
+        isTauri={isTauri}
+        status={state.daemonStatus}
+        onClose={() => setConnModalOpen(false)}
+        onConnectLocal={async (profile) => {
+          const st = transport.connectProfile
+            ? await transport.connectProfile(profile)
+            : await transport.connect();
+          dispatch({ type: 'SET_DAEMON_STATUS', status: st });
+          if (st.connected) void syncAllSnapshots();
+        }}
+        onConnectRemote={async (opts) => {
+          if (!transport.connectRemote) return;
+          const st = await transport.connectRemote(opts);
+          dispatch({ type: 'SET_DAEMON_STATUS', status: st });
+          if (st.connected) void syncAllSnapshots();
+        }}
+        onDisconnect={async () => {
+          await transport.disconnect();
+        }}
+      />
+
+      {toast && <div className="toast" role="status">{toast}</div>}
+    </div>
+  );
+}
+export default App;
