@@ -198,6 +198,9 @@ target_compile_definitions(lubancode_tests PRIVATE
   LUBANCODE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_features(lubancode_tests PRIVATE cxx_std_23)
 _lubancode_apply_pch(lubancode_tests "${CMAKE_CURRENT_SOURCE_DIR}/support/pch.hpp")
+# main.cpp 须先定义 DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN，再独自包含 doctest；
+# 若强塞测试 PCH，定义落在包含之后，入口便不会生成（LUBANCODE_BUILD_SDK=OFF 腿如 workflow-tsan 会缺 _main）。
+set_source_files_properties(support/main.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 if(MSVC AND CMAKE_GENERATOR MATCHES "^Visual Studio" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
   target_compile_options(lubancode_tests PRIVATE /MP /FS)
 endif()

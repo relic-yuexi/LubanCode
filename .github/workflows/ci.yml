@@ -977,7 +977,9 @@ jobs:
         if: needs.changes.outputs.runner_tests == 'true'
         shell: bash
         run: |
+          [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --start-server || true
           cmake --build build --config Release --target luban_runner_release_tests -j 4
+          [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --stop-server || true
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" -m unittest discover -s scripts/ci/tests -p test_runner_release_gate.py
           "$PY" scripts/ci/check_runner_release.py --build-dir build
@@ -1606,7 +1608,9 @@ jobs:
       - name: Run native Runner Release diagnostics
         if: needs.changes.outputs.runner_tests == 'true'
         run: |
+          [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --start-server || true
           cmake --build build --target luban_runner_release_tests -j "$(nproc)"
+          [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --stop-server || true
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" -m unittest discover -s scripts/ci/tests -p test_runner_release_gate.py
           "$PY" scripts/ci/check_runner_release.py --build-dir build
