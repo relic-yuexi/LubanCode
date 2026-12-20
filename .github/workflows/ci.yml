@@ -302,9 +302,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ needs.changes.outputs.memory_worker }}" == "true" || "${{ needs.changes.outputs.cross_platform }}" == "true" || ( "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ) ]]; then
-            echo 'legs=[{"name":"windows-msvc","os":"windows-latest"},{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
+            echo 'legs=[{"name":"windows-msvc","os":"windows-latest","platform":"windows-x64"},{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]' >> "$GITHUB_OUTPUT"
           else
-            echo 'legs=[{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
+            echo 'legs=[{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]' >> "$GITHUB_OUTPUT"
           fi
 
   # AR-03:workflow 并发面的 ThreadSanitizer 腿。启用 LUBANCODE_TEST_DOMAIN_FILTER=unit/workflows
@@ -703,7 +703,7 @@ jobs:
           if-no-files-found: warn
 
   build-test:
-    needs: changes
+    needs: [changes, lane]
     if: needs.changes.outputs.code == 'true'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -712,7 +712,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.changes.outputs.legs) }}
+        include: ${{ fromJSON(needs.lane.outputs.legs) }}
 
     steps:
       - uses: actions/checkout@v7
