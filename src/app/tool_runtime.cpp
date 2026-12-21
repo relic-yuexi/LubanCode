@@ -868,7 +868,8 @@ ToolRuntime::ToolRuntime(const lubancode::config::Config& config, lubancode::api
     project_root_utf8_ = cwd_utf8;
     if (harness_.features.plugins) {
         if (plan.plugin_trust_path.has_value()) {
-            auto [store, load_error] = lubancode::config::PluginTrustStore::Load(plan.plugin_trust_path);
+            auto [store, load_error] =
+                lubancode::config::PluginTrustStore::Load(tools::PathToUtf8(*plan.plugin_trust_path));
             if (load_error.has_value()) {
                 EmitDiagnostic(diagnose, "plugin.trust_load_failed", ToolAssemblyDiagnosticSeverity::Warning,
                                "plugin.trust", tools::PathToUtf8(*plan.plugin_trust_path), {*load_error}, false);
