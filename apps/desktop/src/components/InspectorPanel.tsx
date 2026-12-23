@@ -8,6 +8,7 @@ import {
   FileDiff,
   FlaskConical,
   GitBranch,
+  Inbox,
   KeyRound,
   Pause,
   Play,
@@ -24,6 +25,8 @@ import type {
   DiffTable,
   ExperimentJob,
   GatewayServiceStatus,
+  IdeaCardRecord,
+  IdeaCounts,
   InspectorTab,
   TaskSummary,
   WorkspaceInspectResult,
@@ -37,6 +40,8 @@ interface InspectorPanelProps {
   inspect?: WorkspaceInspectResult;
   sessionDiffs: DiffTable[];
   tasks: TaskSummary[];
+  ideas: IdeaCardRecord[];
+  ideaCounts: IdeaCounts;
   experiments: ExperimentJob[];
   experimentsConfigured: boolean;
   configStatus: ConfigStatus | null;
@@ -48,6 +53,11 @@ interface InspectorPanelProps {
   onTabChange: (tab: InspectorTab) => void;
   onRefreshInspect: () => void;
   onRefreshTasks: () => void;
+  onRefreshIdeas: () => void;
+  onIdeaAction: (
+    action: 'accept' | 'snooze' | 'dismiss',
+    idea: IdeaCardRecord,
+  ) => Promise<void>;
   onCreateTask: (payload: {
     prompt: string;
     scheduleKind: 'interval' | 'cron';
@@ -167,7 +177,15 @@ export function InspectorPanel(props: InspectorPanelProps) {
           onClick={() => props.onTabChange('tasks')}
         >
           <Clock size={13} />
-          <span>任务与实验</span>
+          <span>任务</span>
+        </button>
+        <button
+          type="button"
+          className={`insp-tab ${tab === 'ideas' ? 'insp-tab-active' : ''}`}
+          onClick={() => props.onTabChange('ideas')}
+        >
+          <Inbox size={13} />
+          <span>收件箱{props.ideaCounts.pending > 0 ? ` (${props.ideaCounts.pending})` : ''}</span>
         </button>
         <button
           type="button"
@@ -175,7 +193,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           onClick={() => props.onTabChange('settings')}
         >
           <Settings2 size={13} />
-          <span>节点与设置</span>
+          <span>设置</span>
         </button>
       </div>
 
@@ -601,6 +619,73 @@ export function InspectorPanel(props: InspectorPanelProps) {
                 </div>
               )}
               {props.channelsHint && <p className="insp-desc">{props.channelsHint}</p>}
+            </div>
+          </div>
+        )}
+
+        {tab === 'ideas' && (
+          <div className="insp-section-stack">
+            <div className="insp-card">
+              <div className="insp-card-head">
+                <span className="insp-card-title">
+                  <Inbox size={13} />
+                  <span>主动收件箱 ({props.ideaCounts.pending})</span>
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn-xs"
+                  onClick={props.onRefreshIdeas}
+                  title="刷新点子卡"
+                >
+                  <RefreshCw size={12} />
+                </button>
+              </div>
+              {props.ideas.length === 0 ? (
+                <div className="insp-empty">
+                  暂无待处理建议。可通过 signal/ingest 注入研发或个人助理信号，或通过 idea/propose 推送只读点子卡。
+                </div>
+              ) : (
+                <div className="insp-section-stack">
+                  {props.ideas.map((idea) => (
+                    <div key={idea.ideaId} className="insp-card">
+                      <div className="insp-card-head">
+                        <span className="insp-card-title">{idea.title}</span>
+                        <span className="badge badge-muted">{idea.riskLevel}</span>
+                      </div>
+                      {idea.summary && <p className="insp-desc">{idea.summary}</p>}
+                      {idea.disclosureHint && (
+                        <p className="insp-desc text-muted">{idea.disclosureHint}</p>
+                      )}
+                      <div style={{ display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn-xs btn-primary"
+                          onClick={() => void props.onIdeaAction('accept', idea)}
+                        >
+                          <Check size={11} />
+                          <span>{idea.proposedPrompt ? '接受并填入' : '接受'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => void props.onIdeaAction('snooze', idea)}
+                        >
+                          <Clock size={11} />
+                          <span>暂缓 1h</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-xs"
+                          onClick={() => void props.onIdeaAction('dismiss', idea)}
+                        >
+                          <Ban size={11} />
+                          <span>忽略</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -1666,6 +1666,7 @@ add_library(lubancode_app STATIC
   src/app/remote_command.cpp
   src/app/assistant_remote_facade.cpp
   src/app/assistant_workspaces.cpp
+  src/app/assistant_proactive.cpp
   src/app/commands/prompt_commands.cpp
   src/app/commands/session_commands.cpp
   src/app/commands/settings_commands.cpp

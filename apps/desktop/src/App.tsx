@@ -22,6 +22,8 @@ import type {
   ExperimentJob,
   ExternalTarget,
   GatewayServiceStatus,
+  IdeaCardRecord,
+  IdeaCounts,
   InspectorTab,
   NodeSummary,
   PaneId,
@@ -96,6 +98,14 @@ export function App() {
   const [connModalOpen, setConnModalOpen] = useState(false);
   const [remoteFullResults, setRemoteFullResults] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<string | null>(null);
+  const [ideas, setIdeas] = useState<IdeaCardRecord[]>([]);
+  const [ideaCounts, setIdeaCounts] = useState<IdeaCounts>({
+    pending: 0,
+    snoozed: 0,
+    accepted: 0,
+    dismissed: 0,
+    expired: 0,
+  });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -103,6 +113,19 @@ export function App() {
       setToast((cur) => (cur === msg ? null : cur));
     }, 3500);
   }, []);
+
+  const syncIdeas = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{ items?: IdeaCardRecord[]; counts?: IdeaCounts }>(
+        'idea/list',
+        { status: 'visible', limit: 50 },
+      );
+      setIdeas(res.items ?? []);
+      if (res.counts) setIdeaCounts(res.counts);
+    } catch {
+      // ignore if daemon doesn't expose idea/* yet
+    }
+  }, [transport]);
 
   // Keep DOM data-theme & localStorage in sync
   useEffect(() => {
@@ -313,9 +336,13 @@ export function App() {
           dispatch({ type: 'SET_DAEMON_STATUS', status: ev.status });
         }
         void syncAllSnapshots();
+        void syncIdeas();
         return;
       }
       if ((ev.kind === 'rpc_event' || ev.kind === 'rpc_request') && ev.method) {
+        if (ev.method === 'idea/updated') {
+          void syncIdeas();
+        }
         dispatch({
           type: 'RPC_EVENT',
           method: ev.method,
@@ -331,6 +358,7 @@ export function App() {
         dispatch({ type: 'SET_DAEMON_STATUS', status });
         if (status.connected) {
           void syncAllSnapshots();
+          void syncIdeas();
         }
       })
       .catch((err) => {
@@ -972,6 +1000,8 @@ export function App() {
           inspect={activeInspect}
           sessionDiffs={sessionDiffs}
           tasks={state.tasks}
+          ideas={ideas}
+          ideaCounts={ideaCounts}
           experiments={state.experiments}
           experimentsConfigured={state.experimentsConfigured}
           configStatus={state.configStatus}
@@ -999,6 +1029,49 @@ export function App() {
               });
             } catch {
               // ignore
+            }
+          }}
+          onRefreshIdeas={() => {
+            void syncIdeas();
+          }}
+          onIdeaAction={async (action, idea) => {
+            try {
+              if (action === 'accept') {
+                await transport.rpc('idea/accept', {
+                  ideaId: idea.ideaId,
+                  expectedRevision: idea.revision,
+                });
+                if (idea.proposedPrompt) {
+                  const paneId = state.focusedPaneId;
+                  const sel = state.panes[paneId];
+                  const draftKey =
+                    sel.targetType === 'remote'
+                      ? `remote:${sel.nodeId}:${sel.sessionId}`
+                      : sel.targetType === 'local'
+                        ? `local:${sel.threadId}`
+                        : `empty:${paneId}`;
+                  dispatch({ type: 'SET_DRAFT', key: draftKey, value: idea.proposedPrompt });
+                  showToast('已接受并填入当前输入框');
+                } else {
+                  showToast('已接受建议');
+                }
+              } else if (action === 'snooze') {
+                await transport.rpc('idea/snooze', {
+                  ideaId: idea.ideaId,
+                  expectedRevision: idea.revision,
+                  snoozeUntilMs: Date.now() + 3600 * 1000,
+                });
+                showToast('已暂缓 1 小时');
+              } else {
+                await transport.rpc('idea/dismiss', {
+                  ideaId: idea.ideaId,
+                  expectedRevision: idea.revision,
+                });
+                showToast('已忽略该建议');
+              }
+              await syncIdeas();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
             }
           }}
           onCreateTask={async (payload) => {
