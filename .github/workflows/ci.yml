@@ -293,7 +293,7 @@ jobs:
   lane:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       legs: ${{ steps.pick.outputs.legs }}
     steps:
