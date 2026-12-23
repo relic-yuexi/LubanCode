@@ -193,7 +193,7 @@ TEST_CASE("remote_command: control token-create, status, nodes and node status l
         ctrl_toml,
         "[control]\n"
         "listen_addr = \"127.0.0.1:7443\"\n"
-        "state_dir = \"" + platform::PathToUtf8(state_dir) + "\"\n"
+        "state_dir = '" + platform::PathToUtf8(state_dir) + "'\n"
         "heartbeat_interval_ms = 5000\n");
 
     const auto help = ExecuteControlCliSubcommand({"--help"});

@@ -311,15 +311,36 @@ std::expected<NormalizedExperimentSpec, ExperimentBridgeError> ValidateAndNormal
         return std::unexpected(ExperimentBridgeError::InvalidConfig);
     }
 
-    const fs::path exe_path = platform::Utf8ToPath(spec.executable);
-    const fs::path cwd_path = platform::Utf8ToPath(spec.cwd);
-    if (!exe_path.is_absolute() || !cwd_path.is_absolute()) {
+    const auto is_posix_abs = [](std::string_view p) {
+        return !p.empty() && p[0] == '/';
+    };
+    const auto is_win_abs = [](std::string_view p) {
+        return p.size() >= 3 &&
+               ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+               p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+    };
+    const auto normalize_abs_path = [&](const std::string& raw) -> std::string {
+        const fs::path p = platform::Utf8ToPath(raw);
+        if (is_posix_abs(raw)) {
+            std::string normalized = p.lexically_normal().generic_string();
+            if (normalized.empty() || normalized[0] != '/') {
+                normalized.insert(normalized.begin(), '/');
+            }
+            return normalized;
+        }
+        return platform::PathToUtf8(p.lexically_normal());
+    };
+    const bool exe_abs = is_posix_abs(spec.executable) || is_win_abs(spec.executable) ||
+                         platform::Utf8ToPath(spec.executable).is_absolute();
+    const bool cwd_abs = is_posix_abs(spec.cwd) || is_win_abs(spec.cwd) ||
+                         platform::Utf8ToPath(spec.cwd).is_absolute();
+    if (!exe_abs || !cwd_abs) {
         return std::unexpected(ExperimentBridgeError::InvalidConfig);
     }
 
     NormalizedExperimentSpec out;
-    out.executable = platform::PathToUtf8(exe_path.lexically_normal());
-    out.cwd = platform::PathToUtf8(cwd_path.lexically_normal());
+    out.executable = normalize_abs_path(spec.executable);
+    out.cwd = normalize_abs_path(spec.cwd);
     std::size_t total_argv_bytes = out.executable.size();
 
     out.args.reserve(spec.args.size());
