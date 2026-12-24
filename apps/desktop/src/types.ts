@@ -1,7 +1,7 @@
 export type ThemeMode = 'dark' | 'light';
 export type SplitMode = 'single' | 'split';
 export type PaneId = 'primary' | 'secondary';
-export type InspectorTab = 'changes' | 'tasks' | 'settings';
+export type InspectorTab = 'changes' | 'tasks' | 'ideas' | 'settings';
 export type ExternalTarget = 'vscode' | 'cursor' | 'zed' | 'terminal' | 'file_manager';
 
 export interface DaemonStatus {
@@ -412,4 +412,33 @@ export interface TransportEventPayload {
   id?: number;
   params?: Record<string, unknown>;
   status?: DaemonStatus;
+}
+
+export interface IdeaCounts {
+  pending: number;
+  snoozed: number;
+  accepted: number;
+  dismissed: number;
+  expired: number;
+}
+
+export interface IdeaCardRecord {
+  ideaId: string;
+  title: string;
+  summary: string;
+  proposedPrompt: string;
+  disclosureHint: string;
+  triggerKind: string;
+  riskLevel: 'read_only' | 'external_action' | 'sensitive' | string;
+  sensitivity: string;
+  sourceSignalIds: string[];
+  dedupeKey: string;
+  status: 'pending' | 'accepted' | 'dismissed' | 'snoozed' | 'expired' | string;
+  revision: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  expiresAtMs: number;
+  snoozeUntilMs: number;
+  acceptedJobId: string;
+  decisionReason: string;
 }

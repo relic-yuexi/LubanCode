@@ -44,6 +44,7 @@
 #include "app/assistant_channels.hpp"
 #include "app/assistant_remote_facade.hpp"
 #include "app/assistant_tasks.hpp"
+#include "app/assistant_proactive.hpp"
 #include "app/assistant_workspaces.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
@@ -1221,9 +1222,18 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     };
     auto workspace_face = std::make_shared<AssistantWorkspaceFace>(std::move(workspace_options));
 
+    // ---- 7e. Proactive signal & idea inbox face ----
+    AssistantProactiveFace::Options proactive_options;
+    proactive_options.state_root = tools::Utf8ToPath(*state_root);
+    proactive_options.event_sink = [event_hub](const std::string& method,
+                                               const nlohmann::json& params) {
+        event_hub->Push(method, params);
+    };
+    auto proactive_face = std::make_shared<AssistantProactiveFace>(std::move(proactive_options));
+
     server_options.extra_method_registrar =
         [config_state, identity, task_face, automation_backend,
-         channel_face, remote_facade, workspace_face,
+         channel_face, remote_facade, workspace_face, proactive_face,
          server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
                                      automation_backend, remote_facade);
@@ -1231,6 +1241,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             RegisterAssistantChannelMethods(dispatcher, channel_face);
             RegisterAssistantRemoteMethods(dispatcher, remote_facade);
             RegisterAssistantWorkspaceMethods(dispatcher, workspace_face);
+            RegisterAssistantProactiveMethods(dispatcher, proactive_face);
             dispatcher.RegisterMethod(
                 kMethodThreadActive,
                 [server_holder](const app_server::IncomingRequest& request,
