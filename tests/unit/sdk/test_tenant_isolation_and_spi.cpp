@@ -40,6 +40,22 @@ std::string PathUtf8(const fs::path& path) {
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
+fs::path IoPath(const fs::path& path) {
+#if defined(_WIN32)
+    const auto abs = fs::absolute(path).lexically_normal();
+    const auto& s = abs.native();
+    if (s.rfind(L"\\\\?\\", 0) == 0 || s.rfind(L"\\\\.\\", 0) == 0) {
+        return abs;
+    }
+    if (s.rfind(L"\\\\", 0) == 0) {
+        return fs::path(L"\\\\?\\UNC\\" + s.substr(2));
+    }
+    return fs::path(L"\\\\?\\" + s);
+#else
+    return path;
+#endif
+}
+
 auth::AuthenticatedSubject MakeUser(const std::string& tenant_id, const std::string& user_id) {
     return auth::AuthenticatedSubject{
         tenant_id,
@@ -395,7 +411,8 @@ TEST_CASE("tenant.v1.Multi-tenant isolation matrix with identical ids and identi
 
     // Corrupt Tenant A's blob file on disk -> Tenant A fails integrity check, Tenant B stays intact.
     std::size_t blob_files_found = 0;
-    for (const auto& entry : fs::recursive_directory_iterator(temp.path / "managed")) {
+    for (const auto& entry : fs::recursive_directory_iterator(
+             IoPath(temp.path / "managed"))) {
         if (entry.is_regular_file() && entry.path().extension() == ".blob") {
             ++blob_files_found;
         }
@@ -404,11 +421,12 @@ TEST_CASE("tenant.v1.Multi-tenant isolation matrix with identical ids and identi
 
     // Find the first blob file belonging to Tenant A via sha256 directory under tenants/.
     const std::string tenant_a_dir = "tenant-" + storage::ComputeSha256Hex("tenant-a");
-    for (const auto& entry : fs::recursive_directory_iterator(temp.path / "managed" / "tenants" / tenant_a_dir)) {
+    for (const auto& entry : fs::recursive_directory_iterator(
+             IoPath(temp.path / "managed" / "tenants" / tenant_a_dir))) {
         if (entry.is_regular_file() && entry.path().extension() == ".blob") {
             std::string flipped = shared_blob_bytes;
             flipped[0] = static_cast<char>(flipped[0] ^ 0x01);
-            std::ofstream out(entry.path(), std::ios::binary | std::ios::trunc);
+            std::ofstream out(IoPath(entry.path()), std::ios::binary | std::ios::trunc);
             out << flipped;
         }
     }
@@ -696,11 +714,13 @@ TEST_CASE("tenant.v1.Path traversal IDs are safely hashed inside managed_root") 
     REQUIRE(rt.CloseSession(sess_ctx).has_value());
 
     // Everything created under temp.path must reside strictly inside managed_root.
-    for (const auto& entry : fs::recursive_directory_iterator(temp.path)) {
-        if (entry.path() == managed_root) {
+    const fs::path io_managed_root = IoPath(managed_root);
+    for (const auto& entry : fs::recursive_directory_iterator(
+             IoPath(temp.path))) {
+        if (entry.path() == io_managed_root) {
             continue;
         }
-        CHECK(IsPathStrictlyInside(managed_root, entry.path()));
+        CHECK(IsPathStrictlyInside(io_managed_root, entry.path()));
     }
     CHECK_FALSE(fs::exists(temp.path / "escape-tenant"));
     CHECK_FALSE(fs::exists(temp.path / "escape-session"));

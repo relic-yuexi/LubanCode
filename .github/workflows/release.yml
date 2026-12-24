@@ -18,7 +18,42 @@ permissions:
   contents: write
 
 jobs:
+  studio-dist:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: build-studio-web-dist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install and build Studio frontend
+        run: |
+          set -eu
+          pnpm --dir apps/desktop install --frozen-lockfile
+          pnpm --dir apps/desktop build
+          for asset in index.html studio.css studio_app.js; do
+            test -s "apps/desktop/dist/$asset" || { echo "缺 apps/desktop/dist/$asset" >&2; exit 1; }
+          done
+
+      - name: Upload Studio web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-web-dist
+          path: apps/desktop/dist/
+          if-no-files-found: error
+          retention-days: 3
+
   build:
+    needs: [studio-dist]
     if: startsWith(github.ref, 'refs/tags/v')
     name: package-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -241,6 +276,12 @@ jobs:
         run: |
           bash scripts/fetch_ripgrep.sh --target dist/lubancode --platform ${{ matrix.name }} --cache build/rg-cache
 
+      - name: Download built Studio frontend dist
+        uses: actions/download-artifact@v4
+        with:
+          name: studio-web-dist
+          path: dist/lubancode/web/studio
+
       - name: Package
         shell: bash
         run: |
@@ -309,6 +350,9 @@ jobs:
             --check
           for asset in index.html assistant.css assistant_core.js assistant_app.js; do
             test -s "$root/web/assistant/$asset" || { echo "包里缺 web/assistant/$asset" >&2; exit 1; }
+          done
+          for asset in index.html studio.css studio_app.js; do
+            test -s "$root/web/studio/$asset" || { echo "包里缺 web/studio/$asset" >&2; exit 1; }
           done
           test -f "$root/THIRD_PARTY_NOTICES.md" || { echo "包里缺 THIRD_PARTY_NOTICES.md" >&2; exit 1; }
           test -f "$root/licenses/ripgrep-MIT.txt" || { echo "包里缺 licenses/ripgrep-MIT.txt" >&2; exit 1; }

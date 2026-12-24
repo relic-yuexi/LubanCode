@@ -872,13 +872,19 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             env_studio_web != nullptr && *env_studio_web != '\0') {
             assets_root = tools::Utf8ToPath(env_studio_web);
         } else if (const auto executable = platform::ExecutablePath(); executable.has_value()) {
+            const std::filesystem::path release_web = executable->parent_path() / "web" / "studio";
             const std::filesystem::path beside_exe =
                 (executable->parent_path() / ".." / "apps" / "desktop" / "dist").lexically_normal();
             std::error_code ec;
-            if (std::filesystem::exists(beside_exe, ec) && !ec) {
-                assets_root = beside_exe;
+            if (std::filesystem::exists(release_web, ec) && !ec) {
+                assets_root = release_web;
             } else {
-                assets_root = std::filesystem::path("apps") / "desktop" / "dist";
+                ec.clear();
+                if (std::filesystem::exists(beside_exe, ec) && !ec) {
+                    assets_root = beside_exe;
+                } else {
+                    assets_root = std::filesystem::path("apps") / "desktop" / "dist";
+                }
             }
         } else {
             assets_root = std::filesystem::path("apps") / "desktop" / "dist";

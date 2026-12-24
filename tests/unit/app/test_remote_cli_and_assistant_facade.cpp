@@ -193,7 +193,7 @@ TEST_CASE("remote_command: control token-create, status, nodes and node status l
         ctrl_toml,
         "[control]\n"
         "listen_addr = \"127.0.0.1:7443\"\n"
-        "state_dir = \"" + platform::PathToUtf8(state_dir) + "\"\n"
+        "state_dir = '" + platform::PathToUtf8(state_dir) + "'\n"
         "heartbeat_interval_ms = 5000\n");
 
     const auto help = ExecuteControlCliSubcommand({"--help"});
@@ -235,7 +235,7 @@ TEST_CASE("remote_command: control token-create, status, nodes and node status l
         "[node]\n"
         "control_url = \"http://127.0.0.1:7443\"\n"
         "credential_env = \"LUBAN_NODE_TEST_TOKEN\"\n"
-        "state_dir = \"" + platform::PathToUtf8(node_state) + "\"\n"
+        "state_dir = '" + platform::PathToUtf8(node_state) + "'\n"
         "node_label = \"worker-a\"\n");
 
     const auto node_help = ExecuteNodeCliSubcommand({"--help"});

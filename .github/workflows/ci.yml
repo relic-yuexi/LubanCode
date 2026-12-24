@@ -293,7 +293,7 @@ jobs:
   lane:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       legs: ${{ steps.pick.outputs.legs }}
     steps:
@@ -302,9 +302,9 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ needs.changes.outputs.memory_worker }}" == "true" || "${{ needs.changes.outputs.cross_platform }}" == "true" || ( "${{ github.event_name }}" == "push" && "${{ github.ref }}" == "refs/heads/main" ) ]]; then
-            echo 'legs=[{"name":"windows-msvc","os":"windows-latest"},{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
+            echo 'legs=[{"name":"windows-msvc","os":"windows-latest","platform":"windows-x64"},{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]' >> "$GITHUB_OUTPUT"
           else
-            echo 'legs=[{"name":"macos-clang","os":"macos-latest"}]' >> "$GITHUB_OUTPUT"
+            echo 'legs=[{"name":"macos-clang","os":"macos-latest","platform":"macos-arm64"}]' >> "$GITHUB_OUTPUT"
           fi
 
   # AR-03:workflow 并发面的 ThreadSanitizer 腿。启用 LUBANCODE_TEST_DOMAIN_FILTER=unit/workflows
@@ -703,7 +703,7 @@ jobs:
           if-no-files-found: warn
 
   build-test:
-    needs: changes
+    needs: [changes, lane]
     if: needs.changes.outputs.code == 'true'
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -712,7 +712,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.changes.outputs.legs) }}
+        include: ${{ fromJSON(needs.lane.outputs.legs) }}
 
     steps:
       - uses: actions/checkout@v7
@@ -779,22 +779,16 @@ jobs:
           if [ '${{ needs.changes.outputs.sdk_tests }}' = 'true' ]; then
             "$PY" scripts/ci/check_sdk_build_closure.py --prepare --build-dir build
           fi
-          COMMON_FLAGS="-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DLUBANCODE_USE_CODELOAD=OFF -DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec -DLUBANCODE_BUILD_SDK=${{ needs.changes.outputs.sdk_tests == 'true' && 'ON' || 'OFF' }} -DLUBANCODE_BUILD_WORKER_HOST=${{ needs.changes.outputs.worker_tests == 'true' && 'ON' || 'OFF' }} -DLUBANCODE_BUILD_EXPERIMENT_RUNNER=${{ needs.changes.outputs.runner_tests == 'true' && 'ON' || 'OFF' }}"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && cmake -B build -S . $COMMON_FLAGS \
-               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
-            echo "configured with vcpkg"
+          COMMON_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DLUBANCODE_ENABLE_PCH=OFF -DLUBANCODE_USE_VCPKG=OFF -DLUBANCODE_USE_CODELOAD=OFF "-DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec" "-DLUBANCODE_BUILD_SDK=${{ needs.changes.outputs.sdk_tests == 'true' && 'ON' || 'OFF' }}" "-DLUBANCODE_BUILD_WORKER_HOST=${{ needs.changes.outputs.worker_tests == 'true' && 'ON' || 'OFF' }}" "-DLUBANCODE_BUILD_EXPERIMENT_RUNNER=${{ needs.changes.outputs.runner_tests == 'true' && 'ON' || 'OFF' }}" "-DCMAKE_C_COMPILER_LAUNCHER=$SCCACHE_BIN" "-DCMAKE_CXX_COMPILER_LAUNCHER=$SCCACHE_BIN")
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake -B build -S . -G Ninja \
+              "${COMMON_FLAGS[@]}" \
+              -DCMAKE_C_COMPILER=cl \
+              -DCMAKE_CXX_COMPILER=cl
           else
             GEN=()
             if command -v ninja >/dev/null 2>&1; then GEN=(-G Ninja); fi
-            cmake -B build -S . "${GEN[@]}" \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DBUILD_TESTING=ON \
-              -DLUBANCODE_ENABLE_PCH=OFF \
-              -DLUBANCODE_USE_VCPKG=OFF \
-              -DLUBANCODE_USE_CODELOAD=OFF \
-              -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
-              -DCMAKE_C_COMPILER_LAUNCHER="$SCCACHE_BIN" \
-              -DCMAKE_CXX_COMPILER_LAUNCHER="$SCCACHE_BIN"
+            cmake -B build -S . "${GEN[@]}" "${COMMON_FLAGS[@]}"
           fi
 
       # SDK 必须从安装前缀被仓库外工程消费，不能用源码树内链接冒充。
@@ -802,7 +796,11 @@ jobs:
         if: needs.changes.outputs.sdk_tests == 'true'
         shell: bash
         run: |
-          cmake --build build --config Release --target lubancore_sdk -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancore_sdk -j 4
+          else
+            cmake --build build --config Release --target lubancore_sdk -j 4
+          fi
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/ci/check_sdk_build_closure.py --build-dir build --source-dir . \
             --config Release --report build/test-evidence/sdk-consumer/build-closure.json
@@ -826,7 +824,11 @@ jobs:
         if: needs.changes.outputs.sdk_tests == 'true'
         shell: bash
         run: |
-          cmake --build build --config Release --target lubancore_sdk_tests -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancore_sdk_tests -j 4
+          else
+            cmake --build build --config Release --target lubancore_sdk_tests -j 4
+          fi
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/ci/check_sdk_focused.py --build-dir build
 
@@ -842,7 +844,11 @@ jobs:
         if: needs.changes.outputs.sdk_tests == 'true'
         shell: bash
         run: |
-          cmake --build build --config Release --target lubancore_host_tests -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target lubancore_host_tests -j 4
+          else
+            cmake --build build --config Release --target lubancore_host_tests -j 4
+          fi
           PY=python3
           command -v python3 >/dev/null 2>&1 || PY=python
           "$PY" scripts/ci/check_sdk_host_parity.py --build-dir build
@@ -858,7 +864,11 @@ jobs:
         if: needs.changes.outputs.runner_tests == 'true'
         shell: bash
         run: |
-          cmake --build build --config Release --target luban-runner -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target luban-runner -j 4
+          else
+            cmake --build build --config Release --target luban-runner -j 4
+          fi
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" -m unittest discover -s scripts/ci/tests -p test_runner_fixture_io.py
           "$PY" scripts/ci/check_installed_process_host.py --build-dir build --host runner
@@ -907,7 +917,11 @@ jobs:
         if: needs.changes.outputs.worker_tests == 'true'
         shell: bash
         run: |
-          cmake --build build --config Release --target luban-worker -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target luban-worker -j 4
+          else
+            cmake --build build --config Release --target luban-worker -j 4
+          fi
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/ci/check_installed_process_host.py --build-dir build --host worker
 
@@ -978,7 +992,11 @@ jobs:
         shell: bash
         run: |
           [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --start-server || true
-          cmake --build build --config Release --target luban_runner_release_tests -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target luban_runner_release_tests -j 4
+          else
+            cmake --build build --config Release --target luban_runner_release_tests -j 4
+          fi
           [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --stop-server || true
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" -m unittest discover -s scripts/ci/tests -p test_runner_release_gate.py
