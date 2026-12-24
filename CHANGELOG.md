@@ -2,15 +2,14 @@
 
 ## [Unreleased]
 
-- **多项目多会话 Studio 工作台与 Tauri v2 桌面壳（#407）。**新增 `lubancode assistant --studio` 与 `apps/desktop/`（React 19 双模工作台 + Tauri v2 跨平台原生壳），支持多项目工作区管理（`workspace/*`）、左右分屏并发会话、`/ws?multiplex=1` 多窗口复用连接、会话级 `cwd` 工具隔离与跨窗口审批同步（`permission/respond` / `permission/resolved`）。
+## [v0.26.283] - 2026-12-24
+
+- **多项目多会话 Studio 工作台、Tauri v2 壳与随包托管（#407/#409）。**新增 `lubancode assistant --studio` 与 `apps/desktop/`（React 19 双模工作台 + Tauri v2 跨平台原生壳），支持多项目工作区管理（`workspace/*`）、左右分屏并发会话、`/ws?multiplex=1` 多窗口复用连接、会话级 `cwd` 工具隔离与跨窗口审批同步；新增 `studio.yml` 多端流水线，并在 `release.yml` 四平台发行包中随包托管 `web/studio`。
 - **LubanCore C++23 SDK、独立实验 Runner 与分布式远端节点（#234）。**交付可嵌入 `LubanCore` SDK（`include/lubancore/`）、`luban-worker` 与跨 Agent 重启存活的 `luban-runner` 实验托管器；打通 `lubancode control` / `lubancode node` 分布式控制与执行节点（真实 `NodeAgentTurnExecutor`、助理内嵌 Control HTTP 与零配置登记绑定、默认 preview + 双门显式 full 结果同步及 `remote/*` 方法面）。
-- **分层 Harness 消融开关与主动智能信号/收件箱原语（#398/#405）。**新增 `--harness-profile` / `--harness-features` / `--harness-tools` / `--hermetic` 评测消融开关，以及 Gateway 层统一 `ContextSignalStore` 与防打扰 `IdeaInboxStore` 引擎合同。
-
-## [v0.26.283] - 2026-11-30
-
+- **主动智能信号/收件箱管道与分层 Harness 消融开关（#398/#405/#410）。**接通 `signal/{ingest,list,digest}` 与 `idea/{propose,list,accept,snooze,dismiss}` RPC（落盘 `signals.jsonl`/`ideas.jsonl`，默认 `internal` 敏感度过滤与 `dedupeKey` 防打扰）及 Studio「收件箱」Tab（接受并填入/暂缓 1h/忽略）；新增 `--harness-profile` / `--harness-features` / `--harness-tools` / `--hermetic` 评测消融开关。
 - **Harness 执行与交互终端增强。**新增 POSIX 交互 PTY 终端会话与屏幕快照工具，补齐单发无人值守适配、墙钟时间预算与收工前验证提醒、工具入参宽松解析兜底、请求流式顺延以及自部署端点上下文窗口探测。
 - **Gateway 主动心跳与 `/effort` 入口。**接通 Gateway 静默心跳、监控探针与 IM 渠道循环；裸敲 `/effort` 直接给出当前值、默认值、声明来源与可选档位，支持单行选择面板与文字概览。
-- **安装脚本与 CLI 输入交互修复。**加固 macOS 与 Linux `install.sh` 变量边界、原子替换与共享 `bin` 目录隔离；修复以 `/` 开头的文件路径被误判为斜杠命令，以及终端输入框与底栏紧贴错位的问题。
+- **跨平台构建、安装脚本与 CLI 交互修复。**修复 Windows MSVC 路径转换、TOML 反斜杠转义、`FileIoPath` 长路径及 `LUBANCODE_ENABLE_PCH=OFF` 下 `doctest` 宏顺序，统一 `build-test` 走 `Ninja + sccache`；加固 macOS/Linux `install.sh` 原子替换与边界处理；修复以 `/` 开头的文件路径被误判为斜杠命令。
 
 ## [v0.26.282] - 2026-09-25
 
