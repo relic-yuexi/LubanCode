@@ -9,6 +9,7 @@
 #include <iostream>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -229,6 +230,56 @@ public:
 private:
     std::atomic<unsigned>& calls_;
 };
+// CI-only sweep plan. The defaults (no environment) keep the original
+// exhaustive single-process sweep with every point's materials archived.
+// LUBANCORE_ALLOCATION_SWEEP_SHARD=i/n      run only this process's share
+// LUBANCORE_ALLOCATION_SWEEP_STRIDE=k       refuse every k-th ordinal (+ last)
+// LUBANCORE_ALLOCATION_MATERIAL_STRIDE=m    archive every m-th ordinal (+ last)
+// The registered CTest environment and the Python gate pin the same plan, so
+// a shard or sample can never silently stand in for a different roster.
+struct AllocationSweepPlan {
+    std::uint64_t shard = 0, shards = 1, stride = 1, material_stride = 1;
+    bool Default() const { return shards == 1 && stride == 1 && material_stride == 1; }
+};
+std::uint64_t ParseAllocationPlanNumber(const std::string& raw, const char* name) {
+    if (raw.empty() || raw.size() > 9 || raw.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error(std::string("malformed allocation sweep plan ") + name);
+    return std::stoull(raw);
+}
+AllocationSweepPlan ReadAllocationSweepPlan() {
+    AllocationSweepPlan plan;
+    const auto positive = [](const char* name) -> std::uint64_t {
+        const char* raw = std::getenv(name);
+        if (!raw) return 1;
+        const auto value = ParseAllocationPlanNumber(raw, name);
+        if (!value) throw std::runtime_error(std::string("allocation sweep plan must be positive: ") + name);
+        return value;
+    };
+    plan.stride = positive("LUBANCORE_ALLOCATION_SWEEP_STRIDE");
+    plan.material_stride = positive("LUBANCORE_ALLOCATION_MATERIAL_STRIDE");
+    if (const char* raw = std::getenv("LUBANCORE_ALLOCATION_SWEEP_SHARD")) {
+        const std::string text(raw);
+        const auto slash = text.find('/');
+        if (slash == std::string::npos) throw std::runtime_error("allocation sweep shard must be i/n");
+        plan.shard = ParseAllocationPlanNumber(text.substr(0, slash), "shard index");
+        plan.shards = ParseAllocationPlanNumber(text.substr(slash + 1), "shard count");
+        if (!plan.shards || plan.shard >= plan.shards) throw std::runtime_error("allocation sweep shard is out of range");
+    }
+    return plan;
+}
+const AllocationSweepPlan& AllocationPlan() {
+    static const AllocationSweepPlan plan = ReadAllocationSweepPlan();
+    return plan;
+}
+bool AllocationOrdinalSampled(std::uint64_t ordinal, std::uint64_t count, std::uint64_t stride) {
+    return stride <= 1 || (ordinal - 1) % stride == 0 || ordinal == count;
+}
+// Shards write disjoint evidence trees so concurrent processes never share a file.
+std::filesystem::path AllocationEvidenceRoot() {
+    std::filesystem::path root(LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT);
+    if (AllocationPlan().shards > 1) root /= "shard-" + std::to_string(AllocationPlan().shard);
+    return root;
+}
 struct ReturnedAllocationFixture {
     std::filesystem::path root;
     std::filesystem::path material_source, material_target;
@@ -240,7 +291,8 @@ struct ReturnedAllocationFixture {
             static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count());
         char folder[32]{};
         std::snprintf(folder, sizeof(folder), "s-%08x-%08x", nonce, serial.fetch_add(1));
-        root = std::filesystem::path(LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT).parent_path() / "a" / folder;
+        const auto scratch = AllocationPlan().shards > 1 ? "a" + std::to_string(AllocationPlan().shard) : std::string("a");
+        root = std::filesystem::path(LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT).parent_path() / scratch / folder;
         std::filesystem::create_directories(root / "cwd");
         std::filesystem::create_directories(root / "resources");
     }
@@ -377,12 +429,12 @@ ReturnedAllocationRun RunReturnedSession(lubancore::detail::testing::AllocationF
     options.backend = std::make_unique<ReturnedAllocationBackend>(gate, port, control);
     auto opened = (*runtime)->OpenSession(std::move(options)); REQUIRE(opened);
     auto session = std::move(*opened); const auto id = session->id();
-    if (record_materials) {
-        fixture.material_source = fixture.SessionDir(id);
-        fixture.material_target = std::filesystem::path(LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT) /
-            (std::to_string(static_cast<unsigned>(path)) + "-" + std::to_string(ordinal)) / id;
-        std::filesystem::create_directories(fixture.material_target);
-    }
+    // Unsampled points keep the target too: their materials are archived only
+    // if the point fails (fixture destructor), never on success.
+    fixture.material_source = fixture.SessionDir(id);
+    fixture.material_target = AllocationEvidenceRoot() /
+        (std::to_string(static_cast<unsigned>(path)) + "-" + std::to_string(ordinal)) / id;
+    if (record_materials) std::filesystem::create_directories(fixture.material_target);
     auto events = session->Subscribe(); REQUIRE(events);
     ReturnedAllocationRun run;
     bool close_faulted = false;
@@ -586,6 +638,8 @@ ReturnedAllocationRun RunReturnedSession(lubancore::detail::testing::AllocationF
         fixture.Archive();
         std::cout << "[sdk-returned-allocation-materials] path=" << static_cast<unsigned>(path)
                   << " ordinal=" << ordinal << " directory=" << nlohmann::json(platform::PathToUtf8(fixture.material_target)).dump() << '\n';
+    } else {
+        fixture.archived = true; // Passed and unsampled: nothing is retained.
     }
     return run;
 }
@@ -611,7 +665,7 @@ TEST_CASE("SDK allocation ownership: real shared image and matching host release
     REQUIRE_FALSE(ec);
     // Preserve this exact loaded SDK for offline hidden-symbol/offset diagnosis.
     // This copy is never loaded, called, or used as a substitute test module.
-    const auto module_copy = std::filesystem::path(LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT) / "module-image.bin";
+    const auto module_copy = AllocationEvidenceRoot() / "module-image.bin";
     std::filesystem::create_directories(module_copy.parent_path());
     std::filesystem::copy_file(expected, module_copy, std::filesystem::copy_options::overwrite_existing, ec);
     REQUIRE_FALSE(ec);
@@ -778,15 +832,27 @@ TEST_CASE("SDK allocation ownership: real shared image and matching host release
         (void)RunReturnedSession(failure, warm_path, 0, false);
         (void)RunReturnedSession(failure, warm_path, 1, false);
     }
+    const auto& plan = AllocationPlan();
+    if (!plan.Default())
+        std::cout << "[sdk-returned-allocation-plan] shard=" << plan.shard << '/' << plan.shards
+                  << " stride=" << plan.stride << " material_stride=" << plan.material_stride << '\n' << std::flush;
     for (const auto path : {ReturnedPath::Success, ReturnedPath::Cancel, ReturnedPath::Close}) {
+        // Every shard measures its own baseline (and archives its materials);
+        // the gate requires all shards to agree on it before merging rosters.
         const auto baseline = RunReturnedSession(failure, path);
         std::cout << "[sdk-returned-allocation-baseline] path=" << static_cast<unsigned>(path)
                   << " allocations=" << baseline.allocations << " refusals=0 retired=1 recovery_calls=0\n";
+        std::uint64_t sampled = 0, points = 0;
         for (std::uint64_t ordinal = 1; ordinal <= baseline.allocations; ++ordinal) {
+            if (!AllocationOrdinalSampled(ordinal, baseline.allocations, plan.stride)) continue;
+            const auto owner = (sampled++ + static_cast<unsigned>(path)) % plan.shards;
+            if (owner != plan.shard) continue;
+            const bool record = AllocationOrdinalSampled(ordinal, baseline.allocations, plan.material_stride);
             CAPTURE(path); CAPTURE(ordinal);
             std::cout << "[sdk-returned-allocation-begin] path=" << static_cast<unsigned>(path)
                       << " ordinal=" << ordinal << '\n' << std::flush;
-            const auto point = RunReturnedSession(failure, path, ordinal);
+            const auto point = RunReturnedSession(failure, path, ordinal, record);
+            ++points;
             std::cout << "[sdk-returned-allocation-point] path=" << static_cast<unsigned>(path)
                       << " ordinal=" << ordinal << " allocations=" << point.allocations
                       << " phase=" << point.phase << " refusals=1 retired=1 recovery_calls=0"
@@ -795,7 +861,7 @@ TEST_CASE("SDK allocation ownership: real shared image and matching host release
                       << " terminals=" << point.terminals << '\n';
         }
         std::cout << "[sdk-returned-allocation-sweep] path=" << static_cast<unsigned>(path)
-                  << " baseline=" << baseline.allocations << " points=" << baseline.allocations << '\n';
+                  << " baseline=" << baseline.allocations << " points=" << points << '\n';
     }
     REQUIRE(failure.restore());
     imports.installed = false;

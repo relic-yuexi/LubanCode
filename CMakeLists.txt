@@ -1018,11 +1018,8 @@ target_compile_features(lubancode_engine PUBLIC cxx_std_23)
 if(LUBANCODE_BUILD_TESTING)
   target_compile_definitions(lubancode_engine PRIVATE LUBANCODE_PRIVATE_SAMPLE_TEST_HOOKS=1)
 endif()
-target_precompile_headers(lubancode_engine PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_engine PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_engine "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_engine)
 
 # runtime:事件合同 + 会话/轮次/命令编排。不认终端(守门见
 # test_app_boundary_gate.cpp),链 engine(agent/config/tools 的内核件)。
@@ -1185,11 +1182,8 @@ if(LUBANCORE_WITH_LUA)
   target_link_libraries(lubancode_runtime PRIVATE lubancode_lua)
 endif()
 target_compile_features(lubancode_runtime PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_runtime PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_runtime PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_runtime)
 
 if(LUBANCODE_BUILD_CLI)
 # Channel/Gateway implementations are host services. Their sole source owners
@@ -1333,11 +1327,8 @@ if(WIN32)
   target_link_libraries(lubancode_channel_host PRIVATE ws2_32 crypt32)
 endif()
 target_compile_features(lubancode_channel_host PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_channel_host PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_channel_host PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_channel_host "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_channel_host)
 
 add_library(lubancode_channel_runtime STATIC
   # 多渠道消息接入单阶段 3:TurnIngress(回合入口统一合同,含渠道事件
@@ -1371,11 +1362,8 @@ target_include_directories(lubancode_channel_runtime PUBLIC
 target_link_libraries(lubancode_channel_runtime PUBLIC
   lubancode_runtime lubancode_channel_host)
 target_compile_features(lubancode_channel_runtime PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_channel_runtime PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_channel_runtime PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_channel_runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_channel_runtime)
 
 # Installation updates belong to the host. Keep this target out of the SDK's
 # engine/runtime dependency graph even in a combined CLI + SDK build.
@@ -1442,11 +1430,8 @@ add_library(lubancode_updater STATIC
 )
 target_link_libraries(lubancode_updater PRIVATE lubancode_engine miniz)
 target_compile_features(lubancode_updater PUBLIC cxx_std_23)
-target_precompile_headers(lubancode_updater PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
-if(MSVC)
-  target_compile_options(lubancode_updater PRIVATE /MP)
-endif()
+_lubancode_apply_pch(lubancode_updater "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
+_lubancode_apply_msvc_mp(lubancode_updater)
 # Terminal platform implementations belong to the CLI host, not SDK internals.
 if(WIN32)
   set(_lubancode_terminal_sources src/platform/console_win.cpp src/platform/clipboard_win.cpp)

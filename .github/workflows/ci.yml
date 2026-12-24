@@ -476,33 +476,73 @@ jobs:
         shell: bash
         run: bash scripts/tests/updater.tests.sh
 
+  # SDK-only 门按 平台 × Lua 档 拆成 6 腿并行(原先一腿串行两档,Windows 3h22m)。
+  # 加速要点:Ninja + sccache(PCH 走强制包含以便命中缓存);分配扫描在 Lua-on
+  # 档全序号分 4 片并行、Lua-off 档按步长抽样;材料按步长抽样归档(失败点仍全留);
+  # 其余册 ctest --parallel 4;Windows 加 Defender 排除。Lua-off 腿须自建一份
+  # Lua-on 安装镜像(无测试,sccache 热)供双镜像恢复核验。
   sdk-only:
     needs: changes
     if: needs.changes.outputs.sdk_tests == 'true'
-    name: sdk-only (${{ matrix.name }})
+    name: sdk-only (${{ matrix.name }}, lua-${{ matrix.profile }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
       LUBANCORE_TEST_RESOURCE_ROOT: ${{ github.workspace }}/rg-stage
     strategy:
       fail-fast: false
       matrix:
+        name: [linux-gcc, macos-clang, windows-msvc]
+        profile: ['on', 'off']
         include:
-          - {name: linux-gcc, os: ubuntu-24.04}
-          - {name: macos-clang, os: macos-latest}
-          - {name: windows-msvc, os: windows-latest}
+          - {name: linux-gcc, os: ubuntu-24.04, platform: linux-x64}
+          - {name: macos-clang, os: macos-latest, platform: macos-arm64}
+          - {name: windows-msvc, os: windows-latest, platform: windows-x64}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Fetch SDK search backend (manifest-pinned)
+      # 分配扫描每点一整轮会话落盘,Windows 上实时扫描是可疑大头;排除失败不致命。
+      - name: Exclude workspace from Windows Defender
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:TEMP, $env:RUNNER_TEMP
+          Add-MpPreference -ExclusionProcess 'cl.exe', 'link.exe', 'cmake.exe', 'ctest.exe', 'ninja.exe', 'sccache.exe'
+
+      - name: Setup sccache
+        shell: bash
+        run: bash scripts/setup_sccache.sh --platform "${{ matrix.platform }}" --bin-dir "$PWD/.cache/sccache-bin" --cache-dir "$PWD/.cache/sccache" --max-size 1500M
+
+      - name: Restore sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/sccache
+          key: sccache-sdk-${{ matrix.name }}-lua-${{ matrix.profile }}-${{ github.sha }}
+          restore-keys: |
+            sccache-sdk-${{ matrix.name }}-lua-${{ matrix.profile }}-
+            sccache-sdk-${{ matrix.name }}-
+
+      # 各步共用的 cmake 包装:Windows 经 vcvars 进 Ninja + cl,其余有 ninja 用 ninja。
+      - name: Write SDK-only cmake helpers
         shell: bash
         run: |
-          case "${{ matrix.name }}" in
-            linux-gcc) platform=linux-x64 ;;
-            macos-clang) platform=macos-arm64 ;;
-            windows-msvc) platform=windows-x64 ;;
-          esac
-          bash scripts/fetch_ripgrep.sh --target rg-stage --platform "$platform" --cache rg-cache
+          cat > .cache/sdk-only-env.sh <<'EOS'
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mvc() { cmd.exe //c scripts\\run_with_msvc.cmd "$@"; }
+            GEN_FLAGS=(-G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl)
+          else
+            mvc() { "$@"; }
+            GEN_FLAGS=()
+            if command -v ninja >/dev/null 2>&1; then GEN_FLAGS=(-G Ninja); fi
+          fi
+          CACHE_FLAGS=(-DLUBANCODE_ENABLE_PCH=OFF "-DCMAKE_C_COMPILER_LAUNCHER=$SCCACHE_BIN" "-DCMAKE_CXX_COMPILER_LAUNCHER=$SCCACHE_BIN")
+          EOS
+
+      - name: Fetch SDK search backend (manifest-pinned)
+        shell: bash
+        run: bash scripts/fetch_ripgrep.sh --target rg-stage --platform "${{ matrix.platform }}" --cache rg-cache
 
       - name: Check SDK validator data fixtures
         shell: bash
@@ -529,6 +569,7 @@ jobs:
           "$PY" -m unittest discover -s scripts/ci/tests -p test_sdk_event_sink_gates.py
           "$PY" -m unittest discover -s scripts/ci/tests -p test_sdk_build_closure.py
           "$PY" -m unittest discover -s scripts/ci/tests -p test_sdk_allocation_qualification_gates.py
+          "$PY" -m unittest discover -s scripts/ci/tests -p test_sdk_allocation_sweep_plan_gates.py
           "$PY" -m unittest discover -s scripts/ci/tests -p test_job_current_integration_paths.py
 
       - name: Pick Linux SDK compiler
@@ -544,10 +585,11 @@ jobs:
           path: |
             build-sdk-only/_deps
             build-sdk-lua-off/_deps
-          key: sdk-only-${{ matrix.name }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v1
-          restore-keys: sdk-only-${{ matrix.name }}-
+          key: sdk-only-${{ matrix.name }}-lua-${{ matrix.profile }}-${{ hashFiles('CMakeLists.txt', 'vcpkg.json') }}-v2
+          restore-keys: sdk-only-${{ matrix.name }}-lua-${{ matrix.profile }}-
 
       - name: Reject a configuration with no product
+        if: matrix.profile == 'on'
         shell: bash
         run: |
           if cmake -S . -B build-no-product -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=OFF -DBUILD_TESTING=OFF > no-product.log 2>&1; then
@@ -561,55 +603,55 @@ jobs:
       - name: Configure SDK-only with tests disabled
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_sdk_only_boundary.py --prepare --build-dir build-sdk-only
-          COMMON_FLAGS="-DCMAKE_BUILD_TYPE=Release -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=ON -DBUILD_TESTING=OFF -DLUBANCODE_USE_CODELOAD=OFF"
-          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && cmake -S . -B build-sdk-only $COMMON_FLAGS \
-               -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
-               -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
+          COMMON_FLAGS=(-DCMAKE_BUILD_TYPE=Release -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=ON -DBUILD_TESTING=OFF -DLUBANCODE_USE_CODELOAD=OFF "-DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec" "${GEN_FLAGS[@]}" "${CACHE_FLAGS[@]}")
+          if [ -n "${VCPKG_INSTALLATION_ROOT:-}" ] && mvc cmake -S . -B build-sdk-only "${COMMON_FLAGS[@]}" \
+               "-DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"; then
             echo 'SDK-only configured with vcpkg'
           else
             rm -rf build-sdk-only/CMakeCache.txt build-sdk-only/CMakeFiles
-            cmake -S . -B build-sdk-only $COMMON_FLAGS -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec"
+            mvc cmake -S . -B build-sdk-only "${COMMON_FLAGS[@]}"
           fi
 
       - name: Build SDK-only default ALL without tests
         shell: bash
-        run: cmake --build build-sdk-only --config Release --parallel 4
+        run: |
+          source .cache/sdk-only-env.sh
+          mvc cmake --build build-sdk-only --config Release --parallel 4
 
       - name: Verify SDK-only target and source boundaries without tests
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_sdk_only_boundary.py --build-dir build-sdk-only --source-dir . \
             --config Release --expect-testing off --lua-profile on --report build-sdk-only/test-evidence/sdk-only/boundary-off.json
           "$PY" scripts/ci/check_sdk_build_closure.py --build-dir build-sdk-only --source-dir . \
             --config Release --lua-profile on --report build-sdk-only/test-evidence/sdk-only/build-closure-off.json
 
+      # Lua-off 腿也要跑:其双镜像恢复核验依赖这份 Lua-on 安装镜像与 consumer-context。
       - name: Install all SDK-only artifacts, relocate and execute consumer
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_installed_sdk.py --build-dir build-sdk-only --install-mode full --lua-profile on
 
+      # Lua-on 档:分配扫描全序号保留,分 4 片供 ctest 并行;材料每 25 点抽 1(失败点全留)。
       - name: Enable SDK-only tests and build default ALL
+        if: matrix.profile == 'on'
         shell: bash
         run: |
-          cmake -S . -B build-sdk-only -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=ON -DBUILD_TESTING=ON
-          cmake --build build-sdk-only --config Release --parallel 4
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
+          mvc cmake -S . -B build-sdk-only -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=ON -DBUILD_TESTING=ON \
+            -DLUBANCORE_ALLOCATION_SWEEP_SHARDS=4 -DLUBANCORE_ALLOCATION_SWEEP_STRIDE=1 -DLUBANCORE_ALLOCATION_MATERIAL_STRIDE=25
+          mvc cmake --build build-sdk-only --config Release --parallel 4
           "$PY" scripts/ci/check_sdk_only_boundary.py --build-dir build-sdk-only --source-dir . \
             --config Release --expect-testing on --lua-profile on --report build-sdk-only/test-evidence/sdk-only/boundary-on.json
           "$PY" scripts/ci/check_sdk_build_closure.py --build-dir build-sdk-only --source-dir . \
             --config Release --lua-profile on --report build-sdk-only/test-evidence/sdk-only/build-closure-on.json
 
-      - name: Run all registered SDK-only tests
-        shell: bash
-        run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/ci/check_sdk_focused.py --build-dir build-sdk-only --sdk-only --lua-profile on
-
       - name: Reject CLI with Lua disabled
+        if: matrix.profile == 'off'
         shell: bash
         run: |
           if cmake -S . -B build-cli-no-lua -DLUBANCODE_BUILD_CLI=ON -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=OFF -DBUILD_TESTING=OFF > cli-no-lua.log 2>&1; then
@@ -623,64 +665,94 @@ jobs:
           grep -q 'LUBANCODE_BUILD_SDK=ON' cli-no-lua.log
 
       - name: Configure Lua-free SDK-only without tests or Lua fetching
+        if: matrix.profile == 'off'
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_sdk_only_boundary.py --prepare --build-dir build-sdk-lua-off
           LUA_FORBIDDEN_SOURCE="$PWD/build-sdk-lua-off/lua-forbidden-source"
           if [ -e "$LUA_FORBIDDEN_SOURCE" ]; then echo 'Lua forbidden override must be absent'; exit 1; fi
           TOOLCHAIN=$(sed -n 's/^CMAKE_TOOLCHAIN_FILE:[^=]*=//p' build-sdk-only/CMakeCache.txt)
           TOOLCHAIN_FLAGS=()
           if [ -n "$TOOLCHAIN" ]; then TOOLCHAIN_FLAGS=("-DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN"); fi
-          cmake -S . -B build-sdk-lua-off -DCMAKE_BUILD_TYPE=Release \
+          mvc cmake -S . -B build-sdk-lua-off -DCMAKE_BUILD_TYPE=Release \
             -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=OFF \
             -DBUILD_TESTING=OFF -DLUBANCODE_USE_CODELOAD=OFF \
-            -DLUBANCODE_BUNDLED_RG_DIR="$PWD/rg-stage/libexec" \
-            -DFETCHCONTENT_SOURCE_DIR_LUA="$LUA_FORBIDDEN_SOURCE" "${TOOLCHAIN_FLAGS[@]}"
+            "-DLUBANCODE_BUNDLED_RG_DIR=$PWD/rg-stage/libexec" \
+            "-DFETCHCONTENT_SOURCE_DIR_LUA=$LUA_FORBIDDEN_SOURCE" "${GEN_FLAGS[@]}" "${CACHE_FLAGS[@]}" "${TOOLCHAIN_FLAGS[@]}"
           if [ -e "$LUA_FORBIDDEN_SOURCE" ] || [ -e build-sdk-lua-off/_deps/lua-src ]; then
             echo 'Lua-free configuration touched Lua source material'
             exit 1
           fi
 
       - name: Build Lua-free SDK-only default ALL without tests
-        shell: bash
-        run: cmake --build build-sdk-lua-off --config Release --parallel 4
-
-      - name: Verify actual Lua-free default ALL graph without tests
+        if: matrix.profile == 'off'
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
+          mvc cmake --build build-sdk-lua-off --config Release --parallel 4
+
+      - name: Verify actual Lua-free default ALL graph without tests
+        if: matrix.profile == 'off'
+        shell: bash
+        run: |
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_sdk_only_boundary.py --build-dir build-sdk-lua-off --source-dir . \
             --config Release --expect-testing off --lua-profile off --report build-sdk-lua-off/test-evidence/sdk-only/boundary-off.json
           "$PY" scripts/ci/check_sdk_build_closure.py --build-dir build-sdk-lua-off --source-dir . \
             --config Release --lua-profile off --report build-sdk-lua-off/test-evidence/sdk-only/build-closure-off.json
 
       - name: Install and relocate Lua-free SDK and verify two-image recovery
+        if: matrix.profile == 'off'
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
           "$PY" scripts/ci/check_installed_sdk.py --build-dir build-sdk-lua-off --install-mode full --lua-profile off \
             --lua-cross-profile-context build-sdk-only/test-evidence/sdk-consumer/consumer-context.json
 
+      # Lua-off 档:分配扫描按步长 50 抽样(首末序号必含),Lua-on 档已全量覆盖。
       - name: Enable Lua-free SDK-only tests and build default ALL
+        if: matrix.profile == 'off'
         shell: bash
         run: |
-          cmake -S . -B build-sdk-lua-off -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=OFF -DBUILD_TESTING=ON
-          cmake --build build-sdk-lua-off --config Release --parallel 4
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          source .cache/sdk-only-env.sh
+          mvc cmake -S . -B build-sdk-lua-off -DLUBANCODE_BUILD_CLI=OFF -DLUBANCODE_BUILD_SDK=ON -DLUBANCORE_WITH_LUA=OFF -DBUILD_TESTING=ON \
+            -DLUBANCORE_ALLOCATION_SWEEP_SHARDS=1 -DLUBANCORE_ALLOCATION_SWEEP_STRIDE=50 -DLUBANCORE_ALLOCATION_MATERIAL_STRIDE=25
+          mvc cmake --build build-sdk-lua-off --config Release --parallel 4
           "$PY" scripts/ci/check_sdk_only_boundary.py --build-dir build-sdk-lua-off --source-dir . \
             --config Release --expect-testing on --lua-profile off --report build-sdk-lua-off/test-evidence/sdk-only/boundary-on.json
           "$PY" scripts/ci/check_sdk_build_closure.py --build-dir build-sdk-lua-off --source-dir . \
             --config Release --lua-profile off --report build-sdk-lua-off/test-evidence/sdk-only/build-closure-on.json
 
-      - name: Run every registered Lua-free SDK-only test
+      - name: Stop sccache and show stats
+        if: always() && env.SCCACHE_BIN != ''
+        shell: bash
+        run: '"$SCCACHE_BIN" --show-stats || true; "$SCCACHE_BIN" --stop-server || true'
+
+      # 构建完即落盘 sccache,测试偶发失败也不丢已编缓存。
+      - name: Save sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/sccache
+          key: sccache-sdk-${{ matrix.name }}-lua-${{ matrix.profile }}-${{ github.sha }}
+
+      - name: Run all registered SDK-only tests
+        if: matrix.profile == 'on'
         shell: bash
         run: |
-          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/ci/check_sdk_focused.py --build-dir build-sdk-lua-off --sdk-only --lua-profile off
+          source .cache/sdk-only-env.sh
+          "$PY" scripts/ci/check_sdk_focused.py --build-dir build-sdk-only --sdk-only --lua-profile on --parallel 4
+
+      - name: Run every registered Lua-free SDK-only test
+        if: matrix.profile == 'off'
+        shell: bash
+        run: |
+          source .cache/sdk-only-env.sh
+          "$PY" scripts/ci/check_sdk_focused.py --build-dir build-sdk-lua-off --sdk-only --lua-profile off --parallel 4
 
       - name: Upload Lua-free graph, consumer and cross-image evidence
-        if: always()
+        if: always() && matrix.profile == 'off'
         uses: actions/upload-artifact@v4
         with:
           name: sdk-lua-off-${{ matrix.name }}
@@ -692,7 +764,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload SDK-only build and runtime evidence
-        if: always()
+        if: always() && matrix.profile == 'on'
         uses: actions/upload-artifact@v4
         with:
           name: sdk-only-${{ matrix.name }}
