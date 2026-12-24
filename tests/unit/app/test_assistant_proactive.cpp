@@ -101,12 +101,12 @@ TEST_CASE("assistant_proactive: signal ingest/list/digest enforce dedupe and sen
     REQUIRE(priv.contains("result"));
     CHECK(priv["result"]["status"] == "added");
 
-    const auto listed = CallRpc(dispatcher, 4, "signal/list", {});
+    const auto listed = CallRpc(dispatcher, 4, "signal/list", nlohmann::json::object());
     REQUIRE(listed.contains("result"));
     REQUIRE(listed["result"]["items"].size() == 1);
     CHECK(listed["result"]["items"][0]["sourceId"] == "github-ci");
 
-    const auto digest = CallRpc(dispatcher, 5, "signal/digest", {});
+    const auto digest = CallRpc(dispatcher, 5, "signal/digest", nlohmann::json::object());
     REQUIRE(digest.contains("result"));
     const std::string text = digest["result"]["digest"].get<std::string>();
     CHECK(text.find("PR #409") != std::string::npos);
@@ -147,6 +147,8 @@ TEST_CASE("assistant_proactive: idea propose/list/snooze/accept/dismiss with CAS
     // Duplicate dedupeKey is suppressed without spamming events.
     const auto dup = CallRpc(dispatcher, 2, "idea/propose", {
         {"title", "Fix PR #409 doctest main macro"},
+        {"summary", "Pass DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN on compile command line"},
+        {"proposedPrompt", "Fix tests/CMakeLists.txt main.cpp macro"},
         {"dedupeKey", "ci:pr-409:main-macro"},
     });
     REQUIRE(dup.contains("result"));
@@ -171,13 +173,13 @@ TEST_CASE("assistant_proactive: idea propose/list/snooze/accept/dismiss with CAS
     const auto rev2 = snoozed["result"]["card"]["revision"].get<std::uint64_t>();
     CHECK(rev2 == 2);
 
-    const auto hidden = CallRpc(dispatcher, 5, "idea/list", {});
+    const auto hidden = CallRpc(dispatcher, 5, "idea/list", nlohmann::json::object());
     REQUIRE(hidden.contains("result"));
     CHECK(hidden["result"]["items"].empty());
 
     // Advance past snooze deadline -> visible again.
     now += 61000;
-    const auto visible = CallRpc(dispatcher, 6, "idea/list", {});
+    const auto visible = CallRpc(dispatcher, 6, "idea/list", nlohmann::json::object());
     REQUIRE(visible.contains("result"));
     REQUIRE(visible["result"]["items"].size() == 1);
 
@@ -194,6 +196,8 @@ TEST_CASE("assistant_proactive: idea propose/list/snooze/accept/dismiss with CAS
     // Re-proposing same dedupeKey remains suppressed after acceptance.
     const auto after_accept = CallRpc(dispatcher, 8, "idea/propose", {
         {"title", "Fix PR #409 doctest main macro"},
+        {"summary", "Pass DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN on compile command line"},
+        {"proposedPrompt", "Fix tests/CMakeLists.txt main.cpp macro"},
         {"dedupeKey", "ci:pr-409:main-macro"},
     });
     REQUIRE(after_accept.contains("result"));
