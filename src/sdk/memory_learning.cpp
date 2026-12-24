@@ -6,7 +6,10 @@
 #include <exception>
 #include <set>
 #include <stdexcept>
+#include <version>
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
 #include <stop_token>
+#endif
 #include <utility>
 #include <variant>
 
@@ -1176,6 +1179,7 @@ public:
         std::function<bool()> cancelled) override {
 #ifdef LUBANCORE_PRIVATE_OPENING_TEST_HOOKS
         if (const auto write_hook = testing::SnapshotLearningCommitWriteHook()) {
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
             std::stop_source stop_src;
             if (cancelled && cancelled()) stop_src.request_stop();
             return mem::commit_testing::CommitProjectUpsert(
@@ -1188,6 +1192,14 @@ public:
                     return result;
                 },
                 stop_src.get_token());
+#else
+            return mem::commit_testing::CommitProjectUpsert(
+                context,
+                request,
+                [&](const fs::path& p, std::string_view content, lubancode::platform::WriteDurability d) {
+                    return (*write_hook)(p, content, d);
+                });
+#endif
         }
 #endif
         return mem::CommitProjectUpsertWithCancellation(context, request, std::move(cancelled));

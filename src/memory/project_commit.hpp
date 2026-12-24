@@ -5,8 +5,11 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
-#include <stop_token>
 #include <string>
+#include <version>
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
+#include <stop_token>
+#endif
 #include <string_view>
 #include <vector>
 
@@ -47,9 +50,14 @@ struct ProjectCommitReceipt {
 
 // Only before mutation may cancellation return NotStarted. A visible topic or
 // an unresolved previous intent stays Indeterminate; the gate never replays it.
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
 ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context,
                                         const SaveRequest& request,
                                         std::stop_token stop = {});
+#else
+ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context,
+                                        const SaveRequest& request);
+#endif
 using ProjectCommitCancellation = std::function<bool()>;
 // A synchronous host may borrow its existing atomic cancellation flag through
 // this predicate. It is invoked only during this call and is never retained.
@@ -76,8 +84,13 @@ namespace commit_testing {
 using WriteFile = std::function<std::expected<platform::AtomicWriteReceipt,
                                              platform::AtomicWriteError>(
     const std::filesystem::path&, std::string_view, platform::WriteDurability)>;
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
 ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context,
                                         const SaveRequest& request, WriteFile write,
                                         std::stop_token stop = {});
+#else
+ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context,
+                                        const SaveRequest& request, WriteFile write);
+#endif
 }  // namespace commit_testing
 }  // namespace lubancode::memory
