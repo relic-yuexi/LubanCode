@@ -644,10 +644,16 @@ ProjectCommitReceipt Run(const ProjectCommitContext& context, const SaveRequest&
 }
 }  // namespace
 
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
 ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context, const SaveRequest& request,
                                         std::stop_token stop) {
     return Run(context, request, platform::AtomicWriteFile, [stop] { return stop.stop_requested(); });
 }
+#else
+ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context, const SaveRequest& request) {
+    return Run(context, request, platform::AtomicWriteFile, {});
+}
+#endif
 ProjectCommitReceipt CommitProjectUpsertWithCancellation(const ProjectCommitContext& context,
                                                         const SaveRequest& request,
                                                         ProjectCommitCancellation cancelled) {
@@ -689,9 +695,16 @@ std::string ProjectCommitRequestSha256(const ProjectCommitContext& context, cons
     return hooks::Sha256Hex(SaveIdentity(context, request).dump());
 }
 namespace commit_testing {
+#if defined(__cpp_lib_jthread) && __cpp_lib_jthread >= 201911L
 ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context, const SaveRequest& request,
                                         WriteFile write, std::stop_token stop) {
     return Run(context, request, write, [stop] { return stop.stop_requested(); });
 }
+#else
+ProjectCommitReceipt CommitProjectUpsert(const ProjectCommitContext& context, const SaveRequest& request,
+                                        WriteFile write) {
+    return Run(context, request, write, {});
+}
+#endif
 }  // namespace commit_testing
 }  // namespace lubancode::memory
