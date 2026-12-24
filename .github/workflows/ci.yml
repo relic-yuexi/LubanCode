@@ -992,7 +992,11 @@ jobs:
         shell: bash
         run: |
           [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --start-server || true
-          cmake --build build --config Release --target luban_runner_release_tests -j 4
+          if [ "${{ matrix.name }}" = "windows-msvc" ]; then
+            cmd.exe //c scripts\\run_with_msvc.cmd cmake --build build --config Release --target luban_runner_release_tests -j 4
+          else
+            cmake --build build --config Release --target luban_runner_release_tests -j 4
+          fi
           [ -z "${SCCACHE_BIN:-}" ] || "$SCCACHE_BIN" --stop-server || true
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" -m unittest discover -s scripts/ci/tests -p test_runner_release_gate.py
