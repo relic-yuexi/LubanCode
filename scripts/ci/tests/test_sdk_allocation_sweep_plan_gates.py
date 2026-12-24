@@ -11,26 +11,26 @@ BASELINES = {"0": 101, "1": 102, "2": 103}
 COMMAND = ["/real build/lubancore_sdk_tests", "--source-file=*test_lubancore_allocation_owner.cpp"]
 
 
-def native_order(plan):
+def native_order(plan, baselines=BASELINES):
     """Independent re-statement of the C++ loop order (not the gate's helper)."""
     rows = []
     for path in range(3):
-        count = BASELINES[str(path)]
+        count = baselines[str(path)]
         sampled = 0
         for ordinal in range(1, count + 1):
             if not (plan["stride"] <= 1 or (ordinal - 1) % plan["stride"] == 0 or ordinal == count):
                 continue
             owner = (sampled + path) % plan["shards"]
             sampled += 1
-            if owner == plan["shard"]:
+            if owner == plan["shard"] or ordinal == count:  # own final ordinal always runs
                 archived = (plan["material_stride"] <= 1 or (ordinal - 1) % plan["material_stride"] == 0
                             or ordinal == count)
                 rows.append((path, ordinal, archived))
     return rows
 
 
-def body(plan, declare=True, drop=None, extra=None):
-    rows = native_order(plan)
+def body(plan, declare=True, drop=None, extra=None, baselines=BASELINES):
+    rows = native_order(plan, baselines)
     if drop is not None:
         rows = [row for row in rows if row[:2] != drop]
     if extra is not None:
@@ -51,19 +51,19 @@ def body(plan, declare=True, drop=None, extra=None):
     root = '/actual build/allocation-matrix/shard-%d' % plan["shard"]
     for path in range(3):
         lines.append('[sdk-returned-allocation-baseline] path=%d allocations=%d refusals=0 retired=1 recovery_calls=0'
-                     % (path, BASELINES[str(path)]))
+                     % (path, baselines[str(path)]))
         lines.append('[sdk-returned-allocation-materials] path=%d ordinal=0 directory=%s'
                      % (path, json.dumps('%s/%d-0/s' % (root, path))))
         mine = [row for row in rows if row[0] == path]
         for _, ordinal, archived in mine:
             lines.append('[sdk-returned-allocation-point] path=%d ordinal=%d allocations=%d phase=2 refusals=1 retired=1 '
                          'recovery_calls=0 state=%d persisted=1 finals=1 observations=1 terminals=%d'
-                         % (path, ordinal, BASELINES[str(path)], 2 if path == 0 else 4, int(path != 2)))
+                         % (path, ordinal, baselines[str(path)], 2 if path == 0 else 4, int(path != 2)))
             if archived:
                 lines.append('[sdk-returned-allocation-materials] path=%d ordinal=%d directory=%s'
                              % (path, ordinal, json.dumps('%s/%d-%d/s' % (root, path, ordinal))))
         lines.append('[sdk-returned-allocation-sweep] path=%d baseline=%d points=%d'
-                     % (path, BASELINES[str(path)], len(mine)))
+                     % (path, baselines[str(path)], len(mine)))
     return '\n'.join(lines)
 
 
@@ -130,13 +130,30 @@ class AllocationSweepPlanGateTests(unittest.TestCase):
             merge_allocation_shards(shards[:2] + [None], plan)
         with self.assertRaises(RuntimeError):
             merge_allocation_shards([shards[1], shards[0], shards[2]], plan)
-        divergent = [dict(shards[0], returned_session_baselines={"0": 100, "1": 102, "2": 103}), *shards[1:]]
+        divergent = [dict(shards[0], returned_session_baselines={"0": 91, "1": 102, "2": 103}), *shards[1:]]
         with self.assertRaises(RuntimeError):
             merge_allocation_shards(divergent, plan)
         duplicated = [shards[0], dict(shards[1], returned_session_points=shards[0]["returned_session_points"]), shards[2]]
         with self.assertRaises(RuntimeError):
             merge_allocation_shards(duplicated, plan)
 
+
+    def test_merge_tolerates_small_cross_process_baseline_drift(self):
+        # Windows measured 4006 in one shard process and 4007 in another.
+        drifted = {"0": 101, "1": 103, "2": 102}
+        for stride in (1, 50):
+            plans = [self.plan(i, 4, stride, 25) for i in range(4)]
+            shards = [check_allocation_owner_native(body(plans[i], baselines=drifted if i == 1 else BASELINES),
+                                                    COMMAND, plans[i]) for i in range(4)]
+            merged = merge_allocation_shards(shards, {"shards": 4, "stride": stride, "material_stride": 25})
+            self.assertEqual(merged["returned_session_baselines"], {"0": 101, "1": 102, "2": 102})
+            self.assertEqual(merged["returned_session_baseline_ceiling"], {"0": 101, "1": 103, "2": 103})
+        far = {"0": 101, "1": 102, "2": 120}
+        plans = [self.plan(i, 4) for i in range(4)]
+        shards = [check_allocation_owner_native(body(plans[i], baselines=far if i == 2 else BASELINES),
+                                                COMMAND, plans[i]) for i in range(4)]
+        with self.assertRaises(RuntimeError):
+            merge_allocation_shards(shards, {"shards": 4, "stride": 1, "material_stride": 1})
 
 if __name__ == "__main__":
     unittest.main()

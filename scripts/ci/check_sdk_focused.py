@@ -236,7 +236,8 @@ def allocation_plan_points(baseline_counts: dict, plan: dict) -> tuple[set, set]
                 continue
             owner = (sampled + int(path)) % plan["shards"]
             sampled += 1
-            if owner != plan["shard"]:
+            # Each shard also runs its own final ordinal (baselines may drift).
+            if owner != plan["shard"] and ordinal != count:
                 continue
             points.add((path, ordinal))
             if _allocation_sampled(ordinal, count, plan["material_stride"]):
@@ -332,21 +333,34 @@ def check_allocation_owner_native(section: str, registered: list[str], plan: dic
     return details
 
 
+ALLOCATION_BASELINE_DRIFT = 4
+
+
 def merge_allocation_shards(shards: list, plan: dict) -> dict:
-    """All shards must share baselines and jointly run exactly the planned sweep once."""
+    """Shards jointly run the planned sweep: every ordinal up to the smallest
+    baseline exactly once (a shard's own final ordinal may repeat), plus each
+    shard's own final ordinal. Separate processes may measure a path baseline a
+    few allocations apart (Windows: 4006/4007), bounded by ALLOCATION_BASELINE_DRIFT."""
     if len(shards) != plan["shards"] or any(entry is None for entry in shards):
         raise RuntimeError("Allocation sweep shard evidence is missing")
-    baselines = shards[0]["returned_session_baselines"]
-    if any(entry["returned_session_baselines"] != baselines for entry in shards):
-        raise RuntimeError("Allocation sweep shards measured different baselines")
     if any(entry.get("allocation_plan", DEFAULT_ALLOCATION_PLAN)["shard"] != index for index, entry in enumerate(shards)):
         raise RuntimeError("Allocation sweep shard evidence is out of order or foreign")
-    full, _ = allocation_plan_points(baselines, {**plan, "shard": 0, "shards": 1})
+    paths = set(shards[0]["returned_session_baselines"])
+    if any(set(entry["returned_session_baselines"]) != paths for entry in shards):
+        raise RuntimeError("Allocation sweep shards measured different paths")
+    low = {path: min(entry["returned_session_baselines"][path] for entry in shards) for path in paths}
+    high = {path: max(entry["returned_session_baselines"][path] for entry in shards) for path in paths}
+    if any(high[path] - low[path] > ALLOCATION_BASELINE_DRIFT for path in paths):
+        raise RuntimeError("Allocation sweep shards measured baselines too far apart")
+    finals = {(str(path), entry["returned_session_baselines"][path]) for entry in shards for path in paths}
     ran = [(str(point["path"]), point["ordinal"]) for entry in shards for point in entry["returned_session_points"]]
-    if len(ran) != len(full) or set(ran) != full:
+    full, _ = allocation_plan_points(low, {**plan, "shard": 0, "shards": 1})
+    counted = [key for key in ran if key not in finals]
+    if not finals <= set(ran) or not full <= set(ran) or len(counted) != len(set(counted)):
         raise RuntimeError("Allocation sweep shards do not jointly cover the planned sweep exactly once")
-    return {"allocation_plan": plan, "returned_session_baselines": baselines,
-            "planned_points": len(full),
+    return {"allocation_plan": plan, "returned_session_baselines": low,
+            "returned_session_baseline_ceiling": high,
+            "planned_points": len(full | finals),
             "ordinary_session_allocation_matrix": "swept" if plan["stride"] == 1 else "sampled",
             "shards": shards}
 

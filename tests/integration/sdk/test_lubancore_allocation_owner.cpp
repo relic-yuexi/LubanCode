@@ -837,8 +837,10 @@ TEST_CASE("SDK allocation ownership: real shared image and matching host release
         std::cout << "[sdk-returned-allocation-plan] shard=" << plan.shard << '/' << plan.shards
                   << " stride=" << plan.stride << " material_stride=" << plan.material_stride << '\n' << std::flush;
     for (const auto path : {ReturnedPath::Success, ReturnedPath::Cancel, ReturnedPath::Close}) {
-        // Every shard measures its own baseline (and archives its materials);
-        // the gate requires all shards to agree on it before merging rosters.
+        // Every shard measures its own baseline (and archives its materials).
+        // Separate processes may measure a baseline a few allocations apart
+        // (observed 4006/4007 on Windows), so besides its round-robin share
+        // each shard always runs its own final ordinal; the gate merges them.
         const auto baseline = RunReturnedSession(failure, path);
         std::cout << "[sdk-returned-allocation-baseline] path=" << static_cast<unsigned>(path)
                   << " allocations=" << baseline.allocations << " refusals=0 retired=1 recovery_calls=0\n";
@@ -846,7 +848,7 @@ TEST_CASE("SDK allocation ownership: real shared image and matching host release
         for (std::uint64_t ordinal = 1; ordinal <= baseline.allocations; ++ordinal) {
             if (!AllocationOrdinalSampled(ordinal, baseline.allocations, plan.stride)) continue;
             const auto owner = (sampled++ + static_cast<unsigned>(path)) % plan.shards;
-            if (owner != plan.shard) continue;
+            if (owner != plan.shard && ordinal != baseline.allocations) continue;
             const bool record = AllocationOrdinalSampled(ordinal, baseline.allocations, plan.material_stride);
             CAPTURE(path); CAPTURE(ordinal);
             std::cout << "[sdk-returned-allocation-begin] path=" << static_cast<unsigned>(path)
