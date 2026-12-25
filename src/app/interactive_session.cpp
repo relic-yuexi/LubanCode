@@ -320,7 +320,7 @@ void TerminalSessionController::StartTitleRefinement(const std::string& first_qu
     inputs.generation = titles_.generation();
     // Token 账本单 A1:精炼请求的旁路桥材料(purpose=title_refine)。
     inputs.trajectory = session_runtime_.trajectory();
-    inputs.trajectory_wire = session_runtime_.wire_name();
+    inputs.trajectory_wire = wire_str;
     inputs.provider = detached.route.provider;
     if (titles_.refiner().Start(std::move(inputs))) {
         // T11-A:Start 已接本次尝试，包括起飞失败终态；物理发送另看 prepared/sent。
@@ -1149,7 +1149,7 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // 子代理派工全接同一口);provider 名照实报当前激活端。
         turn.trajectory_ledger = session_runtime_.trajectory();
         turn.trajectory_provider = active_provider;
-        turn.trajectory_wire = session_runtime_.wire_name();
+        turn.trajectory_wire = wire_str;
         // 异步工具 P2:会话级异步运行时递进 RunTurn(批次闸门/投递规划)。
         turn.async_tool_runtime = session_runtime_.async_tool_runtime();
         turn.mode_gate = [this](const std::string& tool_name, const nlohmann::json& input) {

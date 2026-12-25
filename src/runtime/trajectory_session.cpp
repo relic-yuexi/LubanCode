@@ -1459,6 +1459,49 @@ void TrajectorySessionLedger::NoteQueueExpired(const std::string& item_id, const
     }
 }
 
+std::string TrajectorySessionLedger::RecordQueuedUserMessage(const std::vector<std::string>& texts) {
+    if (texts.empty()) {
+        return {};
+    }
+    if (impl_ == nullptr || !impl_->v3_books.has_value() || impl_->v3_books->writer == nullptr) {
+        return "queued_user.not_v3";
+    }
+    v3::V3Writer* writer = impl_->v3_books->writer;
+    std::string turn_id = OpenMainTurnId().value_or(std::string());
+    if (turn_id.empty()) {
+        turn_id = writer->NewTurnId();
+    }
+    nlohmann::json content;
+    if (texts.size() == 1) {
+        content = nlohmann::json(texts.front());
+    } else {
+        content = nlohmann::json::array();
+        for (const auto& text : texts) {
+            content.push_back(nlohmann::json{{"type", "text"}, {"text", text}});
+        }
+    }
+    v3::MessageDraft draft;
+    draft.message_id_override = writer->NewMessageId();
+    draft.turn_id = turn_id;
+    draft.purpose = v3::MessagePurpose::Conversation;
+    draft.origin = v3::MessageOrigin::Human;
+    draft.display = v3::DisplayMode::Visible;
+    draft.message = nlohmann::json{{"role", "user"}, {"content", std::move(content)}};
+    const auto committed = writer->AppendMessage(std::move(draft), trajectory::Durability::ProcessCrash);
+    if (committed.status != v3::WriteReceipt::Status::Committed) {
+        const std::string err = "queued_user.append_failed:" + committed.error_code;
+        io_errors_->Append(err);
+        return err;
+    }
+    const auto admitted = writer->AdmitMessages({committed.id}, trajectory::Durability::ProcessCrash);
+    if (admitted.status != v3::WriteReceipt::Status::Committed) {
+        const std::string err = "queued_user.admit_failed:" + admitted.error_code;
+        io_errors_->Append(err);
+        return err;
+    }
+    return {};
+}
+
 bool TrajectorySessionLedger::StorageAvailable() const {
     if (impl_ == nullptr || impl_->active == nullptr) {
         return false;

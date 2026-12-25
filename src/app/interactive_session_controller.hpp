@@ -347,7 +347,7 @@ private:
         in.trajectory = session_runtime_.trajectory();
         // Token 账本单 A1:compact 子请求旁路桥的 wire(与主 turn 桥同源,
         // interactive_session.cpp 的 ctx.trajectory_wire)。
-        in.trajectory_wire = session_runtime_.wire_name();
+        in.trajectory_wire = wire_str;
         return in;
     }
     lubancode::app::SessionTailContext MakeTailContext() {
@@ -359,7 +359,7 @@ private:
         tail.theme = &theme;
         // Token 账本单 A1:回合收尾的抽取/按需摘要走旁路桥落轨迹。
         tail.trajectory = session_runtime_.trajectory();
-        tail.trajectory_wire = session_runtime_.wire_name();
+        tail.trajectory_wire = wire_str;
         // 记忆写入调度单 P0:抽取前置门与收口都向这本账报数。
         tail.memory_turns = &memory_turns_;
         // 回合总结异步化单:门过起飞的后台执行器与起飞世代(轮号随回合
