@@ -569,7 +569,29 @@ def unpack_archive(archive_path, dest_dir, declared_size):
                     make_executable(dest)
     else:
         raise UpdaterError("不是 zip 也不是 tar.gz: %s" % archive_path)
+    hoist_single_top_dir(dest_dir)
     return total
+
+
+def hoist_single_top_dir(dest_dir):
+    """发行归档带一层顶层目录(lubancode/);清单不在根而唯一子目录里有时,
+    把该子目录内容提到根,使包根即清单所在。"""
+    if os.path.isfile(os.path.join(dest_dir, install_plan.MANIFEST_NAME)):
+        return
+    entries = os.listdir(dest_dir)
+    if len(entries) != 1:
+        return
+    top = os.path.join(dest_dir, entries[0])
+    if not os.path.isdir(top) or os.path.islink(top):
+        return
+    if not os.path.isfile(os.path.join(top, install_plan.MANIFEST_NAME)):
+        return
+    tmp = dest_dir + ".hoist"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.rename(top, tmp)
+    for name in os.listdir(tmp):
+        os.rename(os.path.join(tmp, name), os.path.join(dest_dir, name))
+    os.rmdir(tmp)
 
 
 def probe_exe(exe_path, expected_version=None, timeout_secs=PROBE_TIMEOUT_SECS):
