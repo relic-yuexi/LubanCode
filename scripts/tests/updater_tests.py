@@ -222,6 +222,27 @@ def section_units():
              updater.version_dirname("1.2.3", "deadbeef" * 8))
     check("dump_json 纯 ASCII", all(ord(c) < 128 for c in updater.dump_json({"k": "中文"})))
 
+    # 发行归档带顶层 lubancode/ 目录:解包后清单必须落在包根
+    base = tempfile.mkdtemp(prefix="lc-wrap-")
+    try:
+        pkg = build_pkg_dir(base, "1.0.0")
+        wrapped = os.path.join(base, "wrapped.tar.gz")
+        with tarfile.open(wrapped, "w:gz") as tf:
+            for dirpath, _d, files in os.walk(pkg):
+                for fname in sorted(files):
+                    full = os.path.join(dirpath, fname)
+                    arc = "lubancode/" + os.path.relpath(full, pkg).replace(os.sep, "/")
+                    info = tf.gettarinfo(full, arcname=arc)
+                    with open(full, "rb") as src:
+                        tf.addfile(info, src)
+        dest = os.path.join(base, "out")
+        updater.unpack_archive(wrapped, dest, os.path.getsize(wrapped))
+        check("顶层 lubancode/ 被提到包根",
+              os.path.isfile(os.path.join(dest, "manifest.json"))
+              and not os.path.exists(os.path.join(dest, "lubancode", "manifest.json")))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
 
 # ---------------------------------------------------------------------------
 # B. 布局与指针
