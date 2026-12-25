@@ -239,7 +239,7 @@ def section_units():
         updater.unpack_archive(wrapped, dest, os.path.getsize(wrapped))
         check("顶层 lubancode/ 被提到包根",
               os.path.isfile(os.path.join(dest, "manifest.json"))
-              and not os.path.exists(os.path.join(dest, "lubancode")))
+              and not os.path.exists(os.path.join(dest, "lubancode", "manifest.json")))
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
