@@ -434,6 +434,11 @@ void TerminalSessionController::DrainFinishedTitleRefinement() {
         }
         return;  // 失败/迟到/场子没了:本地标题保住,不重试
     }
+    {
+        // 精炼标题采纳成功:补一行淡色提示(与失败行同口径加锁,不撕裂输入行)。
+        std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+        TermOut() << theme.stats << trf("cmd.title.refined", session_title) << theme.reset << "\n";
+    }
     // 跨会话名册同步改名(与人工 /title 同一条路)——采纳即改,不等通知。
     peer_wiring_.SetName(session_title);
 }
