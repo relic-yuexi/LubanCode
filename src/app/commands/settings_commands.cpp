@@ -5,6 +5,7 @@
 #include "agent/prompt_assembler.hpp"  // /provider 切换的请求档(prompt_options.wire)
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <iostream>
 
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "api/models.hpp"
+#include "api/reasoning.hpp"
 #include "api/types.hpp"
 #include "cli/console_input.hpp"
 #include "cli/context_window_panel.hpp"  // /effort 单行面板与概览
@@ -1114,6 +1116,20 @@ bool ExecuteProviderSwitch(const std::string& switch_name, const std::string& sw
         TermOut() << trf("cmd.provider.effort_applied", provider->name, provider->model_reasoning_effort)
                   << "\n";
     }
+    // 档位适配:新端/新模型不支持当前档位时映射到最接近的声明档并明报,
+    // 不留给 wire 层静默忽略。declined 模型不动用户偏好(wire 层停发)。
+    if (!current_think->empty()) {
+        const auto* adapt_entry = catalog.FindByProviderAndSlug(provider->name, *current_model);
+        if (adapt_entry != nullptr && !adapt_entry->reasoning.declined) {
+            const auto resolved =
+                lubancode::api::ResolveReasoningEffort(*current_think, adapt_entry->reasoning);
+            if (resolved.adjusted && !resolved.effective.empty()) {
+                TermOut() << "effort: " << *current_think << " → " << resolved.effective << "("
+                          << resolved.reason << ")\n";
+                *current_think = resolved.effective;
+            }
+        }
+    }
     // 切模型重校验(P1):换过去的模型不认 history all(或与关思考档冲突)
     // 就回落 default 并明说,再重建——不把 K2.6 的 keep 状态硬带给 K3/K2.5。
     RevalidateThinkHistoryMode(current_think_history, current_think,
@@ -1281,6 +1297,48 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
             return false;  // 返回 provider 列表
         }
     };
+    // 统一选择:选完 provider 紧接着在该端的模型列表里选模型(provider+model
+    // 一起定),列表拉不到/不足两项就静默回落到该端默认模型。返回空串 = 用默认。
+    // 只在 TTY 面板路径调用,非 TTY 与带显式 model 的快捷路径不受影响。
+    const auto pick_model_for = [&](const std::string& name) -> std::string {
+        const lubancode::config::ProviderConfig* provider =
+            lubancode::config::FindProvider(config.providers, name);
+        if (provider == nullptr) {
+            return std::string();
+        }
+        const lubancode::config::ProviderAuthResolution auth =
+            lubancode::config::ResolveProviderAuth(*provider);
+        const std::string key =
+            auth.status == lubancode::config::ProviderAuthResolution::Status::Ready ? *auth.key : std::string();
+        const auto listed = lubancode::api::ListModels(
+            provider->wire, provider->base_url, key, lubancode::config::kDefaultConnectTimeoutMs,
+            lubancode::config::kDefaultRequestTimeoutSecs,
+            lubancode::config::ResolveEffectiveProviderHeaders(provider->extra_headers, key,
+                                                               provider->user_agent));
+        if (!listed.has_value() || listed->size() < 2) {
+            return std::string();
+        }
+        std::vector<lubancode::cli::ChoiceMenuItem> items;
+        items.reserve(listed->size());
+        std::size_t cursor = 0;
+        for (std::size_t i = 0; i < listed->size(); ++i) {
+            const auto& m = (*listed)[i];
+            items.push_back({m.display_name.empty() ? m.id : m.display_name, m.id});
+            if (m.id == provider->model) {
+                cursor = i;
+            }
+        }
+        lubancode::cli::ChoiceMenuOptions opts;
+        opts.initial_cursor = cursor;
+        opts.hint = tr("cmd.provider.pick_model.hint");
+        TermOut() << trf("cmd.provider.pick_model.title", provider->name) << "
+";
+        const auto picked = lubancode::cli::ReadChoiceMenu(items, opts, theme);
+        if (!picked.has_value() || picked->selected_indices.empty()) {
+            return std::string();  // Esc:保持该端默认模型
+        }
+        return (*listed)[picked->selected_indices.front()].id;
+    };
     // /provider add 向导的收尾自动切:保存成功那一刻切过去(配完即用,
     // 不再要用户手动 /provider switch 一道)。切不动就如实提示并保持旧
     // 连接,不留半切换状态:新端没配默认模型、或缺密钥又在补救页退出,
@@ -1375,7 +1433,7 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                                 lubancode::config::ProviderAuthConflictWarning(*provider)) {
                             TermOut() << *key_warning << "\n";
                         }
-                        execute_switch(picked, "");
+                        execute_switch(picked, pick_model_for(picked));
                         return;
                     }
                 }
@@ -1894,6 +1952,52 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
                 return;
             }
             TermOut() << trf("cmd.provider.removed", command.name, removed->path) << "\n";
+            return;
+        }
+        case lubancode::cli::ProviderCommandAction::Test: {
+            const std::string target = command.name.empty() ? active_provider : command.name;
+            const lubancode::config::ProviderConfig* provider =
+                lubancode::config::FindProvider(config.providers, target);
+            if (provider == nullptr) {
+                TermOut() << trf("cmd.provider.not_found", target) << "\n";
+                return;
+            }
+            const lubancode::config::ProviderAuthResolution auth =
+                lubancode::config::ResolveProviderAuth(*provider);
+            if (auth.status == lubancode::config::ProviderAuthResolution::Status::Missing) {
+                TermOut() << trf("cmd.provider.test.auth_missing", provider->name) << "\n";
+                return;
+            }
+            const std::string key =
+                auth.status == lubancode::config::ProviderAuthResolution::Status::Ready ? *auth.key
+                                                                                         : std::string();
+            TermOut() << trf("cmd.provider.test.running", provider->name, provider->base_url) << "\n";
+            const auto started = std::chrono::steady_clock::now();
+            const auto listed = lubancode::api::ListModels(
+                provider->wire, provider->base_url, key, lubancode::config::kDefaultConnectTimeoutMs,
+                lubancode::config::kDefaultRequestTimeoutSecs,
+                lubancode::config::ResolveEffectiveProviderHeaders(provider->extra_headers, key,
+                                                                   provider->user_agent));
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - started)
+                                        .count();
+            if (!listed.has_value()) {
+                const lubancode::api::Error& error = listed.error();
+                TermOut() << trf("cmd.provider.test.fail", provider->name,
+                                 lubancode::cli::ShortProviderProbeError(error))
+                          << "\n";
+                TermOut() << trf(lubancode::cli::ProviderProbeHintKey(error), provider->name) << "\n";
+                return;
+            }
+            TermOut() << trf("cmd.provider.test.ok", provider->name, listed->size(), elapsed_ms) << "\n";
+            if (!provider->model.empty() && !listed->empty()) {
+                const bool found = std::any_of(listed->begin(), listed->end(), [&](const auto& m) {
+                    return m.id == provider->model;
+                });
+                TermOut() << (found ? trf("cmd.provider.test.model_ok", provider->model)
+                                    : trf("cmd.provider.test.model_missing", provider->model, provider->name))
+                          << "\n";
+            }
             return;
         }
         case lubancode::cli::ProviderCommandAction::Edit: {

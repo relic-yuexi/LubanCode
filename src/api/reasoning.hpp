@@ -124,6 +124,20 @@ ReasoningHistorySupport ReasoningHistorySupportFor(const ReasoningConfig& config
 // 四家 wire 的 toggle/档位翻译一律走这份。
 bool ReasoningEffortIsOff(const std::string& effort, const ReasoningConfig& config);
 
+// 档位适配结果:effective 是该模型真正能用的档位;adjusted 表示与请求不同
+// (调用方据此向用户明报,不许静默);reason 为人话原因。
+struct EffortResolution {
+    std::string effective;
+    bool adjusted = false;
+    std::string reason;
+};
+
+// 把用户请求的档位映射到模型声明支持的档位(纯函数,单测钉):
+//   - 空请求 / 目录未声明档位表 -> 原样,不猜;
+//   - declined 模型 -> 清空并说明(用户偏好另存,切回推理模型再恢复);
+//   - 已声明 -> 原样;否则取次序最接近的声明档(同距取较浅)。
+EffortResolution ResolveReasoningEffort(const std::string& requested, const ReasoningConfig& config);
+
 int ReasoningBudgetForEffort(const ReasoningConfig& config, const std::string& effort,
                              int max_tokens);
 

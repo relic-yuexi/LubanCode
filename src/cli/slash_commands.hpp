@@ -108,7 +108,9 @@ enum class ProviderCommandAction {
     // 容错单:/provider edit <名字> 进向导面板改旧 provider;裸敲 edit(TTY
     // 开选择列表,选中进编辑;非 TTY 给 edit 专用短用法)。
     Edit,
-    EditInteractive
+    EditInteractive,
+    // /provider test [名字]:连通性/鉴权/模型可用性检测,缺省测当前端。
+    Test
 };
 
 struct ParsedProviderCommand {

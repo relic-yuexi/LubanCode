@@ -20,6 +20,7 @@
 #include "cli/terminal_frame.hpp"  // frame::*(TUI 排版批 4:/model 渲染段)
 #include "cli/terminal_port.hpp"
 #include "cli/theme.hpp"
+#include "api/reasoning.hpp"
 #include "config/config.hpp"
 #include "config/model_catalog.hpp"
 #include "config/provider_catalog.hpp"
@@ -391,6 +392,21 @@ void HandleModelCommand(const ModelCommandContext& ctx, const std::string& args)
     // 档案与叠层(model/effort/目录指令/魂一并刷新),下一份
     // 请求带上新模型——前缀指纹从此看得见 model_changed,cache
     // epoch 的账不再瞎(换模型那一份本来就是断前缀)。
+    // 档位适配:新模型不支持当前档位时映射到最接近的声明档并明报,不静默
+    // 留给 wire 层忽略。declined 模型不动用户偏好(wire 层停发,切回即恢复)。
+    std::string effort_adapt_note;
+    if (ctx.current_think != nullptr && !ctx.current_think->empty() && ctx.model_catalog != nullptr &&
+        ctx.active_provider != nullptr) {
+        const auto* entry = ctx.model_catalog->FindByProviderAndSlug(*ctx.active_provider, result.model);
+        if (entry != nullptr && !entry->reasoning.declined) {
+            const auto resolved = lubancode::api::ResolveReasoningEffort(*ctx.current_think, entry->reasoning);
+            if (resolved.adjusted && !resolved.effective.empty()) {
+                effort_adapt_note = "effort: " + *ctx.current_think + " → " + resolved.effective + "(" +
+                                    resolved.reason + ")";
+                *ctx.current_think = resolved.effective;
+            }
+        }
+    }
     if (ctx.sync_request_policy) {
         ctx.sync_request_policy();
     }
@@ -419,6 +435,9 @@ void HandleModelCommand(const ModelCommandContext& ctx, const std::string& args)
     }
     if (result.instructions_replaced) {
         switch_notes.push_back(trf("catalog.apply_instructions", result.model));
+    }
+    if (!effort_adapt_note.empty()) {
+        switch_notes.push_back(effort_adapt_note);
     }
     PrintModelNotice(theme, switch_notes);
     if (write_target.has_value()) {
