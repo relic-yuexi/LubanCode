@@ -686,3 +686,56 @@ TEST_CASE("Responses legacy text alone cannot fabricate a server reasoning item"
     CHECK(body["input"][0]["type"] == "message");
     CHECK(std::get<ThinkingBlock>(request.messages[0].content[0]).text == "legacy text");
 }
+
+TEST_CASE("Responses places instructions in input[0] developer message for gpt-6.2 and gpt-6.3") {
+    for (const char* model : {"gpt-6.2-sol", "gpt-6.3-astra", "GPT-6.3-Astra", "openai/gpt-6.2-astra"}) {
+        Request request;
+        request.model = model;
+        request.system = "system root";
+        Message sys_extra;
+        sys_extra.role = Role::System;
+        sys_extra.content.push_back(TextBlock{"extra system"});
+        request.messages.push_back(sys_extra);
+        Message user;
+        user.role = Role::User;
+        user.content.push_back(TextBlock{"hello"});
+        request.messages.push_back(user);
+
+        WireMessageMap wire_map;
+        const auto body = BuildRequestJson(request, /*native_web_search=*/false, nlohmann::json::object(), &wire_map);
+        CHECK_FALSE(body.contains("instructions"));
+        REQUIRE(body["input"].size() == 2);
+        CHECK(body["input"][0]["type"] == "message");
+        CHECK(body["input"][0]["role"] == "developer");
+        REQUIRE(body["input"][0]["content"].size() == 1);
+        CHECK(body["input"][0]["content"][0]["type"] == "input_text");
+        CHECK(body["input"][0]["content"][0]["text"] == "system root\nextra system");
+        CHECK(body["input"][1]["role"] == "user");
+        CHECK(wire_map.container == "input");
+        CHECK(wire_map.wire_element_count == 2);
+        REQUIRE(wire_map.message_to_wire.size() == 2);
+        CHECK(wire_map.message_to_wire[0].empty());
+        CHECK(wire_map.message_to_wire[1] == std::vector<std::size_t>{1});
+    }
+}
+
+TEST_CASE("Responses keeps top-level instructions for models outside gpt-6.2/6.3") {
+    for (const char* model : {"gpt-6.1-sol", "gpt-5.4", "gpt-6.30-preview", "claude-sonnet-5.5"}) {
+        Request request;
+        request.model = model;
+        request.system = "system root";
+        Message user;
+        user.role = Role::User;
+        user.content.push_back(TextBlock{"hello"});
+        request.messages.push_back(user);
+
+        WireMessageMap wire_map;
+        const auto body = BuildRequestJson(request, /*native_web_search=*/false, nlohmann::json::object(), &wire_map);
+        REQUIRE(body.contains("instructions"));
+        CHECK(body["instructions"] == "system root");
+        REQUIRE(body["input"].size() == 1);
+        CHECK(body["input"][0]["role"] == "user");
+        CHECK(wire_map.wire_element_count == 1);
+        CHECK(wire_map.message_to_wire[0] == std::vector<std::size_t>{0});
+    }
+}

@@ -1,6 +1,8 @@
 #include "api/responses/request.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 
@@ -11,6 +13,32 @@ namespace lubancode::api::responses {
 namespace {
 
 using nlohmann::json;
+
+// On GPT-6.2 / GPT-6.3 Responses API (verified on both api.openai.com and
+// Codex/sub2api relays), top-level `instructions` is appended after `input`
+// and billed uncached every turn. Placing it in input[0] as a `developer`
+// message keeps it inside the cacheable prefix.
+bool UsesCacheableDeveloperPrefix(std::string_view model) {
+    if (const std::size_t slash = model.rfind('/'); slash != std::string_view::npos) {
+        model.remove_prefix(slash + 1);
+    }
+    std::string lower;
+    lower.reserve(model.size());
+    for (unsigned char ch : model) {
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    const auto matches_family = [&lower](std::string_view prefix) {
+        if (lower.rfind(prefix, 0) != 0) {
+            return false;
+        }
+        if (lower.size() == prefix.size()) {
+            return true;
+        }
+        const char next = lower[prefix.size()];
+        return next == '-' || next == '.' || next == '_';
+    };
+    return matches_family("gpt-6.2") || matches_family("gpt-6.3");
+}
 
 // Role -> wire 角色名,共用件(批六归一):responses 的另一角叫 "assistant"。
 std::string WireRole(Role role) {
@@ -150,8 +178,13 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
             }
         }
     }
+    bool prepend_developer_instructions = false;
     if (!instructions.empty()) {
-        body["instructions"] = std::move(instructions);
+        if (UsesCacheableDeveloperPrefix(request.model)) {
+            prepend_developer_instructions = true;
+        } else {
+            body["instructions"] = std::move(instructions);
+        }
     }
 
     // 推理参数(模型协议兼容实录矩阵单 P1 起按方言落线):
@@ -195,6 +228,12 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
     if (wire_map != nullptr) {
         wire_map->container = "input";
         wire_map->message_to_wire.assign(request.messages.size(), {});
+    }
+    if (prepend_developer_instructions) {
+        input.push_back(json{{"type", "message"},
+                             {"role", "developer"},
+                             {"content", json::array({json{{"type", "input_text"},
+                                                           {"text", std::move(instructions)}}})}});
     }
     bool warned_missing_reasoning_item = false;
     const auto replay_thinking = [&](const ThinkingBlock& thinking, Role role) {
