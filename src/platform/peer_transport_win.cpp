@@ -93,36 +93,80 @@ SECURITY_ATTRIBUTES BuildCurrentUserAcl() {
     return sa;
 }
 
-bool WriteAll(HANDLE handle, const char* data, std::size_t size) {
+bool WaitOverlappedIo(HANDLE handle, HANDLE stop_event, OVERLAPPED& ov, DWORD* transferred) {
+    const HANDLE events[2] = {stop_event, ov.hEvent};
+    const DWORD wait = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+    if (wait != WAIT_OBJECT_0 + 1) {
+        CancelIoEx(handle, &ov);
+        DWORD ignored = 0;
+        GetOverlappedResult(handle, &ov, &ignored, TRUE);
+        return false;
+    }
+    return GetOverlappedResult(handle, &ov, transferred, FALSE) != FALSE;
+}
+
+bool WriteAll(HANDLE handle, HANDLE stop_event, const char* data, std::size_t size) {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (event == nullptr) {
+        return false;
+    }
     std::size_t done = 0;
+    bool ok = true;
     while (done < size) {
+        ResetEvent(event);
+        OVERLAPPED ov{};
+        ov.hEvent = event;
         const DWORD chunk = static_cast<DWORD>((std::min)(size - done, static_cast<std::size_t>(1 << 20)));
         DWORD written = 0;
-        if (!WriteFile(handle, data + done, chunk, &written, nullptr) || written == 0) {
-            return false;
+        if (!WriteFile(handle, data + done, chunk, &written, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(handle, stop_event, ov, &written)) {
+                ok = false;
+                break;
+            }
+        }
+        if (written == 0) {
+            ok = false;
+            break;
         }
         done += written;
     }
-    return true;
+    CloseHandle(event);
+    return ok;
 }
 
-bool ReadAll(HANDLE handle, char* data, std::size_t size) {
+bool ReadAll(HANDLE handle, HANDLE stop_event, char* data, std::size_t size) {
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (event == nullptr) {
+        return false;
+    }
     std::size_t done = 0;
+    bool ok = true;
     while (done < size) {
+        ResetEvent(event);
+        OVERLAPPED ov{};
+        ov.hEvent = event;
         const DWORD chunk = static_cast<DWORD>((std::min)(size - done, static_cast<std::size_t>(1 << 20)));
         DWORD read = 0;
-        if (!ReadFile(handle, data + done, chunk, &read, nullptr) || read == 0) {
-            return false;
+        if (!ReadFile(handle, data + done, chunk, &read, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING || !WaitOverlappedIo(handle, stop_event, ov, &read)) {
+                ok = false;
+                break;
+            }
+        }
+        if (read == 0) {
+            ok = false;
+            break;
         }
         done += read;
     }
-    return true;
+    CloseHandle(event);
+    return ok;
 }
 
 // 读一帧:4 字节大端长度 + 正文。超限/读失败返回空。
-std::string ReadFrame(HANDLE handle) {
+std::string ReadFrame(HANDLE handle, HANDLE stop_event) {
     char header[4] = {};
-    if (!ReadAll(handle, header, sizeof(header))) {
+    if (!ReadAll(handle, stop_event, header, sizeof(header))) {
         return {};
     }
     const std::uint32_t length = (static_cast<unsigned char>(header[0]) << 24) |
@@ -133,7 +177,7 @@ std::string ReadFrame(HANDLE handle) {
         return {};
     }
     std::string payload(length, '\0');
-    if (length > 0 && !ReadAll(handle, payload.data(), length)) {
+    if (length > 0 && !ReadAll(handle, stop_event, payload.data(), length)) {
         return {};
     }
     return payload;
@@ -146,6 +190,7 @@ struct PeerPipeServer::Impl {
     std::atomic<bool> stop{false};
     std::atomic<bool> running{false};
     HANDLE listen_pipe = INVALID_HANDLE_VALUE;
+    HANDLE stop_event = nullptr;
     Handler handler;
     std::string endpoint;
 };
@@ -162,12 +207,19 @@ bool PeerPipeServer::Start(const std::string& endpoint, Handler handler) {
     impl_ = new Impl();
     impl_->handler = std::move(handler);
     impl_->endpoint = endpoint;
+    impl_->stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (impl_->stop_event == nullptr) {
+        last_error_ = LastErrorText("CreateEventW(stop)");
+        delete impl_;
+        impl_ = nullptr;
+        return false;
+    }
 
     const std::wstring wide = Utf8ToWide(endpoint);
     SECURITY_ATTRIBUTES sa = BuildCurrentUserAcl();
     SECURITY_ATTRIBUTES* sa_ptr = sa.lpSecurityDescriptor != nullptr ? &sa : nullptr;
     impl_->listen_pipe = CreateNamedPipeW(
-        wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0,
         sa_ptr);
     if (sa.lpSecurityDescriptor != nullptr) {
@@ -176,6 +228,8 @@ bool PeerPipeServer::Start(const std::string& endpoint, Handler handler) {
     }
     if (impl_->listen_pipe == INVALID_HANDLE_VALUE) {
         last_error_ = LastErrorText("CreateNamedPipeW");
+        CloseHandle(impl_->stop_event);
+        impl_->stop_event = nullptr;
         delete impl_;
         impl_ = nullptr;
         return false;
@@ -183,19 +237,43 @@ bool PeerPipeServer::Start(const std::string& endpoint, Handler handler) {
 
     impl_->running.store(true);
     impl_->thread = std::thread([this] {
+        HANDLE connect_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (connect_event == nullptr) {
+            return;
+        }
         while (!impl_->stop.load()) {
-            // 单实例管道:接完一单要重建。listen_pipe 挂着的期间 Stop() 会
-            // CancelIoEx + 关句柄,阻塞中的等待立刻醒。
-            if (!ConnectNamedPipe(impl_->listen_pipe, nullptr) && GetLastError() != ERROR_PIPE_CONNECTED) {
+            // OVERLAPPED ConnectNamedPipe + 手动复位 stop_event:即使 Stop() 抢在
+            // 线程进入 ConnectNamedPipe 之前触发,SetEvent 也能无竞态立刻唤醒。
+            ResetEvent(connect_event);
+            OVERLAPPED ov{};
+            ov.hEvent = connect_event;
+            bool connected = false;
+            if (ConnectNamedPipe(impl_->listen_pipe, &ov)) {
+                connected = true;
+            } else {
+                const DWORD err = GetLastError();
+                if (err == ERROR_PIPE_CONNECTED) {
+                    connected = true;
+                } else if (err == ERROR_IO_PENDING) {
+                    DWORD ignored = 0;
+                    connected = WaitOverlappedIo(impl_->listen_pipe, impl_->stop_event, ov, &ignored);
+                }
+            }
+            if (!connected) {
                 if (impl_->stop.load()) {
                     break;
                 }
                 continue;
             }
             if (impl_->stop.load()) {
+                DisconnectNamedPipe(impl_->listen_pipe);
                 break;
             }
-            const std::string request = ReadFrame(impl_->listen_pipe);
+            const std::string request = ReadFrame(impl_->listen_pipe, impl_->stop_event);
+            if (impl_->stop.load()) {
+                DisconnectNamedPipe(impl_->listen_pipe);
+                break;
+            }
             std::string reply;
             try {
                 if (impl_->handler) {
@@ -208,10 +286,11 @@ bool PeerPipeServer::Start(const std::string& endpoint, Handler handler) {
                 reply = "{\"status\":\"refused\"}";
             }
             const std::string reply_frame = EncodePeerFrame(reply);  // 应答同帧:长度头 + 正文
-            WriteAll(impl_->listen_pipe, reply_frame.data(), reply_frame.size());
+            WriteAll(impl_->listen_pipe, impl_->stop_event, reply_frame.data(), reply_frame.size());
             FlushFileBuffers(impl_->listen_pipe);  // 确保客户端读到全文再断开
             DisconnectNamedPipe(impl_->listen_pipe);
         }
+        CloseHandle(connect_event);
     });
     return true;
 }
@@ -221,6 +300,9 @@ void PeerPipeServer::Stop() {
         return;
     }
     impl_->stop.store(true);
+    if (impl_->stop_event != nullptr) {
+        SetEvent(impl_->stop_event);
+    }
     if (impl_->listen_pipe != INVALID_HANDLE_VALUE) {
         CancelIoEx(impl_->listen_pipe, nullptr);
     }
@@ -230,6 +312,10 @@ void PeerPipeServer::Stop() {
     if (impl_->listen_pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(impl_->listen_pipe);
         impl_->listen_pipe = INVALID_HANDLE_VALUE;
+    }
+    if (impl_->stop_event != nullptr) {
+        CloseHandle(impl_->stop_event);
+        impl_->stop_event = nullptr;
     }
     impl_->running.store(false);
 }

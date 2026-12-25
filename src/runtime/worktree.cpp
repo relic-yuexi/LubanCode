@@ -4,9 +4,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 #include "platform/paths.hpp"    // PathComparisonKey:比较键公共件(审计 P2 候选收编)
@@ -988,11 +991,31 @@ FrozenWorktreeBase FreezeWorktreeBase(const std::filesystem::path& working_direc
     return out;
 }
 
+namespace {
+
+std::shared_ptr<std::mutex> RepositoryWorktreeMutex(const std::filesystem::path& repository_root) {
+    static std::mutex map_mutex;
+    static std::unordered_map<std::string, std::shared_ptr<std::mutex>> mutexes;
+    const std::string key = platform::PathComparisonKey(repository_root);
+    std::lock_guard<std::mutex> guard(map_mutex);
+    auto& entry = mutexes[key];
+    if (!entry) {
+        entry = std::make_shared<std::mutex>();
+    }
+    return entry;
+}
+
+}  // namespace
+
 AgentWorktree CreateAgentWorktree(const std::filesystem::path& repository_root, const std::string& requested_base,
                                   const std::string& requested_base_ref, GitRunner runner) {
     if (!runner) {
         runner = DefaultGitRunner;
     }
+    // 同一仓库并发执行 `git worktree add -b` 会竞争 .git/config.lock 等元数据锁
+    // (macOS 并行隔离测试偶发失败);按仓库路径串行化,不同仓库仍可并行建房。
+    const std::shared_ptr<std::mutex> repo_mutex = RepositoryWorktreeMutex(repository_root);
+    std::lock_guard<std::mutex> repo_lock(*repo_mutex);
     AgentWorktree out;
     // 基线冻结(派工单 §三):优先吃调用方传入的冻结提交;没有就冻结仓库
     // 当前 HEAD。绝不再解析 origin 默认分支——本地领先远端时,子代理会
