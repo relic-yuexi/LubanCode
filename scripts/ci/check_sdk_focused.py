@@ -178,7 +178,75 @@ LUA_PATHS = ("off-and-visible", "four-sessions", "approval", "cancel-and-close",
              "invalid-budget", "bad-declarations", "resume-fresh-vm", "resume-drift", "owned-opening")
 
 
-def check_allocation_owner_native(section: str, registered: list[str]):
+ALLOCATION_TEST = "sdk.focused.lubancore_allocation_owner"
+ALLOCATION_PLAN_KEYS = {"shards": "LUBANCORE_ALLOCATION_SWEEP_SHARDS",
+                        "stride": "LUBANCORE_ALLOCATION_SWEEP_STRIDE",
+                        "material_stride": "LUBANCORE_ALLOCATION_MATERIAL_STRIDE"}
+DEFAULT_ALLOCATION_PLAN = {"shard": 0, "shards": 1, "stride": 1, "material_stride": 1}
+
+
+def read_allocation_plan(entries: dict) -> dict:
+    """Configured CI sweep plan; absent cache entries mean the original exhaustive sweep."""
+    plan = {}
+    for field, key in ALLOCATION_PLAN_KEYS.items():
+        raw = str(entries.get(key, "1"))
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", raw):
+            raise RuntimeError("Allocation sweep plan cache value is not a positive integer: " + key)
+        plan[field] = int(raw)
+    return plan
+
+
+def allocation_test_names(plan: dict) -> list[str]:
+    if plan["shards"] == 1:
+        return [ALLOCATION_TEST]
+    return [f"{ALLOCATION_TEST}.shard{index}" for index in range(plan["shards"])]
+
+
+def allocation_registration_environment(plan: dict, shard: int) -> list[str]:
+    if plan["shards"] > 1:
+        return [f"LUBANCORE_ALLOCATION_SWEEP_SHARD={shard}/{plan['shards']}",
+                f"LUBANCORE_ALLOCATION_SWEEP_STRIDE={plan['stride']}",
+                f"LUBANCORE_ALLOCATION_MATERIAL_STRIDE={plan['material_stride']}"]
+    if plan["stride"] != 1 or plan["material_stride"] != 1:
+        return [f"LUBANCORE_ALLOCATION_SWEEP_STRIDE={plan['stride']}",
+                f"LUBANCORE_ALLOCATION_MATERIAL_STRIDE={plan['material_stride']}"]
+    return []
+
+
+def check_allocation_registration_environment(properties: dict, plan: dict, shard: int) -> None:
+    environment = properties.get("ENVIRONMENT", [])
+    if isinstance(environment, str):
+        environment = [environment]
+    pinned = [entry for entry in environment if str(entry).startswith("LUBANCORE_ALLOCATION_")]
+    if pinned != allocation_registration_environment(plan, shard):
+        raise RuntimeError("Allocation sweep registration environment differs from the configured plan")
+
+
+def _allocation_sampled(ordinal: int, count: int, stride: int) -> bool:
+    return stride <= 1 or (ordinal - 1) % stride == 0 or ordinal == count
+
+
+def allocation_plan_points(baseline_counts: dict, plan: dict) -> tuple[set, set]:
+    """Mirror of the native plan: (points, archived points) owned by plan['shard']."""
+    points, materials = set(), set()
+    for path, count in baseline_counts.items():
+        sampled = 0
+        for ordinal in range(1, count + 1):
+            if not _allocation_sampled(ordinal, count, plan["stride"]):
+                continue
+            owner = (sampled + int(path)) % plan["shards"]
+            sampled += 1
+            # Each shard also runs its own final ordinal (baselines may drift).
+            if owner != plan["shard"] and ordinal != count:
+                continue
+            points.add((path, ordinal))
+            if _allocation_sampled(ordinal, count, plan["material_stride"]):
+                materials.add((path, ordinal))
+    return points, materials
+
+
+def check_allocation_owner_native(section: str, registered: list[str], plan: dict = None):
+    plan = dict(DEFAULT_ALLOCATION_PLAN if plan is None else plan)
     check_native_command(section, registered)
     if len(registered) != 2 or registered[1] != "--source-file=*test_lubancore_allocation_owner.cpp":
         raise RuntimeError("Allocation qualification did not run its original native source")
@@ -189,6 +257,14 @@ def check_allocation_owner_native(section: str, registered: list[str]):
     total, passed, failed = map(int, assertions[0])
     if not total or total != passed or failed or section.count("Test Passed.") != 1:
         raise RuntimeError("Allocation qualification native assertions did not pass")
+    plan_lines = [line for line in section.splitlines() if line.startswith("[sdk-returned-allocation-plan]")]
+    declared = re.findall(r"^\[sdk-returned-allocation-plan\] shard=(\d+)/(\d+) stride=(\d+) material_stride=(\d+)\r?$", section, re.M)
+    if plan == DEFAULT_ALLOCATION_PLAN:
+        if plan_lines:
+            raise RuntimeError("Allocation qualification declared a plan for the exhaustive sweep")
+    elif (len(plan_lines) != 1 or len(declared) != 1 or
+            tuple(map(int, declared[0])) != (plan["shard"], plan["shards"], plan["stride"], plan["material_stride"])):
+        raise RuntimeError("Allocation qualification native plan differs from its registration")
     routes = [tuple(map(int, row)) for row in re.findall(
         r"\[sdk-allocation-owner-route\] (\d+) ([01]) (\d+) (\d+)(?:\r?\n|$)", section)]
     expected = {(kind, sized, size, route) for kind in range(8)
@@ -218,7 +294,7 @@ def check_allocation_owner_native(section: str, registered: list[str]):
         raise RuntimeError("SDK actual returned-Session baselines are missing, empty, duplicated or incomplete")
     baseline_counts = {path: int(count) for path, count in baselines}
     points = re.findall(r"^\[sdk-returned-allocation-point\] path=([012]) ordinal=(\d+) allocations=(\d+) phase=(\d+) refusals=1 retired=1 recovery_calls=0 state=([2345]) persisted=([01]) finals=([01]) observations=([01]) terminals=([01])\r?$", section, re.M)
-    expected_points = {(path, ordinal) for path, count in baseline_counts.items() for ordinal in range(1, count + 1)}
+    expected_points, expected_archived = allocation_plan_points(baseline_counts, plan)
     if (len(points) != len(expected_points) or {(row[0], int(row[1])) for row in points} != expected_points
             or sum(line.startswith("[sdk-returned-allocation-point]") for line in section.splitlines()) != len(points)):
         raise RuntimeError("SDK actual returned-Session refusal sweep omitted, duplicated or substituted a point")
@@ -229,11 +305,12 @@ def check_allocation_owner_native(section: str, registered: list[str]):
                 (path == "2" and terminals != "0")):
             raise RuntimeError("SDK actual returned-Session refusal point has inconsistent count/phase/confirmation")
     sweeps = re.findall(r"^\[sdk-returned-allocation-sweep\] path=([012]) baseline=(\d+) points=(\d+)\r?$", section, re.M)
-    if (len(sweeps) != 3 or set(sweeps) != {(path, str(count), str(count)) for path, count in baseline_counts.items()}
+    per_path = {path: sum(1 for point_path, _ in expected_points if point_path == path) for path in baseline_counts}
+    if (len(sweeps) != 3 or set(sweeps) != {(path, str(count), str(per_path[path])) for path, count in baseline_counts.items()}
             or sum(line.startswith("[sdk-returned-allocation-sweep]") for line in section.splitlines()) != 3):
         raise RuntimeError("SDK actual returned-Session refusal sweep is partial or differs from its own baseline")
     materials = re.findall(r"^\[sdk-returned-allocation-materials\] path=([012]) ordinal=(\d+) directory=(.+)\r?$", section, re.M)
-    expected_materials = expected_points | {(path, 0) for path in baseline_counts}
+    expected_materials = expected_archived | {(path, 0) for path in baseline_counts}
     if (len(materials) != len(expected_materials) or {(path, int(ordinal)) for path, ordinal, _ in materials} != expected_materials
             or sum(line.startswith("[sdk-returned-allocation-materials]") for line in section.splitlines()) != len(materials)):
         raise RuntimeError("SDK actual returned-Session original materials are missing or duplicated")
@@ -245,12 +322,47 @@ def check_allocation_owner_native(section: str, registered: list[str]):
         material_paths.append({"path": path, "ordinal": int(ordinal), "directory": directory})
     if len({row["directory"] for row in material_paths}) != len(material_paths):
         raise RuntimeError("SDK actual returned-Session points borrowed the same original material directory")
-    return {"qualified_paths": len(routes), "actual_image": summaries[0][1],
-            "allocation_refusals": 8, "refusal_scope": "module_port_qualification_and_actual_session_sweep",
-            "returned_session_baselines": baseline_counts,
-            "returned_session_points": [dict(zip(("path", "ordinal", "allocations", "phase", "state", "persisted", "finals", "observations", "terminals"), map(int, row))) for row in points],
-            "returned_session_materials": material_paths,
-            "ordinary_session_allocation_matrix": "swept"}
+    details = {"qualified_paths": len(routes), "actual_image": summaries[0][1],
+               "allocation_refusals": 8, "refusal_scope": "module_port_qualification_and_actual_session_sweep",
+               "returned_session_baselines": baseline_counts,
+               "returned_session_points": [dict(zip(("path", "ordinal", "allocations", "phase", "state", "persisted", "finals", "observations", "terminals"), map(int, row))) for row in points],
+               "returned_session_materials": material_paths,
+               "ordinary_session_allocation_matrix": "swept" if plan["stride"] == 1 else "sampled"}
+    if plan != DEFAULT_ALLOCATION_PLAN:
+        details["allocation_plan"] = plan
+    return details
+
+
+ALLOCATION_BASELINE_DRIFT = 4
+
+
+def merge_allocation_shards(shards: list, plan: dict) -> dict:
+    """Shards jointly run the planned sweep: every ordinal up to the smallest
+    baseline exactly once (a shard's own final ordinal may repeat), plus each
+    shard's own final ordinal. Separate processes may measure a path baseline a
+    few allocations apart (Windows: 4006/4007), bounded by ALLOCATION_BASELINE_DRIFT."""
+    if len(shards) != plan["shards"] or any(entry is None for entry in shards):
+        raise RuntimeError("Allocation sweep shard evidence is missing")
+    if any(entry.get("allocation_plan", DEFAULT_ALLOCATION_PLAN)["shard"] != index for index, entry in enumerate(shards)):
+        raise RuntimeError("Allocation sweep shard evidence is out of order or foreign")
+    paths = set(shards[0]["returned_session_baselines"])
+    if any(set(entry["returned_session_baselines"]) != paths for entry in shards):
+        raise RuntimeError("Allocation sweep shards measured different paths")
+    low = {path: min(entry["returned_session_baselines"][path] for entry in shards) for path in paths}
+    high = {path: max(entry["returned_session_baselines"][path] for entry in shards) for path in paths}
+    if any(high[path] - low[path] > ALLOCATION_BASELINE_DRIFT for path in paths):
+        raise RuntimeError("Allocation sweep shards measured baselines too far apart")
+    finals = {(str(path), entry["returned_session_baselines"][path]) for entry in shards for path in paths}
+    ran = [(str(point["path"]), point["ordinal"]) for entry in shards for point in entry["returned_session_points"]]
+    full, _ = allocation_plan_points(low, {**plan, "shard": 0, "shards": 1})
+    counted = [key for key in ran if key not in finals]
+    if not finals <= set(ran) or not full <= set(ran) or len(counted) != len(set(counted)):
+        raise RuntimeError("Allocation sweep shards do not jointly cover the planned sweep exactly once")
+    return {"allocation_plan": plan, "returned_session_baselines": low,
+            "returned_session_baseline_ceiling": high,
+            "planned_points": len(full | finals),
+            "ordinary_session_allocation_matrix": "swept" if plan["stride"] == 1 else "sampled",
+            "shards": shards}
 
 
 def check_allocation_owner_materials(details, build):
@@ -1447,7 +1559,12 @@ def main():
     parser.add_argument("--config", default="Release")
     parser.add_argument("--sdk-only", action="store_true")
     parser.add_argument("--lua-profile", choices=("on", "off"), default="on")
+    # Registration/listing is unchanged; only the actual run is spread across
+    # processes. RESOURCE_LOCK/RUN_SERIAL registrations still serialize owners.
+    parser.add_argument("--parallel", type=int, default=1)
     args = parser.parse_args()
+    if args.parallel < 1:
+        parser.error("--parallel must be positive")
     build = args.build_dir.resolve()
     evidence = build / "test-evidence" / "sdk-focused"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -1471,7 +1588,9 @@ def main():
     entries = {line.split(":", 1)[0]: line.split("=", 1)[1] for line in cache.splitlines()
                if ":" in line and "=" in line and not line.startswith(("#", "//"))}
     with_lua = read_lua_profile(entries, args.lua_profile)
-    required = focused_roster(REQUIRED, with_lua)
+    allocation_plan = read_allocation_plan(entries)
+    allocation_names = allocation_test_names(allocation_plan)
+    required = (focused_roster(REQUIRED, with_lua) - {ALLOCATION_TEST}) | set(allocation_names)
     tests = json.loads(listed.stdout)["tests"]
     if len(tests) != len(required) or {t["name"] for t in tests} != required:
         raise RuntimeError("SDK test files are missing, duplicated or unexpected")
@@ -1490,7 +1609,9 @@ def main():
         props = {p["name"]: p["value"] for p in test.get("properties", [])}
         if job_stem == owned_file_paths.STEM and (type(props.get("TIMEOUT")) not in (int, float) or props["TIMEOUT"] != 300):
             raise RuntimeError("Owned file paths source must retain its original300s timeout")
-        allocation_owner = test["name"] == "sdk.focused.lubancore_allocation_owner"
+        allocation_owner = test["name"] in allocation_names
+        if allocation_owner:
+            check_allocation_registration_environment(props, allocation_plan, allocation_names.index(test["name"]))
         timeout_ok = float(props.get("TIMEOUT", 0)) == 3600 if allocation_owner else 0 < float(props.get("TIMEOUT", 0)) <= 300
         if (props.get("DISABLED") or "sdk-focused" not in props.get("LABELS", []) or not timeout_ok):
             raise RuntimeError("SDK test is disabled, mislabeled or unbounded: " + test["name"])
@@ -1556,7 +1677,8 @@ def main():
     }, indent=2), encoding="utf-8")
     results = evidence / "results.xml"
     try:
-        subprocess.run(command + ["--output-on-failure", "--no-tests=error",
+        parallel = ["--parallel", str(args.parallel)] if args.parallel > 1 else []
+        subprocess.run(command + parallel + ["--output-on-failure", "--no-tests=error",
                                   "--output-junit", str(results)], check=True)
     finally:
         native_log = build / "Testing" / "Temporary" / "LastTest.log"
@@ -1569,6 +1691,7 @@ def main():
     native_sections = re.split(r'^\d+/\d+ Testing: ([^\r\n]+)\r?$',
         (evidence / "LastTest.log").read_text(encoding="utf-8"), flags=re.M)
     command_job_reports = {}
+    allocation_details = [None] * allocation_plan["shards"]
     named_result_reports = {}
     journal_owner_reports = {}
     model_input_reports = {}
@@ -1585,10 +1708,13 @@ def main():
         if len(commands) != 1:
             raise RuntimeError("SDK source has no unique registered command: " + case.attrib["name"])
         check_native_command(sections[0], commands[0])
-        if case.attrib["name"] == "sdk.focused.lubancore_allocation_owner":
-            details = check_allocation_owner_native(sections[0], commands[0])
+        if case.attrib["name"] in allocation_names:
+            shard = allocation_names.index(case.attrib["name"])
+            details = check_allocation_owner_native(sections[0], commands[0], {**allocation_plan, "shard": shard})
             details["material_receipts"] = check_allocation_owner_materials(details, build)
-            (evidence / "allocation-qualification.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
+            allocation_details[shard] = details
+            if allocation_plan["shards"] == 1:
+                (evidence / "allocation-qualification.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
         job_stem = case.attrib["name"].removeprefix("sdk.focused.")
         if job_stem in command_jobs.SOURCES:
             command_job_reports[case.attrib["name"]] = command_jobs.check_native(sections[0], commands[0], job_stem, os.name)
@@ -1808,6 +1934,9 @@ def main():
                 marker = "[child-adoption-path] " + path
                 if sections[0].splitlines().count(marker) != 1:
                     raise RuntimeError("Child adoption actual path did not finish once: " + path)
+    if allocation_plan["shards"] > 1:
+        merged = merge_allocation_shards(allocation_details, allocation_plan)
+        (evidence / "allocation-qualification.json").write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     print(f"SDK focused: all {len(required)} registered test files executed nonempty native test cases")
 
 

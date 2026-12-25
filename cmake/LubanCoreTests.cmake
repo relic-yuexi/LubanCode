@@ -123,9 +123,12 @@ endif()
 target_compile_definitions(lubancore_sdk_tests PRIVATE
   LUBANCORE_TEST_SHARED_MODULE="$<TARGET_FILE:lubancore_sdk>"
   LUBANCORE_TEST_ALLOCATION_EVIDENCE_ROOT="${CMAKE_BINARY_DIR}/test-evidence/sdk-focused/allocation-matrix")
-target_precompile_headers(lubancore_sdk_tests PRIVATE "${_lubancore_tests_root}/support/pch.hpp")
+_lubancode_apply_pch(lubancore_sdk_tests "${_lubancore_tests_root}/support/pch.hpp")
+# With PCH OFF the header is force-included, so main.cpp needs its doctest
+# implementation macro on the command line (same as lubancode_tests).
 set_source_files_properties("${_lubancore_tests_root}/support/main.cpp"
-  PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  PROPERTIES SKIP_PRECOMPILE_HEADERS ON
+  COMPILE_DEFINITIONS DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN)
 # MSVC appends Release/Debug, beside the SDK DLL and its app-local dependencies.
 set_target_properties(lubancore_sdk_tests PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
@@ -133,7 +136,10 @@ if(WIN32)
   target_link_libraries(lubancore_sdk_tests PRIVATE ws2_32)
 endif()
 if(MSVC)
-  target_compile_options(lubancore_sdk_tests PRIVATE /MP /FS)
+  # /FS keeps concurrent PDB writers safe; /MP only where it helps (VS without
+  # a compiler launcher), since sccache cannot cache multi-file /MP calls.
+  target_compile_options(lubancore_sdk_tests PRIVATE /FS)
+  _lubancode_apply_msvc_mp(lubancore_sdk_tests)
 endif()
 if(TARGET lubancode_tests)
   if(CMAKE_DL_LIBS)
@@ -158,8 +164,33 @@ if(TARGET lubancode_tests)
     LUBANCORE_TEST_JOB_POST_SDK=1
     LUBANCORE_TEST_SEARCH_PROBE="$<TARGET_FILE:lubancore_sdk_search_probe>")
 endif()
+# CI sweep plan for test_lubancore_allocation_owner.cpp. Defaults keep the one
+# original exhaustive registration. SHARDS>1 registers one CTest per shard (each
+# a separate process with its own evidence tree) so ctest --parallel spreads the
+# sweep; STRIDE samples refusal ordinals; MATERIAL_STRIDE samples archived
+# materials. scripts/ci/check_sdk_focused.py reads the same cache values.
+set(LUBANCORE_ALLOCATION_SWEEP_SHARDS 1 CACHE STRING "Allocation refusal sweep CTest shards (CI)")
+set(LUBANCORE_ALLOCATION_SWEEP_STRIDE 1 CACHE STRING "Allocation refusal sweep ordinal stride (CI)")
+set(LUBANCORE_ALLOCATION_MATERIAL_STRIDE 1 CACHE STRING "Allocation refusal material archive stride (CI)")
+foreach(_lubancore_plan_value IN ITEMS ${LUBANCORE_ALLOCATION_SWEEP_SHARDS}
+    ${LUBANCORE_ALLOCATION_SWEEP_STRIDE} ${LUBANCORE_ALLOCATION_MATERIAL_STRIDE})
+  if(NOT _lubancore_plan_value MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR "Allocation sweep plan values must be positive integers")
+  endif()
+endforeach()
+set(_lubancore_allocation_plan_env)
+if(NOT LUBANCORE_ALLOCATION_SWEEP_STRIDE EQUAL 1 OR NOT LUBANCORE_ALLOCATION_MATERIAL_STRIDE EQUAL 1)
+  list(APPEND _lubancore_allocation_plan_env
+    "LUBANCORE_ALLOCATION_SWEEP_STRIDE=${LUBANCORE_ALLOCATION_SWEEP_STRIDE}"
+    "LUBANCORE_ALLOCATION_MATERIAL_STRIDE=${LUBANCORE_ALLOCATION_MATERIAL_STRIDE}")
+endif()
+set(_lubancore_allocation_sharded FALSE)
 foreach(sdk_source IN LISTS LUBANCORE_FOCUSED_TEST_SOURCES)
   get_filename_component(sdk_basename "${sdk_source}" NAME)
+  if(sdk_basename STREQUAL "test_lubancore_allocation_owner.cpp" AND LUBANCORE_ALLOCATION_SWEEP_SHARDS GREATER 1)
+    set(_lubancore_allocation_sharded TRUE)  # registered as shards after this loop
+    continue()
+  endif()
   if(NOT sdk_basename MATCHES "^test_([A-Za-z0-9_]+)\\.cpp$")
     message(FATAL_ERROR "Invalid SDK test filename: ${sdk_basename}")
   endif()
@@ -300,4 +331,32 @@ foreach(sdk_source IN LISTS LUBANCORE_FOCUSED_TEST_SOURCES)
       set_tests_properties("${sdk_test}" PROPERTIES ENVIRONMENT "${sdk_test_environment}")
     endif()
   endif()
+  if(sdk_basename STREQUAL "test_lubancore_allocation_owner.cpp" AND _lubancore_allocation_plan_env)
+    set_property(TEST "${sdk_test}" APPEND PROPERTY ENVIRONMENT ${_lubancore_allocation_plan_env})
+  endif()
 endforeach()
+# Sharded allocation sweep registration (see the plan cache values above).
+if(_lubancore_allocation_sharded)
+  set(sdk_basename "test_lubancore_allocation_owner.cpp")
+  math(EXPR _lubancore_last_shard "${LUBANCORE_ALLOCATION_SWEEP_SHARDS} - 1")
+  foreach(_lubancore_shard RANGE 0 ${_lubancore_last_shard})
+    set(_lubancore_shard_test "sdk.focused.lubancore_allocation_owner.shard${_lubancore_shard}")
+    add_test(NAME "${_lubancore_shard_test}"
+      COMMAND lubancore_sdk_tests "--source-file=*${sdk_basename}")
+    # COST starts the long shards first; no shared lock, each shard owns
+    # allocation-matrix/shard-<i> and a private scratch root.
+    set_tests_properties("${_lubancore_shard_test}" PROPERTIES
+      LABELS "sdk-focused" TIMEOUT 3600 COST 100000
+      ENVIRONMENT "LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS=0")
+    set_property(TEST "${_lubancore_shard_test}" APPEND PROPERTY ENVIRONMENT
+      "LUBANCORE_ALLOCATION_SWEEP_SHARD=${_lubancore_shard}/${LUBANCORE_ALLOCATION_SWEEP_SHARDS}"
+      "LUBANCORE_ALLOCATION_SWEEP_STRIDE=${LUBANCORE_ALLOCATION_SWEEP_STRIDE}"
+      "LUBANCORE_ALLOCATION_MATERIAL_STRIDE=${LUBANCORE_ALLOCATION_MATERIAL_STRIDE}")
+    if(TEST "integration.sdk.lubancore_allocation_owner")
+      set_tests_properties("${_lubancore_shard_test}" PROPERTIES RESOURCE_LOCK "sdk-allocation-matrix")
+    endif()
+  endforeach()
+  if(TEST "integration.sdk.lubancore_allocation_owner")
+    set_tests_properties("integration.sdk.lubancore_allocation_owner" PROPERTIES TIMEOUT 3600 RESOURCE_LOCK "sdk-allocation-matrix")
+  endif()
+endif()
