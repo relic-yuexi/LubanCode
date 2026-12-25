@@ -400,3 +400,69 @@ TEST_CASE("v3 通知写失败: 报错不落半截账,阻断门拦住 prepared") 
     request.messages.push_back(UserMessage("继续"));
     CHECK(turn->OnRequestPrepared(request, agent::RequestPreparedContext{}).empty());
 }
+
+TEST_CASE("v3 queued user message: persisted as human conversation message and admitted to chain") {
+    EnvGuard v3gate("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
+    const auto root = FreshRoot("queued-user");
+
+    auto opened = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(opened.has_value());
+    TrajectorySessionLedger& ledger = *opened;
+
+    auto turn = ledger.NewTurnBridge(TrajectoryTurnBridge::Identity{"ccmf", "openai-responses", "terminal"});
+    REQUIRE(turn != nullptr);
+    turn->BeginTurn("turn-1", "external_user");
+    turn->RecordInput(UserMessage("initial question"));
+
+    const std::string steering_text =
+        "[用户排队消息] 用户在上一只工具执行期间补了话,按排队顺序接上,不另起新任务:\n还有这个";
+    const std::string err = ledger.RecordQueuedUserMessage({steering_text});
+    CHECK(err.empty());
+
+    const auto stream = trajectory::v3::FindV3SessionStream(ledger.session_dir());
+    REQUIRE(stream.has_value());
+    const auto lines = StreamLines(*stream);
+
+    const nlohmann::json* found = nullptr;
+    for (const auto& line : lines) {
+        if (line.value("type", std::string()) != "message") continue;
+        if (line.value("origin", std::string()) != "human") continue;
+        if (line.value("purpose", std::string()) != "conversation") continue;
+        if (!line.contains("message") || !line.at("message").is_object()) continue;
+        const auto& msg = line.at("message");
+        if (msg.value("role", std::string()) == "user" && msg.value("content", std::string()) == steering_text) {
+            found = &line;
+            break;
+        }
+    }
+    REQUIRE(found != nullptr);
+    CHECK(found->value("turnId", std::string()) == "turn-1");
+    const std::string msg_id = found->value("messageId", std::string());
+    REQUIRE_FALSE(msg_id.empty());
+
+    // Next request must include the queued message ref in inputMessageRefs.
+    api::Request request;
+    request.model = "gpt-6.3-astra";
+    request.system = "你是 LubanCode,读写跑都走工具。";
+    request.messages.push_back(UserMessage("initial question"));
+    request.messages.push_back(UserMessage(steering_text));
+    const std::string req_id = turn->OnRequestPrepared(request, agent::RequestPreparedContext{});
+    REQUIRE_FALSE(req_id.empty());
+
+    bool ref_seen = false;
+    for (const auto& line : StreamLines(*stream)) {
+        if (line.value("kind", std::string()) == "model.request.prepared" &&
+            line.value("requestId", std::string()) == req_id) {
+            const auto& refs = line.at("payload").at("inputMessageRefs");
+            for (const auto& ref : refs) {
+                if (ref.get<std::string>() == msg_id) {
+                    ref_seen = true;
+                }
+            }
+        }
+    }
+    CHECK(ref_seen);
+
+    const auto verify = trajectory::v3::VerifyV3File(*stream);
+    CHECK(verify.ok);
+}

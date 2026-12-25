@@ -1238,19 +1238,24 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
                 lubancode::api::Message inject;
                 inject.role = lubancode::api::Role::User;
                 std::vector<lubancode::cli::QueueId> claimed_ids;
+                std::vector<std::string> injected_texts;
+                injected_texts.reserve(queued.size());
                 for (const auto& item : queued) {
-                    inject.content.push_back(lubancode::api::TextBlock{
+                    std::string text =
                         "[用户排队消息] 用户在上一只工具执行期间补了话,按排队顺序接上,不另起新任务:\n" +
-                        item.text});
+                        item.text;
+                    inject.content.push_back(lubancode::api::TextBlock{text});
+                    injected_texts.push_back(std::move(text));
                     claimed_ids.push_back(item.id);
                 }
                 // 送走的即出档(路径二):快照事件行记当前活队列,已注入的
-                // 不在里头,resume 不复活已送出的消息。崩在这之后的半轮里,
-                // 消息本体也已在 history 落盘路上(PersistNewMessages)。
+                // 不在里头,resume 不复活已送出的消息。
                 // P0-4 排队账(§5.5)/P3 状态机:注入消息已成形,committed 在
-                // 这落锤(Claimed→出队,不会再退还)。
+                // 这落锤(Claimed→出队,不会再退还)。PersistNewMessages 已在
+                // P0-6 删除,这里直接把用户补话正文落进 v3 轨迹并接进上下文链。
                 SessionSteeringQueue().MarkCommitted(claimed_ids);
                 if (session_runtime_.trajectory() != nullptr) {
+                    session_runtime_.trajectory()->RecordQueuedUserMessage(injected_texts);
                     for (const auto& item : queued) {
                         session_runtime_.trajectory()->NoteQueueDequeued(
                             lubancode::cli::QueueItemId(item.id), "tool_boundary_delivery");

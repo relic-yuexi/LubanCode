@@ -451,6 +451,11 @@ public:
     void NoteQueueDequeued(const std::string& item_id, const std::string& reason = {});
     void NoteQueueCancelled(const std::string& item_id, const std::string& reason);
     void NoteQueueExpired(const std::string& item_id, const std::string& reason = {});
+    // Tool-boundary steering messages are injected into memory after the turn's
+    // initial user message; persist them as visible Human Conversation messages
+    // and admit them into the active v3 context chain so JSONL/resume/export keep them.
+    // Returns empty string on success, or a stable error code string on failure.
+    std::string RecordQueuedUserMessage(const std::vector<std::string>& texts);
 
     // ---- P0-4:容量与存储(§12.2) ----
     // 磁盘 reserve 门(storage_exhausted 的判据)。reserve 字节数用 §13
