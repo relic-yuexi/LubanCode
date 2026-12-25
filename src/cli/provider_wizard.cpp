@@ -1414,14 +1414,14 @@ std::string ShortProviderProbeError(const api::Error& error) { return ShortModel
 
 std::string ProviderProbeHintKey(const api::Error& error) {
     if (error.kind != api::ErrorKind::HttpStatus) {
-        return cmd.provider.test.hint_network;
+        return "cmd.provider.test.hint_network";
     }
     const int status = error.http_status;
-    if (status == 401 || status == 403) return cmd.provider.test.hint_401;
-    if (status == 404) return cmd.provider.test.hint_404;
-    if (status == 429) return cmd.provider.test.hint_429;
-    if (status >= 500) return cmd.provider.test.hint_5xx;
-    return cmd.provider.test.hint_other;
+    if (status == 401 || status == 403) return "cmd.provider.test.hint_401";
+    if (status == 404) return "cmd.provider.test.hint_404";
+    if (status == 429) return "cmd.provider.test.hint_429";
+    if (status >= 500) return "cmd.provider.test.hint_5xx";
+    return "cmd.provider.test.hint_other";
 }
 
 }  // namespace lubancode::cli
