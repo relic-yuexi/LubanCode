@@ -13,7 +13,7 @@ namespace lubancode::app {
 #ifdef LUBANCODE_BUILD_VERSION
 inline constexpr std::string_view kVersion = LUBANCODE_BUILD_VERSION;
 #else
-inline constexpr std::string_view kVersion = "0.26.283";
+inline constexpr std::string_view kVersion = "0.26.284";
 #endif
 
 }  // namespace lubancode::app
