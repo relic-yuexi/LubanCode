@@ -1331,8 +1331,7 @@ void HandleProviderCommand(const std::string& args, lubancode::config::Config& c
         lubancode::cli::ChoiceMenuOptions opts;
         opts.initial_cursor = cursor;
         opts.hint = tr("cmd.provider.pick_model.hint");
-        TermOut() << trf("cmd.provider.pick_model.title", provider->name) << "
-";
+        TermOut() << trf("cmd.provider.pick_model.title", provider->name) << "\n";
         const auto picked = lubancode::cli::ReadChoiceMenu(items, opts, theme);
         if (!picked.has_value() || picked->selected_indices.empty()) {
             return std::string();  // Esc:保持该端默认模型
