@@ -893,3 +893,13 @@ TEST_CASE("ParseSlashCommand & ParseProviderCommand: /user-agent (/ua) 与 provi
     CHECK(add_ua.action == cli::ProviderCommandAction::Add);
     CHECK(add_ua.user_agent == "kimi-cli");
 }
+
+TEST_CASE("ParseProviderCommand: /provider test 缺省名与指定名") {
+    const auto bare = cli::ParseProviderCommand("test");
+    CHECK(bare.action == cli::ProviderCommandAction::Test);
+    CHECK(bare.name.empty());
+    const auto named = cli::ParseProviderCommand("test acme");
+    CHECK(named.action == cli::ProviderCommandAction::Test);
+    CHECK(named.name == "acme");
+    CHECK(cli::ParseProviderCommand("test a b").action == cli::ProviderCommandAction::Invalid);
+}

@@ -157,6 +157,66 @@ bool ReasoningEffortIsOff(const std::string& effort, const ReasoningConfig& conf
     return !DeclaresEffortLevel(config, "minimal");
 }
 
+namespace {
+
+// 从浅到深的规范次序;未知档位名不在表内,按原样处理。
+int EffortRank(const std::string& lowered) {
+    static const char* const kOrder[] = {"none", "minimal", "low", "medium", "high", "xhigh", "extra", "max"};
+    for (int i = 0; i < static_cast<int>(sizeof(kOrder) / sizeof(kOrder[0])); ++i) {
+        if (lowered == kOrder[i]) return i;
+    }
+    return -1;
+}
+
+}  // namespace
+
+EffortResolution ResolveReasoningEffort(const std::string& requested, const ReasoningConfig& config) {
+    EffortResolution out;
+    out.effective = requested;
+    if (requested.empty()) {
+        return out;  // 未设档位:不发推理参数,无需适配
+    }
+    if (config.declined) {
+        out.effective.clear();
+        out.adjusted = true;
+        out.reason = "该模型不使用推理档位";
+        return out;
+    }
+    if (config.supported_efforts.empty()) {
+        return out;  // 目录没声明档位表:不猜,原样放行
+    }
+    const std::string lower = LowerReasoningEffort(requested);
+    if (DeclaresEffortLevel(config, lower)) {
+        return out;
+    }
+    if (lower == "auto") {
+        return out;  // auto 按字面发给服务端(缓存前缀要稳定,档位不许被悄悄改写)
+    }
+    const int want = EffortRank(lower);
+    std::string best;
+    if (want >= 0) {
+        // 取已声明档位中次序最接近者;同距优先较浅(省钱,不意外烧 token)。
+        int best_distance = 1 << 20;
+        for (const auto& declared : config.supported_efforts) {
+            const int rank = EffortRank(LowerReasoningEffort(declared));
+            if (rank < 0) continue;
+            const int distance = rank > want ? rank - want : want - rank;
+            if (distance < best_distance || (distance == best_distance && rank < EffortRank(LowerReasoningEffort(best)))) {
+                best_distance = distance;
+                best = declared;
+            }
+        }
+    }
+    if (best.empty()) {
+        // 请求档不在序表内(自定义档位名)且模型不认:回落到声明表里最中间的一档。
+        best = config.supported_efforts[config.supported_efforts.size() / 2];
+    }
+    out.effective = best;
+    out.adjusted = true;
+    out.reason = "该模型不支持 " + requested;
+    return out;
+}
+
 ReasoningHistorySupport ReasoningHistorySupportFor(const ReasoningConfig& config) {
     // 方言声明了请求控制就以它为准(哪怕是 replay=always 的模型——声明
     // 了 thinking_keep 说明这家的保留要客户端显式请求,与固定开启分家)。

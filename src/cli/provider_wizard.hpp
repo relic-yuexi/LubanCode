@@ -128,4 +128,12 @@ std::string DefaultKeyEnvForWire(config::Wire wire);
 // 用户按 Enter 明确确认,绝不凭地址暗自判定。
 bool IsLocalBaseUrl(const std::string& base_url);
 
+// /provider test 用的纯函数:探测失败的短摘要(状态码/类别 + 一小段正文),
+// 与向导拉模型失败页同一口径。
+std::string ShortProviderProbeError(const api::Error& error);
+
+// 失败原因 -> 修复建议的 i18n 键(401/403 key、404 地址或 wire、429 限流、
+// 5xx 服务端、网络类、其它)。纯函数,单测钉分类。
+std::string ProviderProbeHintKey(const api::Error& error);
+
 }  // namespace lubancode::cli

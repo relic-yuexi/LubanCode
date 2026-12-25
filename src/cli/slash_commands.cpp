@@ -147,6 +147,13 @@ ParsedProviderCommand ParseProviderCommand(const std::string& args) {
         }
         return parsed;
     }
+    if (action == "test") {
+        if (words.size() <= 2) {
+            parsed.action = ProviderCommandAction::Test;
+            if (words.size() == 2) parsed.name = words[1];  // 空名 = 当前端
+        }
+        return parsed;
+    }
     if (action == "refresh") {
         if (words.size() == 1) parsed.action = ProviderCommandAction::Refresh;
         return parsed;
@@ -309,7 +316,7 @@ bool CanRemoveProvider(const std::string& active_provider, const std::string& na
 // ---------------------------------------------------------------------------
 
 std::vector<std::string> ProviderSubcommands() {
-    return {"list", "refresh", "add", "switch", "remove", "set", "edit"};
+    return {"list", "refresh", "add", "switch", "remove", "set", "edit", "test"};
 }
 
 namespace {
@@ -1014,6 +1021,7 @@ const std::vector<SlashSubcommandDescriptor>& SlashSubcommandDescriptors() {
         {"/provider", "remove", "slash.sub.provider.remove"},
         {"/provider", "set", "slash.sub.provider.set"},
         {"/provider", "edit", "slash.sub.provider.edit"},
+        {"/provider", "test", "slash.sub.provider.test"},
 
         // /instructions:ParseInstructionsCommand 只认 path/reload。
         {"/instructions", "path", "slash.sub.instructions.path"},

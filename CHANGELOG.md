@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Effort 自动适配与 `/provider test`。**切换模型或 provider 时,当前档位不被新模型支持就映射到最接近的声明档并明报(`effort: xhigh → high(该模型不支持 xhigh)`),不再留给 wire 层静默忽略;新增 `/provider test [名字]` 检测连通性、鉴权与配置模型是否在服务端列表,按 401/404/429/5xx/网络分类给出修复建议。
+- **Provider 添加与选择更顺手。**预设向导检测到预设声明的密钥环境变量已设置时直接采用 env 鉴权,省掉鉴权菜单;`/provider` 面板选中 provider 后紧接着在该端的模型列表里选模型(provider+model 一次定,Esc 保持默认)。
+
 ## [v0.26.283] - 2026-12-24
 
 - **多项目多会话 Studio 工作台、Tauri v2 壳与随包托管（#407/#409）。**新增 `lubancode assistant --studio` 与 `apps/desktop/`（React 19 双模工作台 + Tauri v2 跨平台原生壳），支持多项目工作区管理（`workspace/*`）、左右分屏并发会话、`/ws?multiplex=1` 多窗口复用连接、会话级 `cwd` 工具隔离与跨窗口审批同步；新增 `studio.yml` 多端流水线，并在 `release.yml` 四平台发行包中随包托管 `web/studio`。

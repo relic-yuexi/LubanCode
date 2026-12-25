@@ -1368,9 +1368,21 @@ std::optional<ProviderWizardOutcome> RunProviderPresetWizard(
                                                           : preset.key_env;
         // 预设声明的变量名是显式值:env 子页回车保留,不按 wire 复位。
         auth_state.key_env_explicit = !preset.key_env.empty();
-        StepResult auth_result = RunAuthStep(io, auth_state);
-        if (auth_result.action != StepResult::Action::Goto || !auth_state.auth_set) {
-            return std::nullopt;  // 取消/Esc/EOF,半个预设不落盘
+        // 一步到位:预设声明的环境变量已有值就直接采用 env 鉴权并说明,
+        // 不再让用户过一遍鉴权菜单(想换来源可在确认页第 4 项改)。
+        if (!preset.key_env.empty()) {
+            const std::optional<std::string> detected = platform::GetEnvVar(preset.key_env.c_str());
+            if (detected.has_value() && !detected->empty()) {
+                auth_state.draft.auth = config::ProviderAuthMode::Env;
+                auth_state.auth_set = true;
+                io.print(trf("provider_wizard.auth.env.autodetected", preset.key_env));
+            }
+        }
+        if (!auth_state.auth_set) {
+            StepResult auth_result = RunAuthStep(io, auth_state);
+            if (auth_result.action != StepResult::Action::Goto || !auth_state.auth_set) {
+                return std::nullopt;  // 取消/Esc/EOF,半个预设不落盘
+            }
         }
         provider = auth_state.draft;
 
@@ -1396,6 +1408,20 @@ std::optional<ProviderWizardOutcome> RunProviderPresetWizard(
         confirm_state.step = ProviderWizardStep::Confirm;
         return RunWizardLoop(io, confirm_state);
     }
+}
+
+std::string ShortProviderProbeError(const api::Error& error) { return ShortModelError(error); }
+
+std::string ProviderProbeHintKey(const api::Error& error) {
+    if (error.kind != api::ErrorKind::HttpStatus) {
+        return "cmd.provider.test.hint_network";
+    }
+    const int status = error.http_status;
+    if (status == 401 || status == 403) return "cmd.provider.test.hint_401";
+    if (status == 404) return "cmd.provider.test.hint_404";
+    if (status == 429) return "cmd.provider.test.hint_429";
+    if (status >= 500) return "cmd.provider.test.hint_5xx";
+    return "cmd.provider.test.hint_other";
 }
 
 }  // namespace lubancode::cli
