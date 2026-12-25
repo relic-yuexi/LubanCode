@@ -177,6 +177,26 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: studio-artifacts/*
+          body: |
+            独立 Tauri v2 薄壳客户端（与内核 `lubancode` 配套使用）。
+
+            ### 下载选择
+            - **macOS Apple Silicon（M 系列，ARM64）**：请选择 `*_aarch64.dmg`
+            - **macOS Intel（x86_64）**：请选择 `*_x64.dmg`
+            - **Windows（x64）**：`*_x64-setup.exe`
+            - **Linux（x64）**：`*_amd64.deb`
+
+            ### macOS 首次打开提示（未公证说明）
+            当前版本尚未接入 Apple Developer ID 签名与公证。将 `.dmg` 中的应用拖入 `/Applications` 后，若首次打开被系统拦截，请在终端执行一次：
+
+            ```bash
+            xattr -cr "/Applications/LubanCode Studio.app"
+            ```
+
+            或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
+
+            ### 免签名替代方案
+            也可下载对应内核包并运行 `lubancode assistant --studio`，在浏览器中使用同一套 Studio 界面。
 
   android-apk:
     name: studio-android-debug-apk (ubuntu)
