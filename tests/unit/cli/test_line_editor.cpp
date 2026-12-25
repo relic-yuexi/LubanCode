@@ -2118,10 +2118,10 @@ TEST_CASE("二级补全: /provider 后空前缀列出全部子命令(超 6 个�
     TypeString(editor, "/provider ");
 
     const RenderState state = editor.CurrentRenderState();
-    // provider 有 list/refresh/add/switch/remove/set/edit 七个子命令,
+    // provider 有 list/refresh/add/switch/remove/set/edit/test 八个子命令,
     // 超过 kMaxLines(6),末尾多一行 "… 共 N 个命令"。
     REQUIRE(state.hint_lines.size() == 7);
-    CHECK(state.hint_lines.back().find('7') != std::string::npos);
+    CHECK(state.hint_lines.back().find('8') != std::string::npos);
 }
 
 TEST_CASE("二级补全: /provider s 两枚同前缀(switch/set),连续 Tab 轮转、选中标记跟随") {
