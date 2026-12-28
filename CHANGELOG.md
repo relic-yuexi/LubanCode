@@ -7,6 +7,7 @@
 - **Effort 自动适配、`/provider test` 与向导优化（#417）。**切换模型或 provider 时，当前档位不被新模型支持就映射到最接近的声明档并明报；新增 `/provider test [名字]` 检测连通性、鉴权与配置模型列表并按错误码给出修复建议；预设向导自动检测已设密钥环境变量，选中 provider 后衔接模型选择。
 - **Responses 兼容、会话轨迹与自更新修复（#415/#418/#419/#420）。**为 `gpt-6.2/6.3` 将 instructions 置于 `input[0]` developer 消息；会话标题精炼采纳时打印提示；轨迹持久化 steering 用户消息并在切换时同步 wire 名；自更新解压提升顶层 `lubancode/` 目录确保找到 `manifest.json`。
 - **并发建树、Windows 管道与 Studio 极简改版（#422）。**串行化同仓 worktree 创建，修复 Windows `PeerPipeServer` 停机竞态及同步客户端重载缺失导致的 MSVC 编译失败；LubanCode Studio 默认收起右侧面板改为极简对话布局，修复本机 `lubancode` 自动发现、`assistant.lock` 直连复用与手动路径选择。
+- **Responses 加密思考与贴图预算修复、Studio 0.1.2 内置内核与贴图上传。**为 OpenAI Responses `reasoning.encrypted_content` 建立 2 MiB 有界 `bytes/4` 预算口径，并为四家协议的用户图片块接入像素口径适配层预算与 `PreRequest` 媒体剥离，修复 `context.unestimated_media_or_reasoning` 误拦；Studio 桌面端安装包内置 `lubancode` 内核、随包 `rg`、`web/assistant` 与 `skills` 支持双击直启，新增剪贴板粘贴/拖拽/点击上传图片、自动压缩与点击灯箱预览，并补齐 Android 构建 `tauri` 脚本。
 
 ## [v0.26.283] - 2026-12-24
 
