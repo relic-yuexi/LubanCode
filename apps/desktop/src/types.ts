@@ -11,6 +11,7 @@ export interface DaemonStatus {
   port?: number;
   profile?: string;
   pid?: number | null;
+  binaryPath?: string | null;
   lastError?: string | null;
 }
 

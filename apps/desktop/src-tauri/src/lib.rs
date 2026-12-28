@@ -96,6 +96,7 @@ pub fn run() {
             commands::daemon_rpc,
             commands::daemon_respond,
             commands::pick_project_folder,
+            commands::pick_lubancode_binary,
             commands::open_in_external,
             commands::open_secondary_window,
         ])

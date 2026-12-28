@@ -1,7 +1,7 @@
 import {
   ChevronDown,
   ChevronRight,
-  FolderGit2,
+  Cpu,
   FolderPlus,
   Inbox,
   Loader2,
@@ -11,11 +11,11 @@ import {
   Plus,
   Search,
   Server,
+  Settings2,
+  SquarePen,
   Sun,
   Trash2,
   Eye,
-  GitBranch,
-  Cpu,
 } from 'lucide-react';
 import type {
   DaemonStatus,
@@ -44,6 +44,7 @@ import {
 interface SidebarProps {
   theme: ThemeMode;
   daemonStatus: DaemonStatus;
+  connecting?: boolean;
   transportKind: 'tauri' | 'web';
   inbox: UnifiedApprovalItem[];
   groups: WorkspaceGroup[];
@@ -58,6 +59,8 @@ interface SidebarProps {
   onToggleTheme: () => void;
   onOpenSwitcher: () => void;
   onOpenConnectionModal: () => void;
+  onOpenSettings: () => void;
+  onNewChat: () => void;
   onAddProject: () => void;
   onToggleWorkspaceGroup: (workspaceKey: string) => void;
   onNewThreadInWorkspace: (ws: WorkspaceSummary) => void;
@@ -82,6 +85,7 @@ export function Sidebar(props: SidebarProps) {
   const {
     theme,
     daemonStatus,
+    connecting,
     transportKind,
     inbox,
     groups,
@@ -94,87 +98,73 @@ export function Sidebar(props: SidebarProps) {
     selectedWorkspaceKey,
   } = props;
 
-  const connLabel = daemonStatus.connected
-    ? daemonStatus.mode === 'remote'
-      ? '远程已连'
-      : transportKind === 'tauri'
-        ? '本地守护'
-        : 'Web 已连'
-    : '未连接';
+  const connLabel = connecting
+    ? '正在连接…'
+    : daemonStatus.connected
+      ? daemonStatus.mode === 'remote'
+        ? '远程已连接'
+        : transportKind === 'tauri'
+          ? '本地已连接'
+          : '已连接'
+      : '未连接';
 
   return (
-    <aside className="sidebar" aria-label="项目与会话导航">
-      <div className="sidebar-brand">
-        <div className="brand-left">
-          <div className="brand-mark" aria-hidden="true">L</div>
-          <div className="brand-text">
-            <span className="brand-name">LubanCode</span>
-            <span className="brand-sub">Studio</span>
-          </div>
-        </div>
-        <div className="brand-actions">
+    <aside className="sidebar" aria-label="对话与项目导航">
+      <div className="sidebar-top-bar">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={props.onToggleCollapse}
+          title="收起侧栏"
+          aria-label="收起侧栏"
+        >
+          <PanelLeftClose size={17} />
+        </button>
+
+        <div className="sidebar-top-actions">
           <button
             type="button"
             className="icon-btn"
-            onClick={props.onToggleTheme}
-            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-            aria-label="切换主题"
+            onClick={props.onOpenSwitcher}
+            title="搜索与快速切换 (⌘K / Ctrl+K)"
+            aria-label="快速切换"
           >
-            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            <Search size={16} />
           </button>
           <button
             type="button"
             className="icon-btn"
-            onClick={props.onToggleCollapse}
-            title="收起侧栏"
-            aria-label="收起侧栏"
+            onClick={props.onNewChat}
+            title="新建对话"
+            aria-label="新建对话"
           >
-            <PanelLeftClose size={15} />
+            <SquarePen size={16} />
           </button>
         </div>
-      </div>
-
-      <div className="sidebar-top-controls">
-        <button
-          type="button"
-          className={`conn-pill ${daemonStatus.connected ? 'conn-online' : 'conn-offline'}`}
-          onClick={props.onOpenConnectionModal}
-          title={daemonStatus.lastError || daemonStatus.url || '管理连接'}
-        >
-          <span className="status-dot" />
-          <span className="conn-label">{connLabel}</span>
-          {daemonStatus.port ? (
-            <span className="conn-port mono">:{daemonStatus.port}</span>
-          ) : null}
-        </button>
-
-        <button
-          type="button"
-          className="switcher-trigger"
-          onClick={props.onOpenSwitcher}
-          title="快速切换 (⌘K / Ctrl+K)"
-        >
-          <Search size={13} />
-          <span>快速切换…</span>
-          <kbd className="kbd">⌘K</kbd>
-        </button>
       </div>
 
       <div className="sidebar-scroll">
-        {/* Global Attention Inbox */}
-        <section className="sb-section">
-          <div className="sb-section-head">
-            <span className="sb-section-title">
-              <Inbox size={13} />
-              <span>收件箱</span>
-            </span>
-            {inbox.length > 0 && (
+        <div className="sidebar-primary-nav">
+          <button
+            type="button"
+            className="sidebar-new-chat-btn"
+            onClick={props.onNewChat}
+          >
+            <SquarePen size={15} />
+            <span>新建对话</span>
+          </button>
+        </div>
+
+        {/* Show approval inbox only when items need attention */}
+        {inbox.length > 0 && (
+          <section className="sb-section">
+            <div className="sb-section-head">
+              <span className="sb-section-title">
+                <Inbox size={12} />
+                <span>待处理</span>
+              </span>
               <span className="badge badge-amber mono">{inbox.length}</span>
-            )}
-          </div>
-          {inbox.length === 0 ? (
-            <div className="sb-empty">暂无待处理审批或提问</div>
-          ) : (
+            </div>
             <div className="inbox-list">
               {inbox.map((item) => {
                 if (item.source === 'local_permission') {
@@ -242,39 +232,32 @@ export function Sidebar(props: SidebarProps) {
                 );
               })}
             </div>
-          )}
-        </section>
+          </section>
+        )}
 
-        {/* Projects / Workspaces Tree */}
+        {/* Projects & Conversations */}
         <section className="sb-section">
           <div className="sb-section-head">
-            <span className="sb-section-title">
-              <FolderGit2 size={13} />
-              <span>项目</span>
-            </span>
+            <span className="sb-section-title">项目</span>
             <button
               type="button"
               className="sb-head-btn"
               onClick={props.onAddProject}
               title="添加项目目录"
             >
-              <FolderPlus size={13} />
-              <span>添加</span>
+              <Plus size={13} />
             </button>
           </div>
 
           {groups.length === 0 && ungroupedThreads.length === 0 ? (
-            <div className="sb-empty-card">
-              <p>还没有项目，点击上方“添加项目”打开本地仓库。</p>
-              <button
-                type="button"
-                className="btn btn-sm btn-secondary"
-                onClick={props.onAddProject}
-              >
-                <FolderPlus size={13} />
-                <span>添加项目</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className="sidebar-ghost-row"
+              onClick={props.onAddProject}
+            >
+              <FolderPlus size={14} />
+              <span>添加项目</span>
+            </button>
           ) : (
             <div className="workspace-tree">
               {groups.map(({ workspace: ws, threads, runningCount, pendingCount }) => {
@@ -301,25 +284,14 @@ export function Sidebar(props: SidebarProps) {
                         {pendingCount > 0 && (
                           <span className="dot-amber" title={`${pendingCount} 项待审批`} />
                         )}
-                        {runningCount > 0 && <Loader2 size={11} className="spin text-accent" />}
-                        {ws.branch && (
-                          <span className="branch-pill mono">
-                            <GitBranch size={10} />
-                            {ws.branch}
-                          </span>
-                        )}
-                        {(ws.dirtyCount ?? 0) > 0 && (
-                          <span className="dirty-count mono" title="未提交变更">
-                            {ws.dirtyCount}
-                          </span>
-                        )}
+                        {runningCount > 0 && <Loader2 size={11} className="spin text-muted" />}
                       </div>
 
                       <div className="ws-hover-actions">
                         <button
                           type="button"
                           className="icon-btn-xs"
-                          title="在此项目新建会话"
+                          title="在此项目新建对话"
                           onClick={(e) => {
                             e.stopPropagation();
                             props.onNewThreadInWorkspace(ws);
@@ -330,7 +302,7 @@ export function Sidebar(props: SidebarProps) {
                         <button
                           type="button"
                           className="icon-btn-xs"
-                          title="查看项目变更"
+                          title="查看变更"
                           onClick={(e) => {
                             e.stopPropagation();
                             props.onInspectWorkspace(ws);
@@ -354,51 +326,36 @@ export function Sidebar(props: SidebarProps) {
 
                     {!collapsed && (
                       <div className="ws-threads">
-                        {threads.length === 0 ? (
-                          <button
-                            type="button"
-                            className="thread-empty-new"
-                            onClick={() => props.onNewThreadInWorkspace(ws)}
-                          >
-                            <Plus size={11} />
-                            <span>新建会话</span>
-                          </button>
-                        ) : (
-                          threads.map((t) => {
-                            const active = focusedThreadId === t.threadId;
-                            const label =
-                              t.title || t.firstUserText || t.threadId.slice(0, 14);
-                            return (
-                              <button
-                                key={t.threadId}
-                                type="button"
-                                className={`thread-row ${active ? 'thread-active' : ''}`}
-                                onClick={() =>
-                                  props.onSelectThread(t.threadId, ws.workspaceKey)
-                                }
-                                title={`${label}\n${t.threadId}`}
-                              >
+                        {threads.map((t) => {
+                          const active = focusedThreadId === t.threadId;
+                          const label =
+                            t.title || t.firstUserText || t.threadId.slice(0, 14);
+                          const relTime = formatRelativeTime(
+                            t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
+                          );
+                          return (
+                            <button
+                              key={t.threadId}
+                              type="button"
+                              className={`thread-row ${active ? 'thread-active' : ''}`}
+                              onClick={() =>
+                                props.onSelectThread(t.threadId, ws.workspaceKey)
+                              }
+                              title={relTime ? `${label} · ${relTime}` : label}
+                            >
+                              {(t.turnRunning || (t.pendingApprovals ?? 0) > 0) && (
                                 <span className="thread-status-icon">
                                   {t.turnRunning ? (
-                                    <Loader2 size={12} className="spin text-accent" />
-                                  ) : (t.pendingApprovals ?? 0) > 0 ? (
-                                    <span className="dot-amber" />
-                                  ) : t.active ? (
-                                    <span className="dot-emerald" />
+                                    <Loader2 size={11} className="spin text-muted" />
                                   ) : (
-                                    <span className="dot-muted" />
+                                    <span className="dot-amber" />
                                   )}
                                 </span>
-                                <span className="thread-title">{label}</span>
-                                <span className="thread-time">
-                                  {formatRelativeTime(
-                                    t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
-                                  )}
-                                </span>
-                              </button>
-                            );
-                          })
-                        )}
+                              )}
+                              <span className="thread-title">{label}</span>
+                            </button>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -407,36 +364,32 @@ export function Sidebar(props: SidebarProps) {
 
               {ungroupedThreads.length > 0 && (
                 <div className="ws-group">
-                  <div className="ws-row ws-row-static">
-                    <span className="ws-name text-muted">其他会话</span>
-                    <span className="badge badge-muted mono">{ungroupedThreads.length}</span>
-                  </div>
-                  <div className="ws-threads">
+                  {groups.length > 0 && (
+                    <div className="ws-row ws-row-static">
+                      <span className="sb-section-title">对话</span>
+                    </div>
+                  )}
+                  <div className="ws-threads ws-threads-flat">
                     {ungroupedThreads.map((t) => {
                       const active = focusedThreadId === t.threadId;
                       const label = t.title || t.firstUserText || t.threadId.slice(0, 14);
+                      const relTime = formatRelativeTime(
+                        t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
+                      );
                       return (
                         <button
                           key={t.threadId}
                           type="button"
                           className={`thread-row ${active ? 'thread-active' : ''}`}
                           onClick={() => props.onSelectThread(t.threadId)}
+                          title={relTime ? `${label} · ${relTime}` : label}
                         >
-                          <span className="thread-status-icon">
-                            {t.turnRunning ? (
-                              <Loader2 size={12} className="spin text-accent" />
-                            ) : t.active ? (
-                              <span className="dot-emerald" />
-                            ) : (
-                              <span className="dot-muted" />
-                            )}
-                          </span>
+                          {t.turnRunning && (
+                            <span className="thread-status-icon">
+                              <Loader2 size={11} className="spin text-muted" />
+                            </span>
+                          )}
                           <span className="thread-title">{label}</span>
-                          <span className="thread-time">
-                            {formatRelativeTime(
-                              t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
-                            )}
-                          </span>
                         </button>
                       );
                     })}
@@ -447,71 +400,108 @@ export function Sidebar(props: SidebarProps) {
           )}
         </section>
 
-        {/* Execution Nodes */}
-        <section className="sb-section">
-          <div className="sb-section-head">
-            <span className="sb-section-title">
-              <Server size={13} />
-              <span>节点</span>
-            </span>
-            <span className="badge badge-muted mono">{nodes.length + 1}</span>
-          </div>
-
-          <div className="node-list">
-            <div className="node-row node-local">
-              <span
-                className={`health-dot ${daemonStatus.connected ? 'health-healthy' : 'health-offline'}`}
-              />
-              <Cpu size={12} className="text-muted" />
-              <span className="node-name">Local 本机</span>
-              <span className="node-state-label">
-                {daemonStatus.connected ? '在线' : '离线'}
+        {/* Hide remote nodes section unless remote nodes exist */}
+        {nodes.length > 0 && (
+          <section className="sb-section">
+            <div className="sb-section-head">
+              <span className="sb-section-title">
+                <Server size={12} />
+                <span>远端节点</span>
               </span>
             </div>
 
-            {nodes.map((node) => {
-              const health = normalizeNodeHealth(node);
-              const sessions = remoteSessions.filter((s) => s.nodeId === node.nodeId);
-              return (
-                <div key={node.nodeId} className="node-group">
-                  <button
-                    type="button"
-                    className="node-row"
-                    onClick={() => props.onSelectNode(node)}
-                    title={`${node.nodeId} · ${node.state}`}
-                  >
-                    <span className={`health-dot health-${health.kind}`} />
-                    <span className="node-name">{node.label || node.nodeId}</span>
-                    {node.activeWorkers ? (
-                      <span className="badge badge-muted mono">
-                        {node.activeWorkers}/{node.workerConcurrencyLimit ?? '?'}
-                      </span>
-                    ) : null}
-                    <span className="node-state-label">{health.label}</span>
-                  </button>
-                  {sessions.map((rs) => {
-                    const key = `${rs.nodeId}::${rs.sessionId}`;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        className={`thread-row thread-remote ${focusedRemoteKey === key ? 'thread-active' : ''}`}
-                        onClick={() => props.onSelectRemoteSession(rs)}
-                      >
-                        <span className="dot-purple" />
-                        <span className="thread-title mono">{rs.sessionId}</span>
-                        {rs.resultSyncMode === 'full' && (
-                          <span className="badge badge-info">Full</span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              );
-            })}
-          </div>
-        </section>
+            <div className="node-list">
+              <div className="node-row node-local">
+                <span
+                  className={`health-dot ${daemonStatus.connected ? 'health-healthy' : 'health-offline'}`}
+                />
+                <Cpu size={12} className="text-muted" />
+                <span className="node-name">Local 本机</span>
+                <span className="node-state-label">
+                  {daemonStatus.connected ? '在线' : '离线'}
+                </span>
+              </div>
+
+              {nodes.map((node) => {
+                const health = normalizeNodeHealth(node);
+                const sessions = remoteSessions.filter((s) => s.nodeId === node.nodeId);
+                return (
+                  <div key={node.nodeId} className="node-group">
+                    <button
+                      type="button"
+                      className="node-row"
+                      onClick={() => props.onSelectNode(node)}
+                      title={`${node.nodeId} · ${node.state}`}
+                    >
+                      <span className={`health-dot health-${health.kind}`} />
+                      <span className="node-name">{node.label || node.nodeId}</span>
+                      <span className="node-state-label">{health.label}</span>
+                    </button>
+                    {sessions.map((rs) => {
+                      const key = `${rs.nodeId}::${rs.sessionId}`;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`thread-row thread-remote ${focusedRemoteKey === key ? 'thread-active' : ''}`}
+                          onClick={() => props.onSelectRemoteSession(rs)}
+                        >
+                          <span className="dot-muted" />
+                          <span className="thread-title mono">{rs.sessionId}</span>
+                          {rs.resultSyncMode === 'full' && (
+                            <span className="badge badge-muted">Full</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
       </div>
+
+      <footer className="sidebar-footer">
+        <button
+          type="button"
+          className="sidebar-conn-btn"
+          onClick={props.onOpenConnectionModal}
+          title={daemonStatus.lastError || daemonStatus.binaryPath || daemonStatus.url || '连接设置'}
+        >
+          <span
+            className={`status-dot ${
+              connecting
+                ? 'status-dot-busy'
+                : daemonStatus.connected
+                  ? 'status-dot-online'
+                  : 'status-dot-offline'
+            }`}
+          />
+          <span className="conn-label">{connLabel}</span>
+        </button>
+
+        <div className="sidebar-footer-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={props.onOpenSettings}
+            title="设置"
+            aria-label="设置"
+          >
+            <Settings2 size={15} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={props.onToggleTheme}
+            title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+            aria-label="切换主题"
+          >
+            {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+          </button>
+        </div>
+      </footer>
     </aside>
   );
 }

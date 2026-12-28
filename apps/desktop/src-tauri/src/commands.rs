@@ -122,8 +122,9 @@ pub async fn daemon_connect(
     app: AppHandle,
     daemon: State<'_, Arc<DaemonManager>>,
     profile: Option<String>,
+    binary_path: Option<String>,
 ) -> Result<DaemonStatus, String> {
-    daemon.connect_local(&app, profile).await
+    daemon.connect_local(&app, profile, binary_path).await
 }
 
 #[tauri::command]
@@ -190,6 +191,31 @@ pub async fn pick_project_folder(app: AppHandle) -> Result<Option<String>, Strin
 }
 
 #[tauri::command]
+pub async fn pick_lubancode_binary(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .file()
+            .set_title("选择 lubancode 可执行文件")
+            .pick_file(move |file| {
+                let selected = file
+                    .and_then(|fp| fp.into_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned());
+                let _ = tx.send(selected);
+            });
+        rx.await
+            .map_err(|_| "file picker dialog closed unexpectedly".to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
 pub fn open_in_external(target: String, path: String) -> Result<(), String> {
     let launch = resolve_external_command(&target, Path::new(&path))?;
     let mut cmd = Command::new(&launch.program);
@@ -197,6 +223,9 @@ pub fn open_in_external(target: String, path: String) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(enriched_path) = crate::daemon::build_sync_enriched_path() {
+        cmd.env("PATH", enriched_path);
+    }
     if let Some(cwd) = launch.cwd {
         cmd.current_dir(cwd);
     }
