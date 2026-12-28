@@ -2958,6 +2958,178 @@ TEST_CASE("redacted thinking in replayed history is still refused with an action
     CHECK(backend.captured_requests.size() == 1);
 }
 
+TEST_CASE("responses reasoning encrypted_content survives multi-turn chat and tool rounds while oversized stays refused") {
+    const std::string realistic_encrypted(8192, 'e');
+    const nlohmann::json reasoning_item = {
+        {"type", "reasoning"},
+        {"id", "rs_round_1"},
+        {"summary", nlohmann::json::array()},
+        {"encrypted_content", realistic_encrypted},
+    };
+    const auto encrypted_text_script = [&](const std::string& text) {
+        return std::vector<api::StreamEvent>{
+            api::MessageStart{"msg", "test-model"},
+            api::ThinkingDelta{"", "", reasoning_item},
+            api::ContentBlockDone{0},
+            api::TextDelta{text},
+            api::ContentBlockDone{1},
+            api::MessageDone{"end_turn", api::Usage{}},
+        };
+    };
+    const auto encrypted_tool_script = [&]() {
+        return std::vector<api::StreamEvent>{
+            api::MessageStart{"msg", "test-model"},
+            api::ThinkingDelta{"", "", reasoning_item},
+            api::ContentBlockDone{0},
+            api::ToolUseStart{1, "call-enc", "fake_tool"},
+            api::ToolUseInputDelta{1, "{}"},
+            api::ContentBlockDone{1},
+            api::MessageDone{"tool_use", api::Usage{}},
+        };
+    };
+
+    FakeBackend backend;
+    backend.wire_json = [](const api::Request& r) {
+        return api::responses::BuildRequestJson(r);
+    };
+    backend.scripts = {
+        encrypted_text_script("第一答。"),
+        TextOnlyScript("第二答。"),
+        encrypted_tool_script(),
+        TextOnlyScript("工具后收尾。"),
+    };
+    tools::ToolRegistry registry;
+    registry.Register(
+        std::make_unique<FakeTool>("fake_tool", tools::Tool::Result{"工具结果", false}, false));
+    agent::AgentProfile profile;
+    profile.request.model = "test-model";
+    profile.system_prompt = "system";
+    profile.prompt_sections.wire = "openai-responses";
+    profile.runtime.context_window_tokens = 110000;
+    profile.runtime.max_output_tokens = 4096;
+    profile.runtime.max_output_tokens_source = agent::OutputBudgetSource::ConfigFile;
+    agent::Agent loop(backend, registry, profile);
+    agent::TurnWiring wiring;
+    wiring.rewrite_tool_results_for_history = [](api::Message&) {
+        return runtime::ToolResultsCommitReceipt{};
+    };
+
+    auto outcome = loop.Run("第一问", wiring);
+    REQUIRE_MESSAGE(outcome.has_value(), outcome.error());
+    outcome = loop.Run("第二问", wiring);
+    REQUIRE_MESSAGE(outcome.has_value(), outcome.error());
+    outcome = loop.Run("用一下工具", wiring);
+    REQUIRE_MESSAGE(outcome.has_value(), outcome.error());
+    REQUIRE(backend.captured_requests.size() == 4);
+    const std::string wire_text =
+        backend.SerializeForDiagnostics(backend.captured_requests.back());
+    CHECK(wire_text.find("\"encrypted_content\"") != std::string::npos);
+
+    // 超界载荷仍须被拦截,且报错不泄露原始密文。
+    const std::string oversized_encrypted(api::kEncryptedContentBudgetBytes + 1, 'z');
+    FakeBackend over_backend;
+    over_backend.wire_json = [](const api::Request& r) {
+        return api::responses::BuildRequestJson(r);
+    };
+    over_backend.scripts = {
+        std::vector<api::StreamEvent>{
+            api::MessageStart{"msg", "test-model"},
+            api::ThinkingDelta{"", "",
+                               nlohmann::json{{"type", "reasoning"},
+                                              {"id", "rs_huge"},
+                                              {"summary", nlohmann::json::array()},
+                                              {"encrypted_content", oversized_encrypted}}},
+            api::ContentBlockDone{0},
+            api::TextDelta{"第一答。"},
+            api::ContentBlockDone{1},
+            api::MessageDone{"end_turn", api::Usage{}},
+        },
+        TextOnlyScript("不该发出。"),
+    };
+    agent::AgentProfile over_profile = profile;
+    over_profile.runtime.context_window_tokens = 2000000;
+    agent::Agent over_loop(over_backend, registry, over_profile);
+    REQUIRE(over_loop.Run("第一问", wiring).has_value());
+    const auto over_outcome = over_loop.Run("第二问", wiring);
+    REQUIRE_FALSE(over_outcome.has_value());
+    CHECK(over_outcome.error().find("context.unestimated_media_or_reasoning") != std::string::npos);
+    CHECK(over_outcome.error().find("encrypted_reasoning_over_limit") != std::string::npos);
+    CHECK(over_outcome.error().find(oversized_encrypted.substr(0, 64)) == std::string::npos);
+    CHECK(over_backend.captured_requests.size() == 1);
+}
+
+TEST_CASE("user ImageBlock survives adapter budget and tool batches on all four wires with pixel token pricing") {
+    struct WireCase {
+        const char* name;
+        std::function<nlohmann::json(const api::Request&)> serialize;
+    };
+    const std::vector<WireCase> wires = {
+        {"anthropic", [](const api::Request& r) { return api::anthropic::BuildRequestJson(r); }},
+        {"chat", [](const api::Request& r) { return api::chat::BuildRequestJson(r); }},
+        {"gemini", [](const api::Request& r) { return api::gemini::BuildRequestJson(r); }},
+        {"responses", [](const api::Request& r) { return api::responses::BuildRequestJson(r); }},
+    };
+    for (const WireCase& wire : wires) {
+        CAPTURE(wire.name);
+        FakeBackend backend;
+        backend.wire_json = wire.serialize;
+        backend.scripts = {
+            TextOnlyScript("看到图片了。"),
+            std::vector<api::StreamEvent>{
+                api::MessageStart{"msg", "test-model"},
+                api::ToolUseStart{0, "call-img", "fake_tool"},
+                api::ToolUseInputDelta{0, "{}"},
+                api::ContentBlockDone{0},
+                api::MessageDone{"tool_use", api::Usage{}},
+            },
+            TextOnlyScript("工具执行完成。"),
+        };
+        tools::ToolRegistry registry;
+        registry.Register(
+            std::make_unique<FakeTool>("fake_tool", tools::Tool::Result{"ok", false}, false));
+        agent::AgentProfile profile;
+        profile.request.model = "test-model";
+        profile.system_prompt = "system";
+        profile.prompt_sections.wire = wire.name;
+        profile.runtime.context_window_tokens = 32768;
+        profile.runtime.max_output_tokens = 8192;
+        profile.runtime.max_output_tokens_source = agent::OutputBudgetSource::ConfigFile;
+        agent::Agent loop(backend, registry, profile);
+        agent::TurnWiring wiring;
+        wiring.rewrite_tool_results_for_history = [](api::Message&) {
+            return runtime::ToolResultsCommitReceipt{};
+        };
+
+        // 100000 字符 base64 若按字节算约 25000 token(+8192 必超 32768),
+        // 按像素 1280x800/750 = 1365 token,首轮和带工具的第二轮均应正常通过。
+        api::Message image_message;
+        image_message.role = api::Role::User;
+        image_message.content.push_back(api::ImageBlock{
+            "image/png", std::string(100000, 'A'), "shot.png", 1280, 800});
+        image_message.content.push_back(api::TextBlock{"请描述这张图"});
+        auto first = loop.Run(std::move(image_message), wiring);
+        REQUIRE_MESSAGE(first.has_value(), first.error());
+
+        auto second = loop.Run("跑一下工具", wiring);
+        REQUIRE_MESSAGE(second.has_value(), second.error());
+        CHECK(backend.captured_requests.size() == 3);
+
+        // 宽高未知的超大 base64 图退回字节兜底口径(30000 token + 8192 > 32768),
+        // 不得被当作 0 token 放行。
+        FakeBackend huge_backend;
+        huge_backend.wire_json = wire.serialize;
+        huge_backend.scripts = {TextOnlyScript("不该发出")};
+        agent::Agent huge_loop(huge_backend, registry, profile);
+        api::Message unknown_dim_image;
+        unknown_dim_image.role = api::Role::User;
+        unknown_dim_image.content.push_back(api::ImageBlock{
+            "image/png", std::string(120000, 'A'), "unknown.png", 0, 0});
+        const auto rejected = huge_loop.Run(std::move(unknown_dim_image), wiring);
+        REQUIRE_FALSE(rejected.has_value());
+        CHECK(huge_backend.captured_requests.empty());
+    }
+}
+
 TEST_CASE("V3-REAL-07: 应急收窄后 PreRequest Hook 拿收窄后的判定预留") {
     // 旧病现场(request-000022):loop 应急把本请求输出预留收窄放行收尾,
     // PreRequest 容量 Hook 却还拿收窄前的策略预留——同一份输入在 Hook 侧

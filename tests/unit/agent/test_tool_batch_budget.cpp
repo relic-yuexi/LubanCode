@@ -131,9 +131,42 @@ TEST_CASE("media and opaque reasoning require a separate capacity policy") {
     CHECK(api::HasUnestimatedInput(nlohmann::json{{"type", "image_url"}, {"image_url", "data:image/png;base64,AAAA"}}));
     CHECK(api::HasUnestimatedInput(nlohmann::json{{"inlineData", {{"data", "AAAA"}}}}));
     CHECK(api::HasUnestimatedInput(nlohmann::json{{"type", "redacted_thinking"}, {"data", "opaque"}}));
-    CHECK(api::HasUnestimatedInput(nlohmann::json{{"type", "reasoning"}, {"encrypted_content", "opaque"}}));
     CHECK_FALSE(api::HasUnestimatedInput(nlohmann::json{{"type", "tool_use"}, {"input", {{"type", "image"}}}}));
     CHECK_FALSE(api::HasUnestimatedInput(nlohmann::json{{"tools", {{{"type", "image"}}}}}));
+}
+
+// Responses reasoning.encrypted_content: 在 2 MiB 界内按 wire 字节计入估算,
+// 超界或非字符串异常载荷照旧拒收。
+TEST_CASE("responses encrypted_content is bounded-budgeted and refuses oversized or malformed payloads") {
+    CHECK_FALSE(api::HasUnestimatedInput(
+        nlohmann::json{{"type", "reasoning"}, {"encrypted_content", ""}}));
+    CHECK_FALSE(api::HasUnestimatedInput(
+        nlohmann::json{{"type", "reasoning"}, {"encrypted_content", nullptr}}));
+
+    const std::string realistic_encrypted(8192, 'e');
+    const nlohmann::json snapshot = nlohmann::json{
+        {"input", nlohmann::json::array({nlohmann::json{
+                      {"type", "reasoning"},
+                      {"id", "rs_1"},
+                      {"encrypted_content", realistic_encrypted}}})}};
+    const auto diagnosis = api::DiagnoseUnestimatedInput(snapshot);
+    CHECK_FALSE(diagnosis.refused());
+    CHECK(diagnosis.encrypted_content_fields == 1);
+    CHECK(diagnosis.encrypted_content_bytes == realistic_encrypted.size());
+    CHECK(diagnosis.Summary().find("encrypted_content_fields=1") != std::string::npos);
+    CHECK(diagnosis.Summary().find("encrypted_content_bytes=8192") != std::string::npos);
+
+    const std::string oversized(api::kEncryptedContentBudgetBytes + 1, 'e');
+    const auto over_diag = api::DiagnoseUnestimatedInput(
+        nlohmann::json{{"type", "reasoning"}, {"encrypted_content", oversized}});
+    REQUIRE(over_diag.findings.size() == 1);
+    CHECK(over_diag.findings[0].kind == "encrypted_reasoning_over_limit");
+    CHECK(over_diag.Summary().find(oversized) == std::string::npos);
+
+    const auto bad_shape_diag = api::DiagnoseUnestimatedInput(
+        nlohmann::json{{"type", "reasoning"}, {"encrypted_content", nlohmann::json::array({"a"})}});
+    REQUIRE(bad_shape_diag.findings.size() == 1);
+    CHECK(bad_shape_diag.findings[0].kind == "encrypted_reasoning_invalid_shape");
 }
 
 // QQBot 静默失败单 P0 刀一:四类内容的分类口径。anthropic wire 第二轮把

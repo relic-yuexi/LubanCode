@@ -179,6 +179,119 @@ bool ExceedsContextWindow(std::size_t input_tokens, std::size_t output_tokens, s
     return input_tokens >= window_tokens || output_tokens >= window_tokens - input_tokens ||
            kContextPreflightHeadroomTokens >= window_tokens - input_tokens - output_tokens;
 }
+
+std::size_t SaturatingAddSize(std::size_t a, std::size_t b) {
+    return a > std::numeric_limits<std::size_t>::max() - b
+               ? std::numeric_limits<std::size_t>::max()
+               : a + b;
+}
+
+std::size_t SaturatingMulSize(std::size_t a, std::size_t b) {
+    return (b != 0 && a > std::numeric_limits<std::size_t>::max() / b)
+               ? std::numeric_limits<std::size_t>::max()
+               : a * b;
+}
+
+struct UserImageBudgetStripResult {
+    api::Request request_without_user_images;
+    std::size_t user_image_count = 0;
+    std::size_t user_image_tokens = 0;
+};
+
+UserImageBudgetStripResult StripUserImagesForAdapterBudget(const api::Request& request) {
+    UserImageBudgetStripResult result;
+    result.request_without_user_images = request;
+    for (auto& message : result.request_without_user_images.messages) {
+        std::vector<api::ContentBlock> kept;
+        kept.reserve(message.content.size());
+        bool stripped_any = false;
+        for (auto& block : message.content) {
+            if (const auto* image = std::get_if<api::ImageBlock>(&block)) {
+                stripped_any = true;
+                ++result.user_image_count;
+                result.user_image_tokens = SaturatingAddSize(
+                    result.user_image_tokens,
+                    EstimateImageTokensForPreflight(image->width, image->height, image->data));
+                continue;
+            }
+            kept.push_back(std::move(block));
+        }
+        if (stripped_any) {
+            if (kept.empty()) {
+                kept.push_back(api::TextBlock{"[image]"});
+            }
+            message.content = std::move(kept);
+        }
+    }
+    return result;
+}
+
+struct AdapterMeasuredInput {
+    api::ModelInputSnapshot snapshot;
+    api::UnestimatedDiagnosis unestimated;
+    std::size_t text_utf8_bytes = 0;
+    std::size_t text_tokens = 0;
+    std::size_t user_image_count = 0;
+    std::size_t user_image_tokens = 0;
+
+    std::size_t total_tokens() const {
+        return SaturatingAddSize(text_tokens, user_image_tokens);
+    }
+
+    std::size_t total_effective_bytes() const {
+        return SaturatingAddSize(text_utf8_bytes, SaturatingMulSize(user_image_tokens, 4));
+    }
+};
+
+std::expected<std::optional<AdapterMeasuredInput>, std::string> MeasureAdapterModelInput(
+    api::Backend& backend, const api::Request& request) {
+    auto raw_snapshot = backend.PrepareModelInput(request);
+    if (!raw_snapshot) {
+        return std::unexpected(raw_snapshot.error());
+    }
+    if (!*raw_snapshot) {
+        return std::optional<AdapterMeasuredInput>{std::nullopt};
+    }
+
+    AdapterMeasuredInput out;
+    out.snapshot = std::move(**raw_snapshot);
+
+    bool has_user_image = false;
+    for (const auto& message : request.messages) {
+        for (const auto& block : message.content) {
+            if (std::holds_alternative<api::ImageBlock>(block)) {
+                has_user_image = true;
+                break;
+            }
+        }
+        if (has_user_image) break;
+    }
+
+    std::optional<api::ModelInputSnapshot> stripped_snapshot;
+    const nlohmann::json* text_input_for_gate = &out.snapshot.input;
+    if (has_user_image) {
+        const UserImageBudgetStripResult stripped = StripUserImagesForAdapterBudget(request);
+        out.user_image_count = stripped.user_image_count;
+        out.user_image_tokens = stripped.user_image_tokens;
+        auto prepared_stripped = backend.PrepareModelInput(stripped.request_without_user_images);
+        if (!prepared_stripped) {
+            return std::unexpected(prepared_stripped.error());
+        }
+        if (!*prepared_stripped) {
+            return std::unexpected("tool_batch.adapter_snapshot_unavailable");
+        }
+        stripped_snapshot = std::move(**prepared_stripped);
+        text_input_for_gate = &stripped_snapshot->input;
+    }
+
+    out.unestimated = api::DiagnoseUnestimatedInput(*text_input_for_gate);
+    if (!out.unestimated.refused()) {
+        const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate(*text_input_for_gate);
+        out.text_utf8_bytes = estimate.at("inputUtf8Bytes").get<std::size_t>();
+        out.text_tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
+    }
+    return std::optional<AdapterMeasuredInput>{std::move(out)};
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1912,12 +2025,11 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 auto candidate = request;
                 candidate.messages = working_view.messages;
                 candidate.max_tokens = profile_.max_output_tokens;
-                const auto snapshot = backend_.PrepareModelInput(candidate);
-                if (!snapshot) return std::unexpected(snapshot.error());
-                if (!*snapshot) return std::unexpected("tool_batch.adapter_snapshot_unavailable");
-                if (!api::HasUnestimatedInput((**snapshot).input)) {
-                    const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**snapshot).input);
-                    working_view_tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
+                const auto measured = MeasureAdapterModelInput(backend_, candidate);
+                if (!measured) return std::unexpected(measured.error());
+                if (!*measured) return std::unexpected("tool_batch.adapter_snapshot_unavailable");
+                if (!(*measured)->unestimated.refused()) {
+                    working_view_tokens = (*measured)->total_tokens();
                     real_request_tokens = working_view_tokens;
                     const auto limit = backend_.GetEffectiveOutputLimit(candidate);
                     const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
@@ -2155,10 +2267,10 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         // reprepare——本批不重建请求,明拦不暗发。
         std::optional<api::ModelInputSnapshot> adapter_input_snapshot;
         if (wiring.rewrite_tool_results_for_history) {
-            auto snapshot = backend_.PrepareModelInput(request);
-            if (!snapshot) return std::unexpected(snapshot.error());
-            if (*snapshot) {
-                const auto unestimated = api::DiagnoseUnestimatedInput((**snapshot).input);
+            auto measured = MeasureAdapterModelInput(backend_, request);
+            if (!measured) return std::unexpected(measured.error());
+            if (*measured) {
+                const auto& unestimated = (**measured).unestimated;
                 if (unestimated.refused()) {
                     // 安全诊断(QQBot 静默失败单 P0 刀一):适配器协议、触发
                     // 字段路径、块类型、预算策略名、计数——不记字段值、原始
@@ -2174,8 +2286,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                         ")。本轮请求含无法按文本预算的内容(图片等媒体或加密思考),已拦下未发往模型;"
                         "请改发纯文字内容;确需发送,请为该类内容配置明确的预算策略。");
                 }
-                const auto estimate = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**snapshot).input);
-                const auto tokens = estimate.at("estimatedInputTokens").get<std::size_t>();
+                const auto tokens = (**measured).total_tokens();
                 const auto limit = backend_.GetEffectiveOutputLimit(request);
                 const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                          ? static_cast<std::size_t>(*limit.tokens)
@@ -2206,9 +2317,9 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 if (limit.overridden) {
                     pre_request_budget.output_limit_overridden = true;
                 }
-                pre_request_budget.model_input_snapshot_scope = (**snapshot).scope;
-                pre_request_budget.output_limit_scope = (**snapshot).output_limit_scope;
-                adapter_input_snapshot = std::move(**snapshot);
+                pre_request_budget.model_input_snapshot_scope = (**measured).snapshot.scope;
+                pre_request_budget.output_limit_scope = (**measured).snapshot.output_limit_scope;
+                adapter_input_snapshot = std::move((**measured).snapshot);
             }
         }
         // 实发生效的输出上限(冻结预算快照的最后一笔):请求已定形,降级/
@@ -3644,18 +3755,17 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
             // Providers measure final wire input; SDK measures actual Generate
             // arguments. Unavailable legacy backends keep their own preflight.
             // A preparation error still traverses persistence: tools ran already.
-            const auto input = backend_.PrepareModelInput(batch_request);
-            if (!input) batch_capacity_error = input.error();
-            batch_measured = input && input->has_value();
+            const auto measured_batch = MeasureAdapterModelInput(backend_, batch_request);
+            if (!measured_batch) batch_capacity_error = measured_batch.error();
+            batch_measured = measured_batch && measured_batch->has_value();
             if (batch_measured) {
-                if (unestimated_result_media || api::HasUnestimatedInput((**input).input)) {
+                if (unestimated_result_media || (**measured_batch).unestimated.refused()) {
                     unestimated_from_tool_result = unestimated_result_media;
                     // 安全诊断同最终闸:结构与计数,不带字段值。
                     batch_capacity_error = "tool_batch.unestimated_media_or_reasoning (" +
-                                           api::DiagnoseUnestimatedInput((**input).input).Summary() + ")";
+                                           (**measured_batch).unestimated.Summary() + ")";
                 } else {
-                    const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**input).input);
-                    const auto fixed_bytes = measured.at("inputUtf8Bytes").get<std::size_t>();
+                    const auto fixed_bytes = (**measured_batch).total_effective_bytes();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
                     const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)
@@ -3702,15 +3812,14 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                     batch_capacity_error = "tool_batch.preview_pairing_changed";
                 }
                 batch_request.messages.back() = tool_result_message;
-                const auto input = backend_.PrepareModelInput(batch_request);
-                if (!input) batch_capacity_error = input.error();
-                else if (!*input) batch_capacity_error = "tool_batch.adapter_snapshot_unavailable";
-                else if (api::HasUnestimatedInput((**input).input)) {
+                const auto measured_final = MeasureAdapterModelInput(backend_, batch_request);
+                if (!measured_final) batch_capacity_error = measured_final.error();
+                else if (!*measured_final) batch_capacity_error = "tool_batch.adapter_snapshot_unavailable";
+                else if ((**measured_final).unestimated.refused()) {
                     batch_capacity_error = "tool_batch.unestimated_media_or_reasoning (" +
-                                           api::DiagnoseUnestimatedInput((**input).input).Summary() + ")";
+                                           (**measured_final).unestimated.Summary() + ")";
                 } else {
-                    const auto measured = hooks::middleware::ComputeUtf8BytesDiv4Estimate((**input).input);
-                    const auto tokens = measured.at("estimatedInputTokens").get<std::size_t>();
+                    const auto tokens = (**measured_final).total_tokens();
                     const auto limit = backend_.GetEffectiveOutputLimit(batch_request);
                     const auto reserve = limit.overridden && limit.tokens && *limit.tokens > 0
                                              ? static_cast<std::size_t>(*limit.tokens)

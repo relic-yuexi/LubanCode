@@ -11,20 +11,53 @@ namespace lubancode::hooks::middleware {
 
 namespace {
 
-// 快照里按块 type 剥非文本媒体(image/audio/video/file/document 二进制)。
+// 快照里按块 type 或 Gemini 容器键剥非文本媒体(image/image_url/input_image/
+// audio/input_audio/video/file/input_file/document 与 inlineData/fileData)。
 // 保留类型与占位标记(快照核对用),不把 base64/内嵌字节算进 bytes/4。
-constexpr const char* kMediaBlockTypes[] = {"image", "audio", "video", "file"};
-
-bool IsMediaBlockType(const std::string& type) {
-    for (const char* media : kMediaBlockTypes) {
-        if (type == media) {
-            return true;
-        }
+std::string CanonicalMediaModality(const std::string& type) {
+    if (type == "image" || type == "image_url" || type == "input_image") {
+        return "image";
     }
-    return false;
+    if (type == "audio" || type == "input_audio") {
+        return "audio";
+    }
+    if (type == "video") {
+        return "video";
+    }
+    if (type == "file" || type == "input_file" || type == "document") {
+        return "file";
+    }
+    return {};
 }
 
-// 递归剥媒体:返回净化副本;发现媒体时置 flag 并记 modality 名。
+bool IsNonEmptyMediaContainer(const nlohmann::json& value) {
+    return !value.is_null() && !(value.is_string() && value.get_ref<const std::string&>().empty());
+}
+
+std::string ModalityFromContainer(const nlohmann::json& container) {
+    if (container.is_object()) {
+        for (const char* mime_key : {"mimeType", "mime_type"}) {
+            const auto it = container.find(mime_key);
+            if (it != container.end() && it->is_string()) {
+                const std::string& mime = it->get_ref<const std::string&>();
+                if (mime.rfind("image/", 0) == 0) return "image";
+                if (mime.rfind("audio/", 0) == 0) return "audio";
+                if (mime.rfind("video/", 0) == 0) return "video";
+            }
+        }
+    }
+    return "file";
+}
+
+void RecordMediaModality(const std::string& modality, bool* saw_media,
+                         std::vector<std::string>* modalities) {
+    *saw_media = true;
+    if (std::find(modalities->begin(), modalities->end(), modality) == modalities->end()) {
+        modalities->push_back(modality);
+    }
+}
+
+// 递归剥媒体:返回净化副本;发现媒体时置 flag 并记规范化 modality 名。
 nlohmann::json StripUnestimatedMedia(const nlohmann::json& value, bool* saw_media,
                                      std::vector<std::string>* modalities) {
     if (value.is_array()) {
@@ -37,21 +70,34 @@ nlohmann::json StripUnestimatedMedia(const nlohmann::json& value, bool* saw_medi
     if (!value.is_object()) {
         return value;
     }
-    // 内容块形状:{"type": "image", ...}。type 命中媒体 → 占位替换。
+    // 内容块形状:{"type": "image"|"image_url"|"input_image"|..., ...}。
     const auto type_it = value.find("type");
-    if (type_it != value.end() && type_it->is_string() && IsMediaBlockType(type_it->get<std::string>())) {
-        if (*saw_media == false) {
-            *saw_media = true;
+    const std::string type_name =
+        type_it != value.end() && type_it->is_string() ? type_it->get<std::string>() : std::string();
+    if (!type_name.empty()) {
+        const std::string modality = CanonicalMediaModality(type_name);
+        if (!modality.empty()) {
+            RecordMediaModality(modality, saw_media, modalities);
+            return nlohmann::json{{"type", modality}, {"unestimated", true}};
         }
-        const std::string modality = type_it->get<std::string>();
-        if (std::find(modalities->begin(), modalities->end(), modality) == modalities->end()) {
-            modalities->push_back(modality);
+    }
+    // Gemini 媒体容器形状:{"inlineData"|"inline_data"|"fileData"|"file_data": {...}}。
+    for (const char* container_key : {"inlineData", "inline_data", "fileData", "file_data"}) {
+        const auto it = value.find(container_key);
+        if (it != value.end() && IsNonEmptyMediaContainer(it.value())) {
+            const std::string modality = ModalityFromContainer(it.value());
+            RecordMediaModality(modality, saw_media, modalities);
+            return nlohmann::json{{"type", modality}, {"unestimated", true}};
         }
-        return nlohmann::json{{"type", modality}, {"unestimated", true}};
     }
     nlohmann::json out = nlohmann::json::object();
     for (const auto& [key, item] : value.items()) {
-        out[key] = StripUnestimatedMedia(item, saw_media, modalities);
+        // 与 WalkUnestimatedInput 对齐:工具 schema/arguments 可含任意键名与 type 名。
+        const bool skip = key == "tools" || key == "parameters" || key == "input_schema" ||
+                          key == "arguments" || key == "args" ||
+                          (key == "response" && value.contains("name")) ||
+                          (key == "input" && type_name == "tool_use");
+        out[key] = skip ? item : StripUnestimatedMedia(item, saw_media, modalities);
     }
     return out;
 }
