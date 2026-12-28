@@ -55,17 +55,20 @@ inline std::expected<nlohmann::json, std::string> ModelInputSnapshotFromWire(con
 // 分类与口径(各协议核对后定案):
 //   1. 可计量文本:text/tool_use/tool_result/聊天 wire 的 reasoning_content
 //      回传——估算器按 wire 字节计(bytes/4),无豁免。
-//   2. 签名元数据:thinking.signature(anthropic)/thoughtSignature(gemini)
-//      ——防重放必需,不透明但体积有界。口径:wire 字节照进估算器的账
-//      (ComputeUtf8BytesDiv4Estimate 本就数它的字节),在
-//      kSignatureMetadataBudgetBytes 界内豁免拒收;超界的不透明大团不是
-//      签名元数据,照旧拒收——禁止把未知占用填 0,也不删保护。
-//   3. 不可见推理:redacted_thinking(anthropic)/encrypted_content
-//      (responses)——不透明加密思考,体积无界,wire 字节建立不了 token
-//      价。保留拒收,直到按协议补明确预算策略;也不未经核对丢块。
+//   2. 签名元数据与加密推理载荷:thinking.signature(anthropic)/
+//      thoughtSignature(gemini) ——防重放必需,不透明但体积有界,在
+//      kSignatureMetadataBudgetBytes 界内豁免拒收;encrypted_content /
+//      encryptedContent(OpenAI Responses reasoning.encrypted_content,
+//      store:false 无状态续聊必需)——ComputeUtf8BytesDiv4Estimate 已将
+//      其全部 wire 字节按 bytes/4 计入估算(base64 密文口径偏保守,从不填 0),
+//      在 kEncryptedContentBudgetBytes(2 MiB) 界内豁免拒收;超界或非字符串
+//      异常载荷照旧拒收,也不删保护。
+//   3. 不可见推理(Anthropic redacted_thinking):不透明加密思考块,
+//      尚未建立按协议预算策略,保留拒收;也不未经核对丢块。
 //   4. 真媒体:image/image_url/input_image/input_audio/audio/video/file/
 //      input_file/document 块与 inlineData/fileData 容器——bytes/4 定不了
-//      价。保留拒收。
+//      价。原始快照层保留拒收(用户输入 ImageBlock 在 loop 适配层按像素
+//      口径另账计入,工具结果媒体与其余未定价媒体照旧拒收)。
 // ---------------------------------------------------------------------------
 
 // 签名元数据的界:Anthropic / Kiro / Bedrock 等兼容端的 thinking.signature
@@ -75,10 +78,18 @@ inline std::expected<nlohmann::json, std::string> ModelInputSnapshotFromWire(con
 // thinking 块破坏前缀缓存(append_only)。超 256 KiB 的异常载荷仍照旧拒收。
 inline constexpr std::size_t kSignatureMetadataBudgetBytes = 256 * 1024;
 
+// OpenAI Responses reasoning.encrypted_content(以及 Anthropic
+// web_search_result.encrypted_content)为 store:false 无状态续聊必需的
+// 加密回传载荷。ComputeUtf8BytesDiv4Estimate 已将其全部 wire UTF-8 字节
+// 按 bytes/4 保守计入输入估算(不填 0);单字段上限设为 2 MiB,避免多轮
+// 深度思考历史误触硬阻断,同时对超界/畸形载荷保持拒收。
+inline constexpr std::size_t kEncryptedContentBudgetBytes = 2 * 1024 * 1024;
+
 // 一次拒收的安全诊断(不记字段值/原始 wire/正文,只记结构与计数)。
 struct UnestimatedFinding {
     std::string path;        // 触发位置:索引与键名(如 $.messages[2].content[1])
     std::string kind;        // media_block | media_container | encrypted_reasoning |
+                             // encrypted_reasoning_over_limit | encrypted_reasoning_invalid_shape |
                              // signature_over_limit | signature_invalid_shape
     std::string block_type;  // 命中块的 type 值(协议词表;可空)
     std::string key;         // 触发键名(或 "type")
@@ -88,6 +99,8 @@ struct UnestimatedDiagnosis {
     std::vector<UnestimatedFinding> findings;
     std::size_t signature_metadata_fields = 0;  // 按第 2 类口径豁免的签名字段数
     std::size_t signature_metadata_bytes = 0;   // 这些字段的 wire 字节(已进估算器)
+    std::size_t encrypted_content_fields = 0;   // 按第 2 类口径豁免的 encrypted_content 字段数
+    std::size_t encrypted_content_bytes = 0;    // 这些字段的 wire 字节(已进估算器)
 
     bool refused() const { return !findings.empty(); }
     // 稳定摘要:计数 + 首枚触发的路径/类别/键/块类型。量值一个不带。
@@ -96,6 +109,10 @@ struct UnestimatedDiagnosis {
         if (signature_metadata_fields > 0) {
             out += " signature_metadata_fields=" + std::to_string(signature_metadata_fields) +
                    " signature_metadata_bytes=" + std::to_string(signature_metadata_bytes);
+        }
+        if (encrypted_content_fields > 0) {
+            out += " encrypted_content_fields=" + std::to_string(encrypted_content_fields) +
+                   " encrypted_content_bytes=" + std::to_string(encrypted_content_bytes);
         }
         if (!findings.empty()) {
             const UnestimatedFinding& first = findings.front();
@@ -199,14 +216,30 @@ inline void WalkUnestimatedInput(const nlohmann::json& value, const std::string&
             continue;
         }
         if (key == "encrypted_content" || key == "encryptedContent") {
-            if (!item.is_null() && !(item.is_string() && item.get_ref<const std::string&>().empty())) {
+            if (item.is_null() || (item.is_string() && item.get_ref<const std::string&>().empty())) {
+                continue;  // 空加密载荷:无内容可计,照旧放行
+            }
+            if (item.is_string()) {
+                const std::size_t bytes = item.get_ref<const std::string&>().size();
+                if (bytes <= kEncryptedContentBudgetBytes) {
+                    out->encrypted_content_fields += 1;
+                    out->encrypted_content_bytes += bytes;
+                    continue;  // 第 2 类:wire 字节已进估算器的账(bytes/4,不填 0)
+                }
                 UnestimatedFinding finding;
                 finding.path = path + "." + key;
-                finding.kind = "encrypted_reasoning";
+                finding.kind = "encrypted_reasoning_over_limit";
                 finding.block_type = type_name;
                 finding.key = key;
                 out->findings.push_back(std::move(finding));
+                continue;
             }
+            UnestimatedFinding finding;
+            finding.path = path + "." + key;
+            finding.kind = "encrypted_reasoning_invalid_shape";
+            finding.block_type = type_name;
+            finding.key = key;
+            out->findings.push_back(std::move(finding));
             continue;
         }
         if (key == "inlineData" || key == "inline_data" || key == "fileData" || key == "file_data") {

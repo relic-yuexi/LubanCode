@@ -12,6 +12,12 @@ import {
   studioReducer,
 } from './lib/state';
 import { buildRemoteTurnStartRequest, remoteStreamKey } from './lib/remoteStream';
+import {
+  buildTurnImagePayload,
+  processImageFile,
+  resolveTurnTextWithImages,
+  validateAddingImages,
+} from './lib/images';
 import type { SwitcherItem } from './lib/switcher';
 import { createStudioTransport, type StudioTransport } from './transport';
 import type {
@@ -627,6 +633,42 @@ export function App() {
     [hydrateRemoteStream],
   );
 
+  const handleAddImages = useCallback(
+    async (draftKey: string, files: File[]) => {
+      if (files.length === 0) return;
+      const existing = state.draftImages[draftKey] || [];
+      const processed: Awaited<ReturnType<typeof processImageFile>>[] = [];
+      let firstError: string | undefined;
+
+      for (const file of files) {
+        if (!file.type.startsWith('image/')) {
+          firstError = firstError || '仅支持添加图片文件';
+          continue;
+        }
+        try {
+          processed.push(await processImageFile(file));
+        } catch (err) {
+          firstError = firstError || `读取图片失败: ${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+
+      if (processed.length > 0) {
+        const { accepted, error } = validateAddingImages(existing, processed);
+        if (accepted.length > 0) {
+          dispatch({ type: 'ADD_DRAFT_IMAGES', key: draftKey, images: accepted });
+        }
+        if (error) {
+          showToast(error);
+          return;
+        }
+      }
+      if (firstError) {
+        showToast(firstError);
+      }
+    },
+    [showToast, state.draftImages],
+  );
+
   const handleSendInPane = useCallback(
     async (paneId: PaneId) => {
       const sel = state.panes[paneId];
@@ -637,10 +679,19 @@ export function App() {
             ? `local:${sel.threadId}`
             : `empty:${paneId}`;
       const text = (state.drafts[draftKey] || '').trim();
-      if (!text) return;
+      const images = state.draftImages[draftKey] || [];
+      if (!text && images.length === 0) return;
 
       const targetNode = state.composerTargetNode[paneId] || 'local';
+      if (targetNode !== 'local' && images.length > 0) {
+        showToast('远端节点暂不支持图片附件，请切换到本机发送');
+        return;
+      }
+
       dispatch({ type: 'SET_DRAFT', key: draftKey, value: '' });
+      if (images.length > 0) {
+        dispatch({ type: 'CLEAR_DRAFT_IMAGES', key: draftKey });
+      }
 
       try {
         if (targetNode !== 'local') {
@@ -710,14 +761,23 @@ export function App() {
           });
         }
 
-        dispatch({ type: 'APPEND_OPTIMISTIC_USER_ITEM', threadId, text });
-        await transport.rpc('turn/start', {
+        dispatch({
+          type: 'APPEND_OPTIMISTIC_USER_ITEM',
           threadId,
           text,
+          ...(images.length > 0 ? { images } : {}),
+        });
+        await transport.rpc('turn/start', {
+          threadId,
+          text: resolveTurnTextWithImages(text, images.length),
+          ...(images.length > 0 ? { images: images.map(buildTurnImagePayload) } : {}),
           clientOperationId: makeClientOperationId('turn'),
         });
       } catch (err) {
         dispatch({ type: 'SET_DRAFT', key: draftKey, value: text });
+        if (images.length > 0) {
+          dispatch({ type: 'ADD_DRAFT_IMAGES', key: draftKey, images });
+        }
         showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
@@ -728,6 +788,7 @@ export function App() {
       state.activeThreads,
       state.composerFullResult,
       state.composerTargetNode,
+      state.draftImages,
       state.drafts,
       state.panes,
       transport,
@@ -939,6 +1000,7 @@ export function App() {
         pendingIdeaCount={ideaCounts.pending}
         isTauri={isTauri}
         daemonStatus={state.daemonStatus}
+        configStatus={state.configStatus}
         connecting={connecting}
         workspaces={state.workspaces}
         threads={state.threads}
@@ -966,6 +1028,7 @@ export function App() {
             : []
         }
         draft={state.drafts[draftKey] || ''}
+        draftImages={state.draftImages[draftKey] || []}
         composerTarget={state.composerTargetNode[paneId] || 'local'}
         composerFullResult={Boolean(state.composerFullResult[paneId])}
         onFocus={() => dispatch({ type: 'FOCUS_PANE', paneId })}
@@ -973,6 +1036,10 @@ export function App() {
         onSetSplitMode={(mode) => dispatch({ type: 'SET_SPLIT_MODE', mode })}
         onToggleInspector={() => dispatch({ type: 'SET_INSPECTOR_OPEN', open: !state.inspectorOpen })}
         onDraftChange={(value) => dispatch({ type: 'SET_DRAFT', key: draftKey, value })}
+        onAddImages={(files) => void handleAddImages(draftKey, files)}
+        onRemoveImage={(imageId) =>
+          dispatch({ type: 'REMOVE_DRAFT_IMAGE', key: draftKey, imageId })
+        }
         onComposerTargetChange={(target) =>
           dispatch({ type: 'SET_COMPOSER_TARGET', paneId, target })
         }
@@ -986,6 +1053,7 @@ export function App() {
         onReconnect={() => handleReconnect()}
         onPickBinary={transport.pickLubancodeBinary ? () => void handlePickBinary() : undefined}
         onOpenConnectionModal={() => setConnModalOpen(true)}
+        onOpenSettings={() => dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'settings' })}
         onLoadFullResult={handleLoadFullResult}
         onOpenExternal={(target: ExternalTarget, path: string) => {
           void transport.openInExternal?.(target, path).catch((err) => {

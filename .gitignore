@@ -106,3 +106,7 @@ eval/locomo/*
 # Local audit outputs: journals, artifacts and raw logs are regenerated, not committed.
 /.local-audits/
 /interview/audits/
+
+# Bundled lubancode runtime staged during Studio desktop packaging
+apps/desktop/src-tauri/resources/lubancode/*
+!apps/desktop/src-tauri/resources/lubancode/.keep

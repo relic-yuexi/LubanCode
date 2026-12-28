@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -651,12 +651,41 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Ordered candidate locations for the bundled `lubancode` engine shipped inside Studio.
+pub fn bundled_binary_candidates(
+    current_exe: Option<&Path>,
+    resource_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let bin_name = lubancode_binary_name();
+    let mut out = Vec::new();
+    if let Some(res_dir) = resource_dir {
+        out.push(res_dir.join("lubancode").join(bin_name));
+        out.push(res_dir.join("resources").join("lubancode").join(bin_name));
+    }
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        out.push(exe_dir.join(bin_name));
+        #[cfg(target_os = "macos")]
+        {
+            out.push(
+                exe_dir
+                    .join("..")
+                    .join("Resources")
+                    .join("lubancode")
+                    .join(bin_name),
+            );
+            out.push(exe_dir.join("..").join("Resources").join(bin_name));
+        }
+    }
+    out
+}
+
 /// Resolve the `lubancode` executable in priority order:
-/// custom UI path -> `LUBANCODE_BINARY` -> app bundle sibling/Resources -> `search_dirs`.
+/// custom UI path -> `LUBANCODE_BINARY` -> bundled app resource/sibling -> `search_dirs`.
 pub fn resolve_lubancode_binary_with(
     custom_binary: Option<&str>,
     env_binary: Option<&OsStr>,
     current_exe: Option<&Path>,
+    resource_dir: Option<&Path>,
     search_dirs: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if let Some(raw) = custom_binary.map(str::trim).filter(|s| !s.is_empty()) {
@@ -678,21 +707,13 @@ pub fn resolve_lubancode_binary_with(
         ));
     }
 
-    let bin_name = lubancode_binary_name();
-    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
-        let sibling = exe_dir.join(bin_name);
-        if is_executable_file(&sibling) {
-            return Ok(sibling);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let resources_bin = exe_dir.join("..").join("Resources").join(bin_name);
-            if is_executable_file(&resources_bin) {
-                return Ok(resources_bin);
-            }
+    for candidate in bundled_binary_candidates(current_exe, resource_dir) {
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
         }
     }
 
+    let bin_name = lubancode_binary_name();
     for dir in search_dirs {
         let candidate = dir.join(bin_name);
         if is_executable_file(&candidate) {
@@ -775,7 +796,11 @@ pub fn build_sync_enriched_path() -> Option<OsString> {
     std::env::join_paths(merged).ok()
 }
 
-fn find_lubancode_binary(custom_binary: Option<&str>, shell_path: Option<&str>) -> Result<PathBuf, String> {
+fn find_lubancode_binary(
+    custom_binary: Option<&str>,
+    shell_path: Option<&str>,
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let env_bin = std::env::var_os("LUBANCODE_BINARY");
     let current_exe = std::env::current_exe().ok();
     let mut groups: Vec<Vec<PathBuf>> = Vec::new();
@@ -798,6 +823,7 @@ fn find_lubancode_binary(custom_binary: Option<&str>, shell_path: Option<&str>) 
         custom_binary,
         env_bin.as_deref(),
         current_exe.as_deref(),
+        resource_dir,
         &search_dirs,
     )
 }
@@ -995,7 +1021,12 @@ impl DaemonManager {
         }
 
         let shell_path = probe_login_shell_path().await;
-        let binary = match find_lubancode_binary(custom_binary.as_deref(), shell_path.as_deref()) {
+        let resource_dir = app.path().resource_dir().ok();
+        let binary = match find_lubancode_binary(
+            custom_binary.as_deref(),
+            shell_path.as_deref(),
+            resource_dir.as_deref(),
+        ) {
             Ok(b) => b,
             Err(err) => {
                 self.set_last_error(app, err.clone()).await;
@@ -1010,6 +1041,9 @@ impl DaemonManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        if let Some(home) = resolve_home_dir().filter(|h| h.is_dir()) {
+            cmd.current_dir(home);
+        }
         if let Some(enriched_path) = build_enriched_path(binary.parent(), shell_path.as_deref()) {
             cmd.env("PATH", enriched_path);
         }
@@ -1680,6 +1714,8 @@ mod tests {
         let bin_name = lubancode_binary_name();
         let custom_bin = base.join("custom").join(bin_name);
         let env_bin = base.join("env").join(bin_name);
+        let res_dir = base.join("resources");
+        let bundled_bin = res_dir.join("lubancode").join(bin_name);
         let exe_dir = base.join("app");
         let fake_exe = exe_dir.join("lubancode-studio");
         let sibling_bin = exe_dir.join(bin_name);
@@ -1689,6 +1725,7 @@ mod tests {
 
         make_exec(&custom_bin);
         make_exec(&env_bin);
+        make_exec(&bundled_bin);
         make_exec(&sibling_bin);
         make_exec(&search_bin);
 
@@ -1698,65 +1735,84 @@ mod tests {
                 Some(custom_bin.to_str().unwrap()),
                 Some(env_bin.as_os_str()),
                 Some(&fake_exe),
+                Some(&res_dir),
                 std::slice::from_ref(&search_dir),
             )
             .unwrap(),
             custom_bin
         );
 
-        // 2. LUBANCODE_BINARY wins over sibling/search
+        // 2. LUBANCODE_BINARY wins over bundled/sibling/search
         assert_eq!(
             resolve_lubancode_binary_with(
                 None,
                 Some(env_bin.as_os_str()),
                 Some(&fake_exe),
+                Some(&res_dir),
                 std::slice::from_ref(&search_dir),
             )
             .unwrap(),
             env_bin
         );
 
-        // 3. Sibling wins over search dirs
+        // 3. Bundled resource_dir engine wins over sibling and search dirs
         assert_eq!(
             resolve_lubancode_binary_with(
                 None,
                 None,
                 Some(&fake_exe),
+                Some(&res_dir),
+                std::slice::from_ref(&search_dir),
+            )
+            .unwrap(),
+            bundled_bin
+        );
+
+        // 4. Sibling wins over search dirs when resource_dir absent
+        assert_eq!(
+            resolve_lubancode_binary_with(
+                None,
+                None,
+                Some(&fake_exe),
+                None,
                 std::slice::from_ref(&search_dir),
             )
             .unwrap(),
             sibling_bin
         );
 
-        // 4. Search dirs fallback
+        // 5. Search dirs fallback
         let other_exe = base.join("other-app").join("lubancode-studio");
         assert_eq!(
             resolve_lubancode_binary_with(
                 None,
                 None,
                 Some(&other_exe),
+                None,
                 std::slice::from_ref(&search_dir),
             )
             .unwrap(),
             search_bin
         );
 
-        // 5. Missing binary gives clear Chinese error with searched path
+        // 6. Missing binary gives clear Chinese error with searched path
         let err = resolve_lubancode_binary_with(
             None,
             None,
             Some(&other_exe),
+            None,
             std::slice::from_ref(&missing_dir),
         )
         .unwrap_err();
         assert!(err.contains("未找到可执行的 lubancode CLI"));
         assert!(err.contains(&missing_dir.display().to_string()));
 
-        // 6. Invalid explicit custom path fails explicitly instead of falling through
+        // 7. Invalid explicit custom path fails explicitly instead of falling through
         let custom_err = resolve_lubancode_binary_with(
             Some(missing_dir.join(bin_name).to_str().unwrap()),
             None,
             Some(&fake_exe),
+            Some(&res_dir),
             std::slice::from_ref(&search_dir),
         )
         .unwrap_err();

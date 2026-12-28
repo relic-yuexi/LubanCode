@@ -86,6 +86,42 @@ TEST_CASE("媒体剥离:image 块不进 bytes/4,coverage 落 partial") {
     CHECK(ComputeUtf8BytesDiv4Estimate(nlohmann::json{{"text", "hello"}})["coverage"] == "text_proxy");
 }
 
+TEST_CASE("媒体剥离:四家 wire 图片形状都不进 bytes/4,tools schema 不误剥") {
+    const std::string huge_b64(4096, 'A');
+    nlohmann::json snapshot;
+    snapshot["messages"] = nlohmann::json::array({
+        nlohmann::json{{"role", "user"},
+                       {"content", nlohmann::json::array({
+                                       nlohmann::json{{"type", "image_url"},
+                                                      {"image_url", nlohmann::json{{"url", "data:image/png;base64," + huge_b64}}}},
+                                       nlohmann::json{{"type", "input_image"},
+                                                      {"image_url", "data:image/png;base64," + huge_b64}},
+                                       nlohmann::json{{"inlineData",
+                                                       nlohmann::json{{"mimeType", "image/png"},
+                                                                      {"data", huge_b64}}}},
+                                   })}},
+    });
+    snapshot["tools"] = nlohmann::json::array({
+        nlohmann::json{{"name", "schema_tool"},
+                       {"input_schema", nlohmann::json{{"type", "object"},
+                                                       {"properties", nlohmann::json{{"type", nlohmann::json{{"const", "image"}}}}}}}},
+    });
+
+    const auto estimate = ComputeUtf8BytesDiv4Estimate(snapshot);
+    CHECK(estimate["coverage"] == "partial");
+    CHECK(estimate["inputUtf8Bytes"].get<std::uint64_t>() < 1024);
+    const auto modalities = estimate["unestimatedModalities"];
+    REQUIRE(modalities.size() == 1);
+    CHECK(modalities[0] == "image");
+
+    // 仅含 tools schema 中名为 "image" 的字面量时不应误判为媒体。
+    nlohmann::json schema_only;
+    schema_only["tools"] = snapshot["tools"];
+    const auto schema_est = ComputeUtf8BytesDiv4Estimate(schema_only);
+    CHECK(schema_est["coverage"] == "text_proxy");
+    CHECK(schema_est["unestimatedModalities"].empty());
+}
+
 TEST_CASE("容量三档:allow/recover/reject,输出预留与协议余量分账") {
     // allow:估算 + 预留 + 512 余量在窗口内。
     const auto allow = DecideRequestCapacity(nlohmann::json{{"estimatedInputTokens", 1000},
