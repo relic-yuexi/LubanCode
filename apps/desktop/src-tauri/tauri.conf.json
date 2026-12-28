@@ -35,6 +35,9 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "resources": {
+      "resources/lubancode": "lubancode"
+    },
     "createUpdaterArtifacts": false,
     "windows": {
       "nsis": {

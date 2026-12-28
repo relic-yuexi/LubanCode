@@ -190,3 +190,51 @@ describe('cold session auto-resume helper', () => {
     });
   });
 });
+
+describe('draft image attachments', () => {
+  it('adds, removes, clears draft images and attaches them to optimistic user items', () => {
+    let state = createInitialStudioState();
+    const img1 = {
+      id: 'img-1',
+      mediaType: 'image/png',
+      data: 'QUJD',
+      previewUrl: 'data:image/png;base64,QUJD',
+      sizeBytes: 3,
+    };
+    const img2 = {
+      id: 'img-2',
+      mediaType: 'image/jpeg',
+      data: 'REVG',
+      previewUrl: 'data:image/jpeg;base64,REVG',
+      sizeBytes: 3,
+    };
+
+    state = studioReducer(state, {
+      type: 'ADD_DRAFT_IMAGES',
+      key: 'empty:primary',
+      images: [img1, img2],
+    });
+    expect(state.draftImages['empty:primary']).toHaveLength(2);
+
+    state = studioReducer(state, {
+      type: 'REMOVE_DRAFT_IMAGE',
+      key: 'empty:primary',
+      imageId: 'img-1',
+    });
+    expect(state.draftImages['empty:primary'].map((i) => i.id)).toEqual(['img-2']);
+
+    state = studioReducer(state, {
+      type: 'APPEND_OPTIMISTIC_USER_ITEM',
+      threadId: 't-img',
+      text: '',
+      images: state.draftImages['empty:primary'],
+    });
+    expect(state.threadData['t-img'].items[0].images).toEqual([img2]);
+
+    state = studioReducer(state, {
+      type: 'CLEAR_DRAFT_IMAGES',
+      key: 'empty:primary',
+    });
+    expect(state.draftImages['empty:primary']).toEqual([]);
+  });
+});

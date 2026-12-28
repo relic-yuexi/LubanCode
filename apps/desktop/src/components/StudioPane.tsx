@@ -11,6 +11,8 @@ import {
   ExternalLink,
   FolderOpen,
   FolderPlus,
+  ImagePlus,
+  KeyRound,
   Loader2,
   MoreHorizontal,
   PanelLeftOpen,
@@ -24,7 +26,9 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ConfigStatus,
   DaemonStatus,
+  DraftImageAttachment,
   ExternalTarget,
   NodeSummary,
   PaneId,
@@ -39,6 +43,7 @@ import type {
   ThreadSummary,
   WorkspaceSummary,
 } from '../types';
+import { extractClipboardImageFiles } from '../lib/images';
 import { mapRemoteRecordsToItems } from '../lib/remoteStream';
 import { normalizeNodeHealth } from '../lib/state';
 import { MarkdownView } from './MarkdownView';
@@ -85,6 +90,7 @@ interface StudioPaneProps {
   pendingIdeaCount?: number;
   isTauri: boolean;
   daemonStatus: DaemonStatus;
+  configStatus?: ConfigStatus | null;
   connecting?: boolean;
   workspaces: WorkspaceSummary[];
   threads: ThreadSummary[];
@@ -98,6 +104,7 @@ interface StudioPaneProps {
   paneQuestions: PendingUserAsk[];
   paneRemoteApprovals: PendingRemoteApproval[];
   draft: string;
+  draftImages: DraftImageAttachment[];
   composerTarget: string;
   composerFullResult: boolean;
   onFocus: () => void;
@@ -105,6 +112,8 @@ interface StudioPaneProps {
   onSetSplitMode: (mode: SplitMode) => void;
   onToggleInspector: () => void;
   onDraftChange: (value: string) => void;
+  onAddImages: (files: File[]) => void;
+  onRemoveImage: (imageId: string) => void;
   onComposerTargetChange: (target: string) => void;
   onComposerFullResultChange: (enabled: boolean) => void;
   onSend: () => void;
@@ -114,6 +123,7 @@ interface StudioPaneProps {
   onReconnect: () => void;
   onPickBinary?: () => void;
   onOpenConnectionModal: () => void;
+  onOpenSettings: () => void;
   onLoadFullResult: (item: StreamItem) => Promise<void>;
   onOpenExternal: (target: ExternalTarget, path: string) => void;
   onOpenSecondaryWindow: (opts: { workspaceKey?: string; threadId?: string; title?: string }) => void;
@@ -134,6 +144,7 @@ export function StudioPane(props: StudioPaneProps) {
     splitMode,
     isTauri,
     daemonStatus,
+    configStatus,
     connecting,
     workspaces,
     threads,
@@ -147,15 +158,19 @@ export function StudioPane(props: StudioPaneProps) {
     paneQuestions,
     paneRemoteApprovals,
     draft,
+    draftImages,
     composerTarget,
     composerFullResult,
   } = props;
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<DraftImageAttachment | null>(null);
 
   const isRemote = selection.targetType === 'remote';
   const isLocal = selection.targetType === 'local' && Boolean(selection.threadId);
@@ -188,6 +203,7 @@ export function StudioPane(props: StudioPaneProps) {
     paneRemoteApprovals.length > 0;
   const isDisconnectedEmpty = !daemonStatus.connected && items.length === 0 && !hasApprovals;
   const isConnectedEmpty = daemonStatus.connected && items.length === 0 && !hasApprovals;
+  const canSend = Boolean(draft.trim()) || draftImages.length > 0;
 
   useEffect(() => {
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -219,6 +235,15 @@ export function StudioPane(props: StudioPaneProps) {
     };
   }, [menuOpen]);
 
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Ignore Enter while confirming Chinese/Japanese/Korean IME candidates
     if (e.nativeEvent.isComposing || e.keyCode === 229) {
@@ -226,10 +251,53 @@ export function StudioPane(props: StudioPaneProps) {
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (draft.trim() && !isRunning) {
+      if (canSend && !isRunning) {
         props.onSend();
       }
     }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLElement>) => {
+    const imageFiles = extractClipboardImageFiles(e.clipboardData);
+    if (imageFiles.length === 0) return;
+    const plainText = e.clipboardData?.getData('text/plain') || '';
+    if (!plainText) {
+      e.preventDefault();
+    }
+    props.onAddImages(imageFiles);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.dataTransfer?.types?.includes('Files')) {
+      e.preventDefault();
+      if (!dragOver) setDragOver(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
+      f.type.startsWith('image/'),
+    );
+    if (files.length === 0) return;
+    e.preventDefault();
+    props.onAddImages(files);
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).filter((f) =>
+      f.type.startsWith('image/'),
+    );
+    if (files.length > 0) {
+      props.onAddImages(files);
+    }
+    e.target.value = '';
   };
 
   const title = isRemote
@@ -271,7 +339,36 @@ export function StudioPane(props: StudioPaneProps) {
 
   const renderComposer = (centered = false) => (
     <div className={`composer-shell ${centered ? 'composer-shell-centered' : ''}`}>
-      <div className="composer-box">
+      <div
+        className={`composer-box ${dragOver ? 'composer-box-dragover' : ''}`}
+        onPaste={handlePaste}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
+        {draftImages.length > 0 && (
+          <div className="composer-attachments" aria-label="已附加图片">
+            {draftImages.map((img) => (
+              <div key={img.id} className="composer-thumb">
+                <img
+                  src={img.previewUrl}
+                  alt={img.filename || '粘贴的图片'}
+                  className="composer-thumb-img"
+                />
+                <button
+                  type="button"
+                  className="composer-thumb-remove"
+                  onClick={() => props.onRemoveImage(img.id)}
+                  title="移除图片"
+                  aria-label="移除图片"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           className="composer-input"
@@ -283,12 +380,30 @@ export function StudioPane(props: StudioPaneProps) {
             composerTarget !== 'local'
               ? `向节点 ${composerTarget} 发送消息…`
               : currentWorkspace
-                ? `在 ${currentWorkspace.displayName} 中提问…`
-                : '发消息给 LubanCode…'
+                ? `在 ${currentWorkspace.displayName} 中提问…（支持粘贴或拖拽图片）`
+                : '发消息给 LubanCode…（支持粘贴或拖拽图片）'
           }
         />
         <div className="composer-bottom-row">
           <div className="composer-meta-left">
+            <input
+              ref={fileInputRef}
+              className="composer-file-input"
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              onChange={handleFileInputChange}
+            />
+            <button
+              type="button"
+              className="composer-attach-btn"
+              onClick={() => fileInputRef.current?.click()}
+              title="上传图片（也可直接粘贴 Ctrl/Cmd+V 或拖拽）"
+              aria-label="上传图片"
+            >
+              <ImagePlus size={16} />
+            </button>
+
             {nodes.length > 0 && (
               <select
                 className="composer-select"
@@ -346,7 +461,7 @@ export function StudioPane(props: StudioPaneProps) {
               <button
                 type="button"
                 className="composer-circle-btn composer-send-btn"
-                disabled={!draft.trim()}
+                disabled={!canSend}
                 onClick={props.onSend}
                 title="发送 (Enter)"
                 aria-label="发送"
@@ -359,6 +474,8 @@ export function StudioPane(props: StudioPaneProps) {
       </div>
     </div>
   );
+
+  const needsModelSetup = Boolean(daemonStatus.connected && configStatus && !configStatus.configured);
 
   return (
     <section
@@ -557,7 +674,7 @@ export function StudioPane(props: StudioPaneProps) {
               <>
                 <Loader2 size={22} className="spin text-muted" />
                 <h1 className="hero-title">正在连接本地 LubanCode…</h1>
-                <p className="connect-desc">正在探测已运行的服务与本地 CLI。</p>
+                <p className="connect-desc">正在探测已运行的服务与内置/本地内核。</p>
               </>
             ) : (
               <>
@@ -616,26 +733,68 @@ export function StudioPane(props: StudioPaneProps) {
           <div className="hero-container">
             <h1 className="hero-title">有什么我可以帮你的？</h1>
             {renderComposer(true)}
-            {workspaces.length === 0 && (
-              <button
-                type="button"
-                className="hero-chip"
-                onClick={props.onAddProject}
-              >
-                <FolderPlus size={14} />
-                <span>添加项目目录</span>
-              </button>
+            {(workspaces.length === 0 || needsModelSetup) && (
+              <div className="hero-hints">
+                {needsModelSetup && (
+                  <button
+                    type="button"
+                    className="hero-chip hero-chip-warn"
+                    onClick={props.onOpenSettings}
+                  >
+                    <KeyRound size={14} />
+                    <span>尚未配置模型 · 去配置 API Key</span>
+                  </button>
+                )}
+                {workspaces.length === 0 && (
+                  <button
+                    type="button"
+                    className="hero-chip"
+                    onClick={props.onAddProject}
+                  >
+                    <FolderPlus size={14} />
+                    <span>添加项目目录</span>
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (
           <div className="stream-list">
             {items.map((item) => {
               if (item.kind === 'user') {
+                const hasImages = Boolean(item.images && item.images.length > 0);
                 return (
                   <div key={item.id} className="msg-row msg-user">
-                    <div className="msg-bubble msg-bubble-user">
-                      <MarkdownView content={item.text} />
-                    </div>
+                    {hasImages ? (
+                      <div className="msg-user-col">
+                        <div className="msg-user-images">
+                          {item.images!.map((img) => (
+                            <button
+                              key={img.id}
+                              type="button"
+                              className="msg-user-img-btn"
+                              onClick={() => setLightboxImage(img)}
+                              title="点击放大查看"
+                            >
+                              <img
+                                src={img.previewUrl}
+                                alt={img.filename || '附带图片'}
+                                className="msg-user-img"
+                              />
+                            </button>
+                          ))}
+                        </div>
+                        {item.text && (
+                          <div className="msg-bubble msg-bubble-user">
+                            <MarkdownView content={item.text} />
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="msg-bubble msg-bubble-user">
+                        <MarkdownView content={item.text} />
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -698,6 +857,30 @@ export function StudioPane(props: StudioPaneProps) {
 
       {!isDisconnectedEmpty && !isConnectedEmpty && (
         <footer className="pane-composer">{renderComposer(false)}</footer>
+      )}
+
+      {lightboxImage && (
+        <div
+          className="image-lightbox"
+          role="dialog"
+          aria-label="图片预览"
+          onClick={() => setLightboxImage(null)}
+        >
+          <button
+            type="button"
+            className="image-lightbox-close"
+            onClick={() => setLightboxImage(null)}
+            aria-label="关闭预览"
+          >
+            <X size={18} />
+          </button>
+          <img
+            src={lightboxImage.previewUrl}
+            alt={lightboxImage.filename || '图片预览'}
+            className="image-lightbox-img"
+            onClick={(e) => e.stopPropagation()}
+          />
+        </div>
       )}
     </section>
   );

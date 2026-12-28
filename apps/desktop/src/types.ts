@@ -110,6 +110,17 @@ export type StreamItemStatus =
   | 'declined'
   | 'cancelled';
 
+export interface DraftImageAttachment {
+  id: string;
+  mediaType: string;
+  data: string; // pure base64 without data: prefix
+  previewUrl: string;
+  filename?: string;
+  width?: number;
+  height?: number;
+  sizeBytes: number;
+}
+
 export interface StreamItem {
   id: string;
   kind: StreamItemKind;
@@ -121,6 +132,7 @@ export interface StreamItem {
   sessionId?: string;
   nodeId?: string;
   text: string;
+  images?: DraftImageAttachment[];
   input?: Record<string, unknown> | string | null;
   resultText?: string;
   fullResultText?: string;
@@ -401,6 +413,7 @@ export interface StudioState {
   serviceStatus: GatewayServiceStatus | null;
   collapsedWorkspaces: Record<string, boolean>;
   drafts: Record<string, string>;
+  draftImages: Record<string, DraftImageAttachment[]>;
   composerTargetNode: Record<PaneId, string>; // 'local' or nodeId
   composerFullResult: Record<PaneId, boolean>;
   selectedWorkspaceKey?: string;

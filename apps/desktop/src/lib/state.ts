@@ -3,6 +3,7 @@ import type {
   ContextPressure,
   DiffRow,
   DiffTable,
+  DraftImageAttachment,
   NodeHealthKind,
   NodeSummary,
   PaneId,
@@ -469,6 +470,7 @@ export function createInitialStudioState(
     serviceStatus: null,
     collapsedWorkspaces: {},
     drafts: {},
+    draftImages: {},
     composerTargetNode: { primary: 'local', secondary: 'local' },
     composerFullResult: { primary: false, secondary: false },
     selectedWorkspaceKey: initialTarget?.workspaceKey,
@@ -496,6 +498,9 @@ export type StudioAction =
   | { type: 'TOGGLE_WORKSPACE_COLLAPSED'; workspaceKey: string }
   | { type: 'SELECT_WORKSPACE'; workspaceKey?: string }
   | { type: 'SET_DRAFT'; key: string; value: string }
+  | { type: 'ADD_DRAFT_IMAGES'; key: string; images: DraftImageAttachment[] }
+  | { type: 'REMOVE_DRAFT_IMAGE'; key: string; imageId: string }
+  | { type: 'CLEAR_DRAFT_IMAGES'; key: string }
   | { type: 'SET_COMPOSER_TARGET'; paneId: PaneId; target: string }
   | { type: 'SET_COMPOSER_FULL_RESULT'; paneId: PaneId; enabled: boolean }
   | { type: 'SET_DAEMON_STATUS'; status: DaemonStatus }
@@ -513,7 +518,13 @@ export type StudioAction =
       sourceFormat?: string;
       items: StreamItem[];
     }
-  | { type: 'APPEND_OPTIMISTIC_USER_ITEM'; threadId: string; text: string; turnId?: string }
+  | {
+      type: 'APPEND_OPTIMISTIC_USER_ITEM';
+      threadId: string;
+      text: string;
+      images?: DraftImageAttachment[];
+      turnId?: string;
+    }
   | { type: 'MARK_TOOL_FULL_RESULT'; threadId?: string; key?: string; itemId: string; fullText: string }
   | { type: 'SET_NODES'; nodes: NodeSummary[] }
   | { type: 'SET_REMOTE_SESSIONS'; sessions: RemoteSessionBinding[] }
@@ -654,6 +665,34 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
       return { ...state, selectedWorkspaceKey: action.workspaceKey };
     case 'SET_DRAFT':
       return { ...state, drafts: { ...state.drafts, [action.key]: action.value } };
+    case 'ADD_DRAFT_IMAGES': {
+      const existing = state.draftImages[action.key] ?? [];
+      return {
+        ...state,
+        draftImages: {
+          ...state.draftImages,
+          [action.key]: [...existing, ...action.images],
+        },
+      };
+    }
+    case 'REMOVE_DRAFT_IMAGE': {
+      const existing = state.draftImages[action.key] ?? [];
+      return {
+        ...state,
+        draftImages: {
+          ...state.draftImages,
+          [action.key]: existing.filter((img) => img.id !== action.imageId),
+        },
+      };
+    }
+    case 'CLEAR_DRAFT_IMAGES':
+      return {
+        ...state,
+        draftImages: {
+          ...state.draftImages,
+          [action.key]: [],
+        },
+      };
     case 'SET_COMPOSER_TARGET':
       return {
         ...state,
@@ -723,6 +762,7 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
         role: 'user',
         turnId: action.turnId,
         text: action.text,
+        images: action.images && action.images.length > 0 ? action.images : undefined,
         status: 'succeeded',
         timestampMs: Date.now(),
       };

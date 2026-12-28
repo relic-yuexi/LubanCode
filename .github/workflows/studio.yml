@@ -17,6 +17,11 @@ on:
       - "apps/desktop/**"
       - ".github/workflows/studio.yml"
   workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: "Optional lubancode release tag to bundle (e.g. v0.26.284-beta.2)"
+        required: false
+        type: string
 
 concurrency:
   group: studio-${{ github.workflow }}-${{ github.ref }}
@@ -145,6 +150,27 @@ jobs:
         with:
           workspaces: "apps/desktop/src-tauri -> target"
 
+      - name: Fetch bundled lubancode engine (${{ matrix.name }})
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_TAG: ${{ inputs.engine_tag }}
+        run: |
+          set -eu
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          ARGS=(--platform "${{ matrix.name }}" --dest apps/desktop/src-tauri/resources/lubancode)
+          if [ -n "${ENGINE_TAG:-}" ]; then
+            ARGS+=(--tag "$ENGINE_TAG")
+          fi
+          "$PY" scripts/ci/fetch_studio_engine.py "${ARGS[@]}"
+          if [ "${{ matrix.name }}" = "windows-x64" ]; then
+            apps/desktop/src-tauri/resources/lubancode/lubancode.exe --version
+            apps/desktop/src-tauri/resources/lubancode/libexec/rg.exe --version | head -1
+          else
+            apps/desktop/src-tauri/resources/lubancode/lubancode --version
+            apps/desktop/src-tauri/resources/lubancode/libexec/rg --version | head -1
+          fi
+
       - name: Build Tauri v2 Studio bundle
         shell: bash
         run: |
@@ -178,7 +204,7 @@ jobs:
         with:
           files: studio-artifacts/*
           body: |
-            独立 Tauri v2 薄壳客户端（与内核 `lubancode` 配套使用）。
+            开箱即用的 Tauri v2 桌面客户端，**已内置 `lubancode` 内核、随包 `rg`、`web/assistant` 与 `skills`**，双击即可直接启动使用，无需预先安装或手动启动命令行服务。
 
             ### 下载选择
             - **macOS Apple Silicon（M 系列，ARM64）**：请选择 `*_aarch64.dmg`
@@ -195,7 +221,7 @@ jobs:
 
             或在「系统设置 → 隐私与安全性」中点击「仍要打开」。
 
-            ### 免签名替代方案
+            ### 备用网页模式
             也可下载对应内核包并运行 `lubancode assistant --studio`，在浏览器中使用同一套 Studio 界面。
 
   android-apk:
