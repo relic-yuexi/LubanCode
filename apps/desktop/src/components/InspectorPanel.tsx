@@ -18,6 +18,7 @@ import {
   Settings2,
   Trash2,
   Wifi,
+  X,
 } from 'lucide-react';
 import type {
   ChannelAccount,
@@ -51,6 +52,7 @@ interface InspectorPanelProps {
   serviceStatus: GatewayServiceStatus | null;
   isTauri: boolean;
   onTabChange: (tab: InspectorTab) => void;
+  onClose?: () => void;
   onRefreshInspect: () => void;
   onRefreshTasks: () => void;
   onRefreshIdeas: () => void;
@@ -195,6 +197,17 @@ export function InspectorPanel(props: InspectorPanelProps) {
           <Settings2 size={13} />
           <span>设置</span>
         </button>
+        {props.onClose && (
+          <button
+            type="button"
+            className="insp-close-btn"
+            onClick={props.onClose}
+            title="收起面板"
+            aria-label="收起面板"
+          >
+            <X size={14} />
+          </button>
+        )}
       </div>
 
       <div className="inspector-body">
@@ -656,10 +669,10 @@ export function InspectorPanel(props: InspectorPanelProps) {
                       {idea.disclosureHint && (
                         <p className="insp-desc text-muted">{idea.disclosureHint}</p>
                       )}
-                      <div style={{ display: 'flex', gap: '6px', marginTop: '8px', flexWrap: 'wrap' }}>
+                      <div className="idea-actions">
                         <button
                           type="button"
-                          className="btn-xs btn-primary"
+                          className="btn btn-xs btn-primary"
                           onClick={() => void props.onIdeaAction('accept', idea)}
                         >
                           <Check size={11} />
@@ -667,7 +680,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                         </button>
                         <button
                           type="button"
-                          className="btn-xs"
+                          className="btn btn-xs btn-secondary"
                           onClick={() => void props.onIdeaAction('snooze', idea)}
                         >
                           <Clock size={11} />
@@ -675,7 +688,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                         </button>
                         <button
                           type="button"
-                          className="btn-xs"
+                          className="btn btn-xs btn-ghost"
                           onClick={() => void props.onIdeaAction('dismiss', idea)}
                         >
                           <Ban size={11} />

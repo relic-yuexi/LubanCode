@@ -46,7 +46,8 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { AddProjectModal, ConnectionModal } from './components/Modals';
 
-const PREFS_KEY = 'lubancode.studio.prefs.v1';
+const PREFS_KEY = 'lubancode.studio.prefs.v2';
+const LEGACY_PREFS_KEY = 'lubancode.studio.prefs.v1';
 
 interface StoredPrefs {
   theme?: ThemeMode;
@@ -54,14 +55,25 @@ interface StoredPrefs {
   inspectorOpen?: boolean;
   inspectorTab?: InspectorTab;
   splitMode?: SplitMode;
+  binaryPath?: string;
 }
 
 function loadPrefs(): StoredPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as StoredPrefs) : {};
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as StoredPrefs) : {};
+    }
+    const legacyRaw = localStorage.getItem(LEGACY_PREFS_KEY);
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw);
+      if (legacy && typeof legacy === 'object' && (legacy as StoredPrefs).theme) {
+        // Migrate theme preference only so upgraded users land on the clean 2-column layout.
+        return { theme: (legacy as StoredPrefs).theme };
+      }
+    }
+    return {};
   } catch {
     return {};
   }
@@ -76,6 +88,7 @@ function savePrefs(prefs: StoredPrefs): void {
 }
 
 export function App() {
+  const initialPrefs = useMemo(() => loadPrefs(), []);
   const initialTarget = useMemo(
     () =>
       typeof window !== 'undefined' ? parseInitialPaneTarget(window.location.search) : {},
@@ -83,7 +96,7 @@ export function App() {
   );
 
   const [state, dispatch] = useReducer(studioReducer, undefined, () =>
-    createInitialStudioState(loadPrefs(), initialTarget),
+    createInitialStudioState(initialPrefs, initialTarget),
   );
 
   const transportRef = useRef<StudioTransport | null>(null);
@@ -96,6 +109,8 @@ export function App() {
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [connModalOpen, setConnModalOpen] = useState(false);
+  const [binaryPath, setBinaryPath] = useState<string>(initialPrefs.binaryPath || '');
+  const [connecting, setConnecting] = useState<boolean>(true);
   const [remoteFullResults, setRemoteFullResults] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<string | null>(null);
   const [ideas, setIdeas] = useState<IdeaCardRecord[]>([]);
@@ -106,6 +121,9 @@ export function App() {
     dismissed: 0,
     expired: 0,
   });
+
+  const binaryPathRef = useRef(binaryPath);
+  binaryPathRef.current = binaryPath;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -136,8 +154,10 @@ export function App() {
       inspectorOpen: state.inspectorOpen,
       inspectorTab: state.inspectorTab,
       splitMode: state.splitMode,
+      binaryPath: binaryPath || undefined,
     });
   }, [
+    binaryPath,
     state.theme,
     state.sidebarCollapsed,
     state.inspectorOpen,
@@ -324,7 +344,46 @@ export function App() {
     }
   }, [hydrateThread, initialTarget.threadId, initialTarget.workspaceKey, syncWorkspaceInspect, transport]);
 
-  // Connect transport & subscribe events
+  const runConnect = useCallback(
+    async (opts?: { profile?: string; binaryPathOverride?: string }) => {
+      const targetBinary =
+        opts && 'binaryPathOverride' in opts
+          ? opts.binaryPathOverride
+          : binaryPathRef.current || undefined;
+      setConnecting(true);
+      try {
+        const status =
+          isTauri && transport.connectProfile && (opts?.profile || targetBinary)
+            ? await transport.connectProfile(opts?.profile, targetBinary)
+            : await transport.connect();
+        dispatch({ type: 'SET_DAEMON_STATUS', status });
+        if (status.connected) {
+          void syncAllSnapshots();
+          void syncIdeas();
+        }
+        return status;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        dispatch({
+          type: 'SET_DAEMON_STATUS',
+          status: { connected: false, lastError: msg },
+        });
+        throw err;
+      } finally {
+        setConnecting(false);
+      }
+    },
+    [isTauri, syncAllSnapshots, syncIdeas, transport],
+  );
+
+  const runConnectRef = useRef(runConnect);
+  runConnectRef.current = runConnect;
+  const syncAllSnapshotsRef = useRef(syncAllSnapshots);
+  syncAllSnapshotsRef.current = syncAllSnapshots;
+  const syncIdeasRef = useRef(syncIdeas);
+  syncIdeasRef.current = syncIdeas;
+
+  // Connect transport & subscribe events once on mount
   useEffect(() => {
     const unsub = transport.onEvent((ev) => {
       if (ev.kind === 'daemon_status' && ev.status) {
@@ -335,13 +394,13 @@ export function App() {
         if (ev.status) {
           dispatch({ type: 'SET_DAEMON_STATUS', status: ev.status });
         }
-        void syncAllSnapshots();
-        void syncIdeas();
+        void syncAllSnapshotsRef.current();
+        void syncIdeasRef.current();
         return;
       }
       if ((ev.kind === 'rpc_event' || ev.kind === 'rpc_request') && ev.method) {
         if (ev.method === 'idea/updated') {
-          void syncIdeas();
+          void syncIdeasRef.current();
         }
         dispatch({
           type: 'RPC_EVENT',
@@ -352,26 +411,52 @@ export function App() {
       }
     });
 
-    void transport
-      .connect()
-      .then((status) => {
-        dispatch({ type: 'SET_DAEMON_STATUS', status });
-        if (status.connected) {
-          void syncAllSnapshots();
-          void syncIdeas();
-        }
-      })
-      .catch((err) => {
-        dispatch({
-          type: 'SET_DAEMON_STATUS',
-          status: { connected: false, lastError: err instanceof Error ? err.message : String(err) },
-        });
-      });
+    void runConnectRef.current().catch(() => {
+      // Error is already captured in daemonStatus.lastError for onboarding UI
+    });
 
     return () => {
       unsub();
     };
-  }, [syncAllSnapshots, transport]);
+  }, [transport]);
+
+  const handleReconnect = useCallback(
+    (overrideBinary?: string) => {
+      void runConnect(
+        overrideBinary !== undefined ? { binaryPathOverride: overrideBinary } : undefined,
+      ).catch(() => {
+        // Error is shown in daemonStatus.lastError
+      });
+    },
+    [runConnect],
+  );
+
+  const handlePickBinary = useCallback(async (): Promise<string | null> => {
+    if (!transport.pickLubancodeBinary) return null;
+    try {
+      const picked = await transport.pickLubancodeBinary();
+      if (picked) {
+        const trimmed = picked.trim();
+        setBinaryPath(trimmed);
+        binaryPathRef.current = trimmed;
+        await runConnect({ binaryPathOverride: trimmed }).catch(() => undefined);
+        return trimmed;
+      }
+      return null;
+    } catch (err) {
+      showToast(`选择程序失败: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }, [runConnect, showToast, transport]);
+
+  const handleClearBinary = useCallback(() => {
+    setBinaryPath('');
+    binaryPathRef.current = '';
+  }, []);
+
+  const handleNewChat = useCallback(() => {
+    dispatch({ type: 'CLEAR_PANE', paneId: state.focusedPaneId });
+  }, [state.focusedPaneId]);
 
   // Computed sidebar groups and global inbox
   const { groups, ungrouped } = useMemo(
@@ -851,7 +936,10 @@ export function App() {
         splitMode={state.splitMode}
         sidebarCollapsed={state.sidebarCollapsed}
         inspectorOpen={state.inspectorOpen}
+        pendingIdeaCount={ideaCounts.pending}
         isTauri={isTauri}
+        daemonStatus={state.daemonStatus}
+        connecting={connecting}
         workspaces={state.workspaces}
         threads={state.threads}
         nodes={state.nodes}
@@ -893,8 +981,11 @@ export function App() {
         }
         onSend={() => void handleSendInPane(paneId)}
         onInterrupt={() => void handleInterruptPane(paneId)}
-        onQuickNewSession={() => void handleNewThreadInWorkspace()}
+        onQuickNewSession={handleNewChat}
         onAddProject={() => void handleAddProjectTrigger()}
+        onReconnect={() => handleReconnect()}
+        onPickBinary={transport.pickLubancodeBinary ? () => void handlePickBinary() : undefined}
+        onOpenConnectionModal={() => setConnModalOpen(true)}
         onLoadFullResult={handleLoadFullResult}
         onOpenExternal={(target: ExternalTarget, path: string) => {
           void transport.openInExternal?.(target, path).catch((err) => {
@@ -938,6 +1029,7 @@ export function App() {
         <Sidebar
           theme={state.theme}
           daemonStatus={state.daemonStatus}
+          connecting={connecting}
           transportKind={transport.kind}
           inbox={inbox}
           groups={groups}
@@ -956,6 +1048,8 @@ export function App() {
           }
           onOpenSwitcher={() => setSwitcherOpen(true)}
           onOpenConnectionModal={() => setConnModalOpen(true)}
+          onOpenSettings={() => dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'settings' })}
+          onNewChat={handleNewChat}
           onAddProject={() => void handleAddProjectTrigger()}
           onToggleWorkspaceGroup={(workspaceKey) =>
             dispatch({ type: 'TOGGLE_WORKSPACE_COLLAPSED', workspaceKey })
@@ -1011,6 +1105,7 @@ export function App() {
           serviceStatus={state.serviceStatus}
           isTauri={isTauri}
           onTabChange={(tab) => dispatch({ type: 'SET_INSPECTOR_TAB', tab })}
+          onClose={() => dispatch({ type: 'SET_INSPECTOR_OPEN', open: false })}
           onRefreshInspect={() => {
             if (activeWorkspace) void syncWorkspaceInspect(activeWorkspace.workspaceKey);
           }}
@@ -1179,20 +1274,25 @@ export function App() {
         open={connModalOpen}
         isTauri={isTauri}
         status={state.daemonStatus}
+        binaryPath={binaryPath}
         onClose={() => setConnModalOpen(false)}
-        onConnectLocal={async (profile) => {
-          const st = transport.connectProfile
-            ? await transport.connectProfile(profile)
-            : await transport.connect();
-          dispatch({ type: 'SET_DAEMON_STATUS', status: st });
-          if (st.connected) void syncAllSnapshots();
+        onConnectLocal={async (profile, nextBinary) => {
+          const normalized = nextBinary?.trim() || '';
+          setBinaryPath(normalized);
+          binaryPathRef.current = normalized;
+          await runConnect({ profile, binaryPathOverride: normalized || undefined });
         }}
         onConnectRemote={async (opts) => {
           if (!transport.connectRemote) return;
           const st = await transport.connectRemote(opts);
           dispatch({ type: 'SET_DAEMON_STATUS', status: st });
-          if (st.connected) void syncAllSnapshots();
+          if (st.connected) {
+            void syncAllSnapshots();
+            void syncIdeas();
+          }
         }}
+        onPickBinary={transport.pickLubancodeBinary ? handlePickBinary : undefined}
+        onClearBinary={handleClearBinary}
         onDisconnect={async () => {
           await transport.disconnect();
         }}

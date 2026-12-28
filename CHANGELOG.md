@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
-- **Effort 自动适配与 `/provider test`。**切换模型或 provider 时,当前档位不被新模型支持就映射到最接近的声明档并明报(`effort: xhigh → high(该模型不支持 xhigh)`),不再留给 wire 层静默忽略;新增 `/provider test [名字]` 检测连通性、鉴权与配置模型是否在服务端列表,按 401/404/429/5xx/网络分类给出修复建议。
-- **Provider 添加与选择更顺手。**预设向导检测到预设声明的密钥环境变量已设置时直接采用 env 鉴权,省掉鉴权菜单;`/provider` 面板选中 provider 后紧接着在该端的模型列表里选模型(provider+model 一次定,Esc 保持默认)。
+## [v0.26.284] - 2026-12-28
+
+- **Effort 自动适配、`/provider test` 与向导优化（#417）。**切换模型或 provider 时，当前档位不被新模型支持就映射到最接近的声明档并明报；新增 `/provider test [名字]` 检测连通性、鉴权与配置模型列表并按错误码给出修复建议；预设向导自动检测已设密钥环境变量，选中 provider 后衔接模型选择。
+- **Responses 兼容、会话轨迹与自更新修复（#415/#418/#419/#420）。**为 `gpt-6.2/6.3` 将 instructions 置于 `input[0]` developer 消息；会话标题精炼采纳时打印提示；轨迹持久化 steering 用户消息并在切换时同步 wire 名；自更新解压提升顶层 `lubancode/` 目录确保找到 `manifest.json`。
+- **并发建树、Windows 管道与 Studio 极简改版（#422）。**串行化同仓 worktree 创建，修复 Windows `PeerPipeServer` 停机竞态及同步客户端重载缺失导致的 MSVC 编译失败；LubanCode Studio 默认收起右侧面板改为极简对话布局，修复本机 `lubancode` 自动发现、`assistant.lock` 直连复用与手动路径选择。
 
 ## [v0.26.283] - 2026-12-24
 

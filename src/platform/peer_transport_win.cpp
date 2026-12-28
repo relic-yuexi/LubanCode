@@ -183,6 +183,52 @@ std::string ReadFrame(HANDLE handle, HANDLE stop_event) {
     return payload;
 }
 
+// 客户端同步管道(未带 FILE_FLAG_OVERLAPPED)使用的阻塞收发重载。
+bool WriteAll(HANDLE handle, const char* data, std::size_t size) {
+    std::size_t done = 0;
+    while (done < size) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(size - done, static_cast<std::size_t>(1 << 20)));
+        DWORD written = 0;
+        if (!WriteFile(handle, data + done, chunk, &written, nullptr) || written == 0) {
+            return false;
+        }
+        done += written;
+    }
+    return true;
+}
+
+bool ReadAll(HANDLE handle, char* data, std::size_t size) {
+    std::size_t done = 0;
+    while (done < size) {
+        const DWORD chunk = static_cast<DWORD>((std::min)(size - done, static_cast<std::size_t>(1 << 20)));
+        DWORD read = 0;
+        if (!ReadFile(handle, data + done, chunk, &read, nullptr) || read == 0) {
+            return false;
+        }
+        done += read;
+    }
+    return true;
+}
+
+std::string ReadFrame(HANDLE handle) {
+    char header[4] = {};
+    if (!ReadAll(handle, header, sizeof(header))) {
+        return {};
+    }
+    const std::uint32_t length = (static_cast<unsigned char>(header[0]) << 24) |
+                                 (static_cast<unsigned char>(header[1]) << 16) |
+                                 (static_cast<unsigned char>(header[2]) << 8) |
+                                 static_cast<unsigned char>(header[3]);
+    if (length > kMaxFrameBytes) {
+        return {};
+    }
+    std::string payload(length, '\0');
+    if (length > 0 && !ReadAll(handle, payload.data(), length)) {
+        return {};
+    }
+    return payload;
+}
+
 }  // namespace
 
 struct PeerPipeServer::Impl {

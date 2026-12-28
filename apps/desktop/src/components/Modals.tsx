@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { FolderPlus, Plug, Unplug, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { FolderOpen, FolderPlus, Plug, Unplug, X } from 'lucide-react';
 import type { DaemonStatus } from '../types';
 
 export function AddProjectModal({
@@ -46,7 +46,7 @@ export function AddProjectModal({
             <FolderPlus size={15} />
             <span>添加项目</span>
           </span>
-          <button type="button" className="icon-btn-xs" onClick={onClose}>
+          <button type="button" className="icon-btn-xs" onClick={onClose} aria-label="关闭">
             <X size={14} />
           </button>
         </div>
@@ -91,34 +91,48 @@ export function ConnectionModal({
   open,
   isTauri,
   status,
+  binaryPath,
   onClose,
   onConnectLocal,
   onConnectRemote,
+  onPickBinary,
+  onClearBinary,
   onDisconnect,
 }: {
   open: boolean;
   isTauri: boolean;
   status: DaemonStatus;
+  binaryPath?: string;
   onClose: () => void;
-  onConnectLocal: (profile?: string) => Promise<void>;
+  onConnectLocal: (profile?: string, binaryPath?: string) => Promise<void>;
   onConnectRemote: (opts: { url: string; token?: string; bootstrapUrl?: string }) => Promise<void>;
+  onPickBinary?: () => Promise<string | null>;
+  onClearBinary?: () => void;
   onDisconnect: () => Promise<void>;
 }) {
   const [profile, setProfile] = useState(status.profile || '');
+  const [customBinary, setCustomBinary] = useState(binaryPath || '');
   const [remoteUrl, setRemoteUrl] = useState('');
   const [token, setToken] = useState('');
   const [bootstrapUrl, setBootstrapUrl] = useState('');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (open) {
+      setCustomBinary(binaryPath || '');
+      setErr(null);
+    }
+  }, [binaryPath, open]);
+
   if (!open) return null;
 
-  const runAction = async (fn: () => Promise<void>) => {
+  const runAction = async (fn: () => Promise<void>, closeOnSuccess = true) => {
     setBusy(true);
     setErr(null);
     try {
       await fn();
-      onClose();
+      if (closeOnSuccess) onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
     } finally {
@@ -126,15 +140,33 @@ export function ConnectionModal({
     }
   };
 
+  const handleBrowseBinary = async () => {
+    if (!onPickBinary) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const picked = await onPickBinary();
+      if (picked) {
+        setCustomBinary(picked);
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const shownBinary = status.binaryPath || binaryPath || '';
+
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
       <div className="dialog-modal" onMouseDown={(e) => e.stopPropagation()} role="dialog" aria-label="连接管理">
         <div className="dialog-head">
           <span className="dialog-title">
             <Plug size={15} />
-            <span>守护进程连接</span>
+            <span>连接设置</span>
           </span>
-          <button type="button" className="icon-btn-xs" onClick={onClose}>
+          <button type="button" className="icon-btn-xs" onClick={onClose} aria-label="关闭">
             <X size={14} />
           </button>
         </div>
@@ -148,13 +180,50 @@ export function ConnectionModal({
               </strong>
             </div>
             {status.mode && <div>模式: {status.mode}</div>}
+            {shownBinary && <div className="conn-summary-path">程序: {shownBinary}</div>}
             {status.url && <div>端点: {status.url}</div>}
             {status.pid ? <div>PID: {status.pid}</div> : null}
-            {status.lastError && <div className="text-danger">错误: {status.lastError}</div>}
+            {status.lastError && <div className="text-danger conn-summary-err">错误: {status.lastError}</div>}
           </div>
 
           {isTauri ? (
             <>
+              <div className="dialog-section">
+                <div className="field-label">lubancode 程序路径（可选）</div>
+                <div className="inline-form">
+                  <input
+                    className="input input-sm mono"
+                    placeholder="留空自动搜索 PATH 与常用目录"
+                    value={customBinary}
+                    onChange={(e) => setCustomBinary(e.target.value)}
+                  />
+                  {onPickBinary && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      disabled={busy}
+                      onClick={() => void handleBrowseBinary()}
+                    >
+                      <FolderOpen size={13} />
+                      <span>浏览…</span>
+                    </button>
+                  )}
+                  {(customBinary || binaryPath) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={busy}
+                      onClick={() => {
+                        setCustomBinary('');
+                        onClearBinary?.();
+                      }}
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="dialog-section">
                 <div className="field-label">本地守护进程</div>
                 <div className="inline-form">
@@ -168,7 +237,11 @@ export function ConnectionModal({
                     type="button"
                     className="btn btn-sm btn-primary"
                     disabled={busy}
-                    onClick={() => void runAction(() => onConnectLocal(profile.trim() || undefined))}
+                    onClick={() =>
+                      void runAction(() =>
+                        onConnectLocal(profile.trim() || undefined, customBinary.trim() || undefined),
+                      )
+                    }
                   >
                     连接本地
                   </button>
@@ -176,7 +249,7 @@ export function ConnectionModal({
               </div>
 
               <div className="dialog-section">
-                <div className="field-label">连接远程端点 (WSS / 隧道)</div>
+                <div className="field-label">连接远程端点 (ws:// / 隧道)</div>
                 <input
                   className="input input-sm mono"
                   placeholder="ws://127.0.0.1:PORT/ws?multiplex=1"
@@ -217,7 +290,7 @@ export function ConnectionModal({
           ) : (
             <div className="dialog-section">
               <p className="insp-desc">
-                当前运行在 Web 模式，自动连接同源 `/ws?multiplex=1`。如需直连其他远程守护端点，请使用桌面端 Tauri 应用。
+                当前运行在 Web 模式，自动连接同源 <code className="md-inline-code">/ws?multiplex=1</code>。如需直连本地或远程守护端点，请使用桌面端 Studio 应用。
               </p>
               <button
                 type="button"

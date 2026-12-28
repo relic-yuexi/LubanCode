@@ -438,7 +438,7 @@ export function createInitialStudioState(
   return {
     theme: prefs?.theme === 'light' ? 'light' : 'dark',
     sidebarCollapsed: Boolean(prefs?.sidebarCollapsed),
-    inspectorOpen: prefs?.inspectorOpen ?? true,
+    inspectorOpen: prefs?.inspectorOpen ?? false,
     inspectorTab: prefs?.inspectorTab ?? 'changes',
     splitMode: prefs?.splitMode === 'split' ? 'split' : 'single',
     focusedPaneId: 'primary',

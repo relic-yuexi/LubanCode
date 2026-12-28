@@ -73,10 +73,11 @@ export class TauriIpcTransport implements StudioTransport {
     return this.connectProfile();
   }
 
-  async connectProfile(profile?: string): Promise<DaemonStatus> {
+  async connectProfile(profile?: string, binaryPath?: string): Promise<DaemonStatus> {
     await this.ensureListener();
     const status = await invoke<DaemonStatus>('daemon_connect', {
       profile: profile || undefined,
+      binaryPath: binaryPath || undefined,
     });
     this.cachedStatus = status;
     this.emit({ kind: 'daemon_status', status });
@@ -120,6 +121,10 @@ export class TauriIpcTransport implements StudioTransport {
 
   async pickProjectFolder(): Promise<string | null> {
     return invoke<string | null>('pick_project_folder');
+  }
+
+  async pickLubancodeBinary(): Promise<string | null> {
+    return invoke<string | null>('pick_lubancode_binary');
   }
 
   async openInExternal(target: ExternalTarget, path: string): Promise<void> {

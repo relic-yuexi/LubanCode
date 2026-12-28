@@ -58,6 +58,7 @@ describe('split-pane routing and URL target init', () => {
       threadId: 'th-99',
     });
     expect(state.selectedWorkspaceKey).toBe('ws-1');
+    expect(createInitialStudioState().inspectorOpen).toBe(false);
   });
 
   it('routes selected threads into the focused pane in split mode', () => {

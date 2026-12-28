@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,9 +27,14 @@ pub const SESSION_COOKIE_NAME: &str = "lubancode_assistant_session";
 
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+const ATTACH_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
+const SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(2);
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_STDERR_TAIL_LINES: usize = 12;
+const SHELL_PATH_START: &str = "__LUBAN_PATH_START__";
+const SHELL_PATH_END: &str = "__LUBAN_PATH_END__";
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +45,7 @@ pub struct DaemonStatus {
     pub port: Option<u16>,
     pub profile: Option<String>,
     pub pid: Option<u32>,
+    pub binary_path: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -51,6 +58,7 @@ impl Default for DaemonStatus {
             port: None,
             profile: None,
             pid: None,
+            binary_path: None,
             last_error: None,
         }
     }
@@ -355,39 +363,443 @@ async fn exchange_bootstrap_cookie(host: &str, port: u16, token: &str) -> Result
         .ok_or_else(|| format!("/auth/exchange succeeded (HTTP {status}) without {SESSION_COOKIE_NAME} cookie"))
 }
 
-fn find_lubancode_binary() -> Result<PathBuf, String> {
-    if let Some(env_bin) = std::env::var_os("LUBANCODE_BINARY") {
-        if !env_bin.is_empty() {
-            let candidate = PathBuf::from(env_bin);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            return Err(format!(
-                "LUBANCODE_BINARY points to a missing file: {}",
-                candidate.display()
-            ));
+/// Validate that a daemon profile name is a single safe path segment.
+pub fn is_valid_profile_name(profile: &str) -> bool {
+    !profile.is_empty()
+        && profile != "."
+        && profile != ".."
+        && !profile
+            .bytes()
+            .any(|b| b == 0 || b < 0x20 || b == b'/' || b == b'\\')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssistantLockRecord {
+    pub pid: u32,
+    pub boot_id: String,
+    pub port: u16,
+    pub control_secret: String,
+}
+
+/// Parse `<state_root>/assistant/<profile>/assistant.lock` emitted by `lubancode assistant`.
+pub fn parse_assistant_lock_record(text: &str) -> Option<AssistantLockRecord> {
+    let value = serde_json::from_str::<Value>(text).ok()?;
+    let obj = value.as_object()?;
+    let boot_id = obj.get("bootId")?.as_str()?.trim().to_string();
+    let control_secret = obj.get("controlSecret")?.as_str()?.trim().to_string();
+    let port_raw = obj.get("port")?.as_i64()?;
+    let port = u16::try_from(port_raw).ok()?;
+    if port == 0 || boot_id.is_empty() || control_secret.is_empty() {
+        return None;
+    }
+    let pid = obj
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    Some(AssistantLockRecord {
+        pid,
+        boot_id,
+        port,
+        control_secret,
+    })
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        non_empty_env_path("USERPROFILE").or_else(|| non_empty_env_path("HOME"))
+    }
+    #[cfg(not(windows))]
+    {
+        non_empty_env_path("HOME")
+    }
+}
+
+fn resolve_state_root() -> Option<PathBuf> {
+    if let Some(app_root) = non_empty_env_path("LUBANCODE_HOME") {
+        if let Some(data_root) = non_empty_env_path("LUBANCODE_DATA_HOME") {
+            return Some(data_root);
+        }
+        return Some(app_root.join("data"));
+    }
+    if std::env::var_os("LUBANCODE_DATA_HOME").is_some() {
+        return None;
+    }
+    resolve_home_dir().map(|home| home.join(".lubancode"))
+}
+
+async fn http_loopback_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<(u16, String), String> {
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = timeout(ATTACH_HTTP_TIMEOUT, TcpStream::connect(addr.as_str()))
+        .await
+        .map_err(|_| format!("timed out connecting to {addr}"))?
+        .map_err(|e| format!("failed to connect to {addr}: {e}"))?;
+
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
+    );
+    if !body.is_empty() {
+        request.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+
+    timeout(ATTACH_HTTP_TIMEOUT, stream.write_all(request.as_bytes()))
+        .await
+        .map_err(|_| format!("timed out sending {method} {path}"))?
+        .map_err(|e| format!("failed to send {method} {path}: {e}"))?;
+
+    let mut response = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        let n = timeout(ATTACH_HTTP_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| format!("timed out reading {method} {path} response"))?
+            .map_err(|e| format!("failed to read {method} {path} response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        response.extend_from_slice(&chunk[..n]);
+        if response.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("{method} {path} response exceeded size limit"));
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bin_name = if cfg!(windows) {
-                "lubancode.exe"
-            } else {
-                "lubancode"
-            };
-            let sibling = dir.join(bin_name);
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
+    let text = String::from_utf8_lossy(&response);
+    let status = parse_http_status_code(&text)
+        .ok_or_else(|| format!("invalid HTTP response from {method} {path}"))?;
+    let resp_body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, resp_body))
+}
+
+async fn try_attach_existing_daemon(profile: &str) -> Option<(String, Option<u32>)> {
+    let lock_path = resolve_state_root()?
+        .join("assistant")
+        .join(profile)
+        .join("assistant.lock");
+    let text = std::fs::read_to_string(lock_path).ok()?;
+    let lock = parse_assistant_lock_record(&text)?;
+
+    let (health_status, health_body) =
+        http_loopback_request(lock.port, "GET", "/healthz", "")
+            .await
+            .ok()?;
+    if health_status != 200 {
+        return None;
+    }
+    let health_json = serde_json::from_str::<Value>(&health_body).ok()?;
+    let live_boot_id = health_json.get("bootId")?.as_str()?;
+    if live_boot_id != lock.boot_id {
+        return None;
+    }
+
+    let (open_status, open_body) =
+        http_loopback_request(lock.port, "POST", "/control/open", &lock.control_secret)
+            .await
+            .ok()?;
+    if open_status != 200 {
+        return None;
+    }
+    let open_json = serde_json::from_str::<Value>(&open_body).ok()?;
+    let raw_url = open_json.get("url")?.as_str()?;
+    let url = extract_loopback_bootstrap_url(raw_url.trim())?;
+    let pid = (lock.pid > 0).then_some(lock.pid);
+    Some((url, pid))
+}
+
+/// Extract text strictly between `start` and `end` markers.
+pub fn extract_marker_value(output: &str, start: &str, end: &str) -> Option<String> {
+    let after_start = output.split_once(start)?.1;
+    let value = after_start.split_once(end)?.0;
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+#[cfg(unix)]
+async fn probe_login_shell_path() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(shell) = non_empty_env_path("SHELL") {
+        if shell.is_file() {
+            candidates.push(shell);
+        }
+    }
+    for fallback in ["/bin/zsh", "/bin/bash"] {
+        let path = PathBuf::from(fallback);
+        if path.is_file() && !candidates.contains(&path) {
+            candidates.push(path);
         }
     }
 
-    Ok(PathBuf::from(if cfg!(windows) {
+    let probe_cmd = format!(
+        "printf '{SHELL_PATH_START}%s{SHELL_PATH_END}' \"$PATH\""
+    );
+    for shell in candidates {
+        let mut cmd = Command::new(&shell);
+        cmd.args(["-lc", &probe_cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Ok(Ok(output)) = timeout(SHELL_PATH_TIMEOUT, cmd.output()).await {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(path) =
+                    extract_marker_value(&stdout, SHELL_PATH_START, SHELL_PATH_END)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+async fn probe_login_shell_path() -> Option<String> {
+    None
+}
+
+/// Standard install directories checked when GUI-launched process PATH is minimal.
+pub fn standard_binary_dirs(
+    home: Option<&Path>,
+    local_app_data: Option<&Path>,
+    program_files: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    {
+        if let Some(lad) = local_app_data {
+            dirs.push(lad.join("Programs").join("lubancode"));
+        }
+        if let Some(h) = home {
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".lubancode").join("bin"));
+        }
+        if let Some(pf) = program_files {
+            dirs.push(pf.join("lubancode"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (local_app_data, program_files);
+        if let Some(h) = home {
+            dirs.push(h.join(".local").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(h) = home {
+            dirs.push(h.join(".lubancode").join("bin"));
+            dirs.push(h.join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+        }
+        dirs.push(PathBuf::from("/opt/lubancode/bin"));
+    }
+    dirs
+}
+
+/// Deduplicate non-empty directory paths while preserving first-seen order.
+pub fn merge_search_paths(groups: &[Vec<PathBuf>]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for group in groups {
+        for dir in group {
+            if !dir.as_os_str().is_empty() && !out.contains(dir) {
+                out.push(dir.clone());
+            }
+        }
+    }
+    out
+}
+
+fn lubancode_binary_name() -> &'static str {
+    if cfg!(windows) {
         "lubancode.exe"
     } else {
         "lubancode"
-    }))
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolve the `lubancode` executable in priority order:
+/// custom UI path -> `LUBANCODE_BINARY` -> app bundle sibling/Resources -> `search_dirs`.
+pub fn resolve_lubancode_binary_with(
+    custom_binary: Option<&str>,
+    env_binary: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if let Some(raw) = custom_binary.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!("指定的 lubancode 路径不存在或不可执行: {}", candidate.display()));
+    }
+
+    if let Some(env_bin) = env_binary.filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(env_bin);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "LUBANCODE_BINARY 指向的文件不存在或不可执行: {}",
+            candidate.display()
+        ));
+    }
+
+    let bin_name = lubancode_binary_name();
+    if let Some(exe_dir) = current_exe.and_then(Path::parent) {
+        let sibling = exe_dir.join(bin_name);
+        if is_executable_file(&sibling) {
+            return Ok(sibling);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let resources_bin = exe_dir.join("..").join("Resources").join(bin_name);
+            if is_executable_file(&resources_bin) {
+                return Ok(resources_bin);
+            }
+        }
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join(bin_name);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    let preview: Vec<String> = search_dirs
+        .iter()
+        .take(6)
+        .map(|d| d.display().to_string())
+        .collect();
+    let searched = if preview.is_empty() {
+        "PATH".to_string()
+    } else {
+        preview.join("、")
+    };
+    Err(format!(
+        "未找到可执行的 lubancode CLI（已搜索: {searched}）。请先安装 lubancode CLI，或在“连接设置”中手动选择 lubancode 可执行文件。"
+    ))
+}
+
+fn split_path_var(raw: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(raw).collect()
+}
+
+pub fn build_enriched_path(extra_first: Option<&Path>, shell_path: Option<&str>) -> Option<OsString> {
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+    if let Some(dir) = extra_first {
+        groups.push(vec![dir.to_path_buf()]);
+    }
+    if let Some(raw) = shell_path.filter(|s| !s.is_empty()) {
+        groups.push(split_path_var(OsStr::new(raw)));
+    }
+    let home = resolve_home_dir();
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let program_files = non_empty_env_path("ProgramFiles");
+    groups.push(standard_binary_dirs(
+        home.as_deref(),
+        local_app_data.as_deref(),
+        program_files.as_deref(),
+    ));
+    if let Some(current_path) = std::env::var_os("PATH") {
+        groups.push(split_path_var(&current_path));
+    }
+    let merged = merge_search_paths(&groups);
+    std::env::join_paths(merged).ok()
+}
+
+/// Build an enriched PATH synchronously for launching external editors/terminals from GUI apps.
+pub fn build_sync_enriched_path() -> Option<OsString> {
+    let mut extras: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        extras.push(PathBuf::from(
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin",
+        ));
+        extras.push(PathBuf::from(
+            "/Applications/Cursor.app/Contents/Resources/app/bin",
+        ));
+        extras.push(PathBuf::from("/opt/homebrew/bin"));
+        extras.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = resolve_home_dir() {
+        extras.push(home.join(".local").join("bin"));
+    }
+    let mut groups = vec![extras];
+    let home = resolve_home_dir();
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let program_files = non_empty_env_path("ProgramFiles");
+    groups.push(standard_binary_dirs(
+        home.as_deref(),
+        local_app_data.as_deref(),
+        program_files.as_deref(),
+    ));
+    if let Some(current_path) = std::env::var_os("PATH") {
+        groups.push(split_path_var(&current_path));
+    }
+    let merged = merge_search_paths(&groups);
+    std::env::join_paths(merged).ok()
+}
+
+fn find_lubancode_binary(custom_binary: Option<&str>, shell_path: Option<&str>) -> Result<PathBuf, String> {
+    let env_bin = std::env::var_os("LUBANCODE_BINARY");
+    let current_exe = std::env::current_exe().ok();
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
+    if let Some(raw) = shell_path.filter(|s| !s.is_empty()) {
+        groups.push(split_path_var(OsStr::new(raw)));
+    }
+    if let Some(current_path) = std::env::var_os("PATH") {
+        groups.push(split_path_var(&current_path));
+    }
+    let home = resolve_home_dir();
+    let local_app_data = non_empty_env_path("LOCALAPPDATA");
+    let program_files = non_empty_env_path("ProgramFiles");
+    groups.push(standard_binary_dirs(
+        home.as_deref(),
+        local_app_data.as_deref(),
+        program_files.as_deref(),
+    ));
+    let search_dirs = merge_search_paths(&groups);
+    resolve_lubancode_binary_with(
+        custom_binary,
+        env_bin.as_deref(),
+        current_exe.as_deref(),
+        &search_dirs,
+    )
 }
 
 fn format_rpc_error(value: &Value) -> String {
@@ -535,24 +947,62 @@ impl DaemonManager {
         self: &Arc<Self>,
         app: &AppHandle,
         profile: Option<String>,
+        binary_path: Option<String>,
     ) -> Result<DaemonStatus, String> {
         let profile = profile
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "default".to_string());
-        if profile.bytes().any(|b| b == 0 || b < 0x20) {
-            return Err("invalid profile name".to_string());
+        if !is_valid_profile_name(&profile) {
+            let msg = format!("非法的 profile 名称: {profile}");
+            self.set_last_error(app, msg.clone()).await;
+            return Err(msg);
         }
+
+        let custom_binary = binary_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let _ = self.disconnect(app).await;
 
-        let binary = match find_lubancode_binary() {
+        // Fast path: attach to an already-running local daemon matching this profile.
+        if custom_binary.is_none() {
+            if let Some((bootstrap_url, attached_pid)) = try_attach_existing_daemon(&profile).await
+            {
+                if let Ok((host, port, token)) = parse_host_port_and_fragment(&bootstrap_url) {
+                    if let Ok(cookie) = exchange_bootstrap_cookie(&host, port, &token).await {
+                        let ws_url =
+                            format!("ws://{}/ws?multiplex=1", format_host_header(&host, port));
+                        if let Ok(status) = self
+                            .establish_ws(
+                                app,
+                                "local".to_string(),
+                                ws_url,
+                                Some(port),
+                                Some(profile.clone()),
+                                attached_pid,
+                                None,
+                                Some(cookie),
+                                None,
+                            )
+                            .await
+                        {
+                            return Ok(status);
+                        }
+                    }
+                }
+            }
+        }
+
+        let shell_path = probe_login_shell_path().await;
+        let binary = match find_lubancode_binary(custom_binary.as_deref(), shell_path.as_deref()) {
             Ok(b) => b,
             Err(err) => {
                 self.set_last_error(app, err.clone()).await;
                 return Err(err);
             }
         };
+        let binary_path_str = binary.to_string_lossy().into_owned();
 
         let mut cmd = Command::new(&binary);
         cmd.args(["assistant", "--no-open", "--profile", &profile])
@@ -560,8 +1010,16 @@ impl DaemonManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
+        if let Some(enriched_path) = build_enriched_path(binary.parent(), shell_path.as_deref()) {
+            cmd.env("PATH", enriched_path);
+        }
         if std::env::var_os("LUBANCODE_ASSISTANT_CONTROL_LISTEN").is_none() {
             cmd.env("LUBANCODE_ASSISTANT_CONTROL_LISTEN", "127.0.0.1:0");
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let mut child = match cmd.spawn() {
@@ -587,9 +1045,17 @@ impl DaemonManager {
         let mut bootstrap_url: Option<String> = None;
         let mut attached_pid: Option<u32> = None;
         let mut expecting_url_line = false;
+        let mut stderr_tail: Vec<String> = Vec::with_capacity(MAX_STDERR_TAIL_LINES);
 
         let read_result = timeout(BOOTSTRAP_TIMEOUT, async {
             while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    if stderr_tail.len() >= MAX_STDERR_TAIL_LINES {
+                        stderr_tail.remove(0);
+                    }
+                    stderr_tail.push(trimmed.to_string());
+                }
                 if attached_pid.is_none() {
                     if let Some(pid) = parse_attach_pid(&line) {
                         attached_pid = Some(pid);
@@ -600,7 +1066,7 @@ impl DaemonManager {
                     break;
                 }
                 if expecting_url_line {
-                    if let Some(url) = extract_loopback_bootstrap_url(line.trim()) {
+                    if let Some(url) = extract_loopback_bootstrap_url(trimmed) {
                         bootstrap_url = Some(url);
                         break;
                     }
@@ -630,7 +1096,14 @@ impl DaemonManager {
         }
 
         let Some(bootstrap_url) = bootstrap_url else {
-            let msg = "lubancode assistant exited before printing a bootstrap URL".to_string();
+            let msg = if stderr_tail.is_empty() {
+                "lubancode assistant exited before printing a bootstrap URL".to_string()
+            } else {
+                format!(
+                    "lubancode assistant exited before printing a bootstrap URL:\n{}",
+                    stderr_tail.join("\n")
+                )
+            };
             self.set_last_error(app, msg.clone()).await;
             return Err(msg);
         };
@@ -660,6 +1133,7 @@ impl DaemonManager {
             Some(port),
             Some(profile),
             pid,
+            Some(binary_path_str),
             Some(cookie),
             None,
         )
@@ -732,6 +1206,7 @@ impl DaemonManager {
             port,
             None,
             None,
+            None,
             cookie,
             auth_token,
         )
@@ -747,6 +1222,7 @@ impl DaemonManager {
         port: Option<u16>,
         profile: Option<String>,
         pid: Option<u32>,
+        binary_path: Option<String>,
         session_cookie: Option<String>,
         auth_token: Option<String>,
     ) -> Result<DaemonStatus, String> {
@@ -909,6 +1385,7 @@ impl DaemonManager {
                 port,
                 profile,
                 pid,
+                binary_path,
                 last_error: None,
             };
         }
@@ -1108,5 +1585,183 @@ mod tests {
         );
         assert!(normalize_ws_url("wss://example.com/ws").is_err());
         assert!(normalize_ws_url("http://example.com").is_err());
+    }
+
+    #[test]
+    fn validates_profile_names_against_path_traversal() {
+        assert!(is_valid_profile_name("default"));
+        assert!(is_valid_profile_name("work-2026.a_b"));
+        assert!(!is_valid_profile_name(""));
+        assert!(!is_valid_profile_name("."));
+        assert!(!is_valid_profile_name(".."));
+        assert!(!is_valid_profile_name("../evil"));
+        assert!(!is_valid_profile_name("a/b"));
+        assert!(!is_valid_profile_name("a\\b"));
+        assert!(!is_valid_profile_name("bad\0name"));
+        assert!(!is_valid_profile_name("bad\nname"));
+    }
+
+    #[test]
+    fn extracts_shell_path_between_markers() {
+        let noisy = format!(
+            "welcome banner\n{SHELL_PATH_START}/opt/homebrew/bin:/usr/bin{SHELL_PATH_END}\ntrailing"
+        );
+        assert_eq!(
+            extract_marker_value(&noisy, SHELL_PATH_START, SHELL_PATH_END).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
+        assert!(extract_marker_value(
+            &format!("{SHELL_PATH_START}{SHELL_PATH_END}"),
+            SHELL_PATH_START,
+            SHELL_PATH_END
+        )
+        .is_none());
+        assert!(extract_marker_value("no markers here", SHELL_PATH_START, SHELL_PATH_END).is_none());
+    }
+
+    #[test]
+    fn merges_and_deduplicates_search_paths() {
+        let groups = vec![
+            vec![PathBuf::from("/a"), PathBuf::from(""), PathBuf::from("/b")],
+            vec![PathBuf::from("/b"), PathBuf::from("/c"), PathBuf::from("/a")],
+            vec![PathBuf::from("/d")],
+        ];
+        assert_eq!(
+            merge_search_paths(&groups),
+            vec![
+                PathBuf::from("/a"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+                PathBuf::from("/d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_assistant_lock_record() {
+        let valid = r#"{"schema":1,"pid":4321,"bootId":"boot-xyz","port":51234,"controlSecret":"sec-abc"}"#;
+        assert_eq!(
+            parse_assistant_lock_record(valid),
+            Some(AssistantLockRecord {
+                pid: 4321,
+                boot_id: "boot-xyz".to_string(),
+                port: 51234,
+                control_secret: "sec-abc".to_string(),
+            })
+        );
+        assert!(parse_assistant_lock_record(r#"{"pid":1,"bootId":"","port":51234,"controlSecret":"s"}"#).is_none());
+        assert!(parse_assistant_lock_record(r#"{"pid":1,"bootId":"b","port":0,"controlSecret":"s"}"#).is_none());
+        assert!(parse_assistant_lock_record(r#"{"pid":1,"bootId":"b","port":51234,"controlSecret":""}"#).is_none());
+        assert!(parse_assistant_lock_record("not-json").is_none());
+    }
+
+    #[test]
+    fn resolves_lubancode_binary_priority_and_errors() {
+        fn make_exec(path: &Path) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(path).unwrap().permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(path, perms).unwrap();
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "lubancode-studio-bin-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin_name = lubancode_binary_name();
+        let custom_bin = base.join("custom").join(bin_name);
+        let env_bin = base.join("env").join(bin_name);
+        let exe_dir = base.join("app");
+        let fake_exe = exe_dir.join("lubancode-studio");
+        let sibling_bin = exe_dir.join(bin_name);
+        let search_dir = base.join("search");
+        let search_bin = search_dir.join(bin_name);
+        let missing_dir = base.join("missing");
+
+        make_exec(&custom_bin);
+        make_exec(&env_bin);
+        make_exec(&sibling_bin);
+        make_exec(&search_bin);
+
+        // 1. Custom UI path wins
+        assert_eq!(
+            resolve_lubancode_binary_with(
+                Some(custom_bin.to_str().unwrap()),
+                Some(env_bin.as_os_str()),
+                Some(&fake_exe),
+                std::slice::from_ref(&search_dir),
+            )
+            .unwrap(),
+            custom_bin
+        );
+
+        // 2. LUBANCODE_BINARY wins over sibling/search
+        assert_eq!(
+            resolve_lubancode_binary_with(
+                None,
+                Some(env_bin.as_os_str()),
+                Some(&fake_exe),
+                std::slice::from_ref(&search_dir),
+            )
+            .unwrap(),
+            env_bin
+        );
+
+        // 3. Sibling wins over search dirs
+        assert_eq!(
+            resolve_lubancode_binary_with(
+                None,
+                None,
+                Some(&fake_exe),
+                std::slice::from_ref(&search_dir),
+            )
+            .unwrap(),
+            sibling_bin
+        );
+
+        // 4. Search dirs fallback
+        let other_exe = base.join("other-app").join("lubancode-studio");
+        assert_eq!(
+            resolve_lubancode_binary_with(
+                None,
+                None,
+                Some(&other_exe),
+                std::slice::from_ref(&search_dir),
+            )
+            .unwrap(),
+            search_bin
+        );
+
+        // 5. Missing binary gives clear Chinese error with searched path
+        let err = resolve_lubancode_binary_with(
+            None,
+            None,
+            Some(&other_exe),
+            std::slice::from_ref(&missing_dir),
+        )
+        .unwrap_err();
+        assert!(err.contains("未找到可执行的 lubancode CLI"));
+        assert!(err.contains(&missing_dir.display().to_string()));
+
+        // 6. Invalid explicit custom path fails explicitly instead of falling through
+        let custom_err = resolve_lubancode_binary_with(
+            Some(missing_dir.join(bin_name).to_str().unwrap()),
+            None,
+            Some(&fake_exe),
+            std::slice::from_ref(&search_dir),
+        )
+        .unwrap_err();
+        assert!(custom_err.contains("指定的 lubancode 路径不存在或不可执行"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

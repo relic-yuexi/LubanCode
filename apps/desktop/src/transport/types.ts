@@ -16,9 +16,10 @@ export interface StudioTransport {
   rpc<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T>;
   respondReverse(id: number, result: Record<string, unknown>): Promise<void>;
   onEvent(listener: TransportEventListener): () => void;
-  connectProfile?(profile?: string): Promise<DaemonStatus>;
+  connectProfile?(profile?: string, binaryPath?: string): Promise<DaemonStatus>;
   connectRemote?(opts: RemoteConnectOptions): Promise<DaemonStatus>;
   pickProjectFolder?(): Promise<string | null>;
+  pickLubancodeBinary?(): Promise<string | null>;
   openInExternal?(target: ExternalTarget, path: string): Promise<void>;
   openSecondaryWindow?(opts: { workspaceKey?: string; threadId?: string; title?: string }): Promise<void>;
 }
