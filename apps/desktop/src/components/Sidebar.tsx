@@ -1,8 +1,10 @@
 import {
   ChevronDown,
   ChevronRight,
+  Code2,
   Cpu,
   FolderPlus,
+  Heart,
   Inbox,
   Loader2,
   Moon,
@@ -46,6 +48,7 @@ interface SidebarProps {
   daemonStatus: DaemonStatus;
   connecting?: boolean;
   transportKind: 'tauri' | 'web';
+  companionUnread?: boolean;
   inbox: UnifiedApprovalItem[];
   groups: WorkspaceGroup[];
   ungroupedThreads: WorkspaceGroup['threads'];
@@ -55,6 +58,7 @@ interface SidebarProps {
   focusedThreadId?: string;
   focusedRemoteKey?: string;
   selectedWorkspaceKey?: string;
+  onSwitchToCompanion?: () => void;
   onToggleCollapse: () => void;
   onToggleTheme: () => void;
   onOpenSwitcher: () => void;
@@ -145,6 +149,27 @@ export function Sidebar(props: SidebarProps) {
 
       <div className="sidebar-scroll">
         <div className="sidebar-primary-nav">
+          {props.onSwitchToCompanion && (
+            <div className="mode-switch mode-switch-full" role="group" aria-label="工作模式切换">
+              <button
+                type="button"
+                className="mode-switch-btn active"
+                aria-current="page"
+              >
+                <Code2 size={13} />
+                <span>开发</span>
+              </button>
+              <button
+                type="button"
+                className="mode-switch-btn"
+                onClick={props.onSwitchToCompanion}
+              >
+                <Heart size={13} />
+                <span>伴侣</span>
+                {props.companionUnread && <span className="mode-unread-dot" aria-label="有新问候" />}
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="sidebar-new-chat-btn"

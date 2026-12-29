@@ -45,6 +45,7 @@
 #include "app/assistant_remote_facade.hpp"
 #include "app/assistant_tasks.hpp"
 #include "app/assistant_proactive.hpp"
+#include "app/assistant_companion.hpp"
 #include "app/assistant_workspaces.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
@@ -810,6 +811,13 @@ nlohmann::json BuildConfigStatus(const AssistantConfigState::FullSnapshot& snap)
         });
     }
 
+    nlohmann::json available_providers = nlohmann::json::array();
+    for (const auto& entry : config.providers) {
+        available_providers.push_back(nlohmann::json{{"name", entry.name},
+                                                     {"model", entry.model},
+                                                     {"wire", config::ProviderWireName(entry.wire)}});
+    }
+
     return nlohmann::json{
         {"configured", configured},
         {"provider", config.active_provider},
@@ -820,6 +828,7 @@ nlohmann::json BuildConfigStatus(const AssistantConfigState::FullSnapshot& snap)
         {"apiKeySource", key_source},
         {"userAgent", config::ResolveUserAgentValue(config.user_agent)},
         {"userAgentPresets", std::move(presets)},
+        {"availableProviders", std::move(available_providers)},
         {"reasoningEffort", config.think},
         {"approvalMode", ApprovalModeMachineName(snap.approval_mode)},
         {"contextWindowTokens", context_window_tokens},
@@ -1250,6 +1259,9 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodThreadActive);
     capabilities["methods"].push_back(kMethodThreadPolicySet);
     capabilities["methods"].push_back(kMethodPermissionRespond);
+    for (const char* method : AssistantCompanionMethodNames()) {
+        capabilities["methods"].push_back(method);
+    }
     return result;
 }
 
@@ -1526,6 +1538,8 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // W0 断线合同:Detached——关标签/刷新/断 WS 只撤订阅,不取消已受理
     // 工作;停止任务是 turn/interrupt,停止助理是 shutdown。
     server_options.work_lifetime = app_server::ServerOptions::WorkLifetime::Detached;
+    // assembly_factory、before_turn_hook 与 after_turn_hook 在 §7f
+    // (companion_face 构造后)统一装配,以便按 cwd 隔离伴侣专属工作区。
     server_options.live_turn_policy =
         [config_state](const std::string& model_override,
                        const std::optional<std::string>& effort_override) {
@@ -1553,61 +1567,6 @@ int RunAssistantMode(const AssistantCliArgs& args) {
                 }
             }
             return policy;
-        };
-    // 活配置装配:shared RebuildableBackend 保证会话中途切 provider 立即生效;
-    // 工具表包含 cwd 绑定的核心工具 + web_fetch + todo_write + ask_user + agent(子代理)。
-    server_options.assembly_factory =
-        [config_state, chat_backend, subagent_pool](const std::string& cwd_utf8) {
-            const auto full_snap = config_state->SnapshotFull();
-            auto snapshot = std::make_shared<config::Config>(full_snap.config_result.config);
-            app_server::SessionAssemblyRequest request;
-            request.cwd_utf8 = cwd_utf8;
-            request.config = snapshot.get();
-            request.backend_factory = [chat_backend]() {
-                return std::make_unique<SharedBackendProxy>(chat_backend);
-            };
-            request.registry_factory = [cwd_utf8, chat_backend, subagent_pool, snapshot,
-                                        full_snap]() {
-                auto main_reg = BuildSessionCwdToolRegistry(cwd_utf8);
-                if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
-                    main_reg->Register(std::move(wf));
-                }
-                auto todo_state = std::make_shared<tools::TodoListState>();
-                main_reg->Register(std::make_unique<tools::TodoWriteTool>(todo_state));
-                main_reg->Register(std::make_unique<tools::AskUserTool>(tools::AskUserHandler{}));
-
-                auto sub_reg_owned = BuildSessionCwdToolRegistry(cwd_utf8);
-                if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
-                    sub_reg_owned->Register(std::move(wf));
-                }
-                sub_reg_owned->Register(std::make_unique<tools::TodoWriteTool>(
-                    std::make_shared<tools::TodoListState>()));
-                tools::ToolRegistry* sub_reg_ptr = subagent_pool->Adopt(std::move(sub_reg_owned));
-
-                // Explore subagents use sub_reg_ptr with AgentTool's built-in ExploreAllows
-                // read-only tool_filter, preserving SessionCwdTool cwd resolution for read_file & search.
-                const int sub_steps =
-                    snapshot->subagent.max_steps_per_turn.value_or(
-                        app_server::ResolveMaxStepsPerTurn(full_snap.config_result));
-                auto agent_tool = std::make_unique<tools::AgentTool>(
-                    *chat_backend, *sub_reg_ptr, cwd_utf8, snapshot->model, sub_steps,
-                    std::string());
-                agent_tool->SetContextWindowTokens(snapshot->context_window_tokens);
-                agent_tool->SetDispatchGovernance(
-                    snapshot->subagent.max_active.value_or(config::kDefaultSubagentMaxActive),
-                    snapshot->subagent.max_depth.value_or(config::kDefaultSubagentMaxDepth),
-                    snapshot->subagent.max_children_per_task.value_or(0),
-                    snapshot->subagent.max_tree_nodes.value_or(0));
-                sub_reg_ptr->Register(std::make_unique<tools::AgentDispatchTool>(*agent_tool));
-                main_reg->Register(std::move(agent_tool));
-                return main_reg;
-            };
-            request.system_prompt =
-                agent::DefaultPersona() +
-                "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
-            request.max_steps_per_turn =
-                app_server::ResolveMaxStepsPerTurn(full_snap.config_result);
-            return app_server::AssembleSession(std::move(request));
         };
     const AssistantIdentity identity{boot_id, profile, web_server.actual_port(),
                                      platform::CurrentDirUtf8(), started_at_ms};
@@ -1774,9 +1733,98 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     };
     auto proactive_face = std::make_shared<AssistantProactiveFace>(std::move(proactive_options));
 
+    // ---- 7f. Digital-life companion face (isolated workspace, empty tools) ----
+    AssistantCompanionFace::Options companion_options;
+    companion_options.state_root = tools::Utf8ToPath(*state_root);
+    companion_options.workspaces_dir = tools::Utf8ToPath(*state_root) / "workspaces";
+    companion_options.companion_id = "default";
+    companion_options.config_provider = [config_state]() { return config_state->Snapshot(); };
+    companion_options.event_sink = [event_hub](const std::string& method,
+                                               const nlohmann::json& params) {
+        event_hub->Push(method, params);
+    };
+    auto companion_face = std::make_shared<AssistantCompanionFace>(std::move(companion_options));
+
+    // 活配置装配:shared RebuildableBackend 保证会话中途切 provider 立即生效;
+    // 伴侣工作区使用空工具表与专属人设,其余开发会话包含 cwd 绑定的核心工具 +
+    // web_fetch + todo_write + ask_user + agent(子代理)。
+    server_options.assembly_factory =
+        [config_state, chat_backend, subagent_pool, companion_face](const std::string& cwd_utf8) {
+            const auto full_snap = config_state->SnapshotFull();
+            auto snapshot = std::make_shared<config::Config>(full_snap.config_result.config);
+            app_server::SessionAssemblyRequest request;
+            request.cwd_utf8 = cwd_utf8;
+            request.config = snapshot.get();
+            request.backend_factory = [chat_backend]() {
+                return std::make_unique<SharedBackendProxy>(chat_backend);
+            };
+            if (companion_face->IsCompanionWorkspace(cwd_utf8)) {
+                request.registry_factory = []() { return std::make_unique<tools::ToolRegistry>(); };
+                request.system_prompt = companion_face->BuildBaseSystemPrompt();
+                request.max_steps_per_turn = 4;
+            } else {
+                request.registry_factory = [cwd_utf8, chat_backend, subagent_pool, snapshot,
+                                            full_snap]() {
+                    auto main_reg = BuildSessionCwdToolRegistry(cwd_utf8);
+                    if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
+                        main_reg->Register(std::move(wf));
+                    }
+                    auto todo_state = std::make_shared<tools::TodoListState>();
+                    main_reg->Register(std::make_unique<tools::TodoWriteTool>(todo_state));
+                    main_reg->Register(
+                        std::make_unique<tools::AskUserTool>(tools::AskUserHandler{}));
+
+                    auto sub_reg_owned = BuildSessionCwdToolRegistry(cwd_utf8);
+                    if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
+                        sub_reg_owned->Register(std::move(wf));
+                    }
+                    sub_reg_owned->Register(std::make_unique<tools::TodoWriteTool>(
+                        std::make_shared<tools::TodoListState>()));
+                    tools::ToolRegistry* sub_reg_ptr =
+                        subagent_pool->Adopt(std::move(sub_reg_owned));
+
+                    // Explore subagents use sub_reg_ptr with AgentTool's built-in ExploreAllows
+                    // read-only tool_filter, preserving SessionCwdTool cwd resolution for read_file & search.
+                    const int sub_steps =
+                        snapshot->subagent.max_steps_per_turn.value_or(
+                            app_server::ResolveMaxStepsPerTurn(full_snap.config_result));
+                    auto agent_tool = std::make_unique<tools::AgentTool>(
+                        *chat_backend, *sub_reg_ptr, cwd_utf8, snapshot->model, sub_steps,
+                        std::string());
+                    agent_tool->SetContextWindowTokens(snapshot->context_window_tokens);
+                    agent_tool->SetDispatchGovernance(
+                        snapshot->subagent.max_active.value_or(config::kDefaultSubagentMaxActive),
+                        snapshot->subagent.max_depth.value_or(config::kDefaultSubagentMaxDepth),
+                        snapshot->subagent.max_children_per_task.value_or(0),
+                        snapshot->subagent.max_tree_nodes.value_or(0));
+                    sub_reg_ptr->Register(std::make_unique<tools::AgentDispatchTool>(*agent_tool));
+                    main_reg->Register(std::move(agent_tool));
+                    return main_reg;
+                };
+                request.system_prompt =
+                    agent::DefaultPersona() +
+                    "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
+                request.max_steps_per_turn =
+                    app_server::ResolveMaxStepsPerTurn(full_snap.config_result);
+            }
+            return app_server::AssembleSession(std::move(request));
+        };
+    server_options.before_turn_hook =
+        [companion_face](const std::string& thread_id, const std::string& cwd_utf8,
+                         const std::string& user_text, agent::Agent& agent) {
+            companion_face->OnBeforeTurn(thread_id, cwd_utf8, user_text, agent);
+        };
+    server_options.after_turn_hook =
+        [companion_face](const std::string& thread_id, const std::string& cwd_utf8,
+                         const std::string& turn_id, const std::string& user_text,
+                         const std::string& assistant_text, bool succeeded) {
+            companion_face->OnAfterTurn(thread_id, cwd_utf8, turn_id, user_text, assistant_text,
+                                        succeeded);
+        };
+
     server_options.extra_method_registrar =
         [config_state, identity, task_face, chat_backend, automation_backend,
-         channel_face, remote_facade, workspace_face, proactive_face,
+         channel_face, remote_facade, workspace_face, proactive_face, companion_face,
          server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
                                      chat_backend, automation_backend, remote_facade);
@@ -1785,6 +1833,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             RegisterAssistantRemoteMethods(dispatcher, remote_facade);
             RegisterAssistantWorkspaceMethods(dispatcher, workspace_face);
             RegisterAssistantProactiveMethods(dispatcher, proactive_face);
+            RegisterAssistantCompanionMethods(dispatcher, companion_face);
             dispatcher.RegisterMethod(
                 kMethodThreadActive,
                 [server_holder](const app_server::IncomingRequest& request,

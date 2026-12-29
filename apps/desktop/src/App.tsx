@@ -20,12 +20,22 @@ import {
   resolveTurnTextWithImages,
   validateAddingImages,
 } from './lib/images';
+import { filterDevThreads, filterDevWorkspaces } from './lib/companion';
 import type { SwitcherItem } from './lib/switcher';
 import { createStudioTransport, type StudioTransport } from './transport';
 import type {
   ActiveThreadEntry,
+  AppMode,
   ApprovalModeValue,
   ChannelAccount,
+  CompanionDiarySummary,
+  CompanionDrawerTab,
+  CompanionEpisode,
+  CompanionMilestone,
+  CompanionSnapshot,
+  CompanionStudyDetail,
+  CompanionStudyDoc,
+  CompanionTimelineEvent,
   ConfigStatus,
   DiffTable,
   DraftFileAttachment,
@@ -56,12 +66,14 @@ import { StudioPane } from './components/StudioPane';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { AddProjectModal, ConnectionModal } from './components/Modals';
+import { CompanionView } from './components/CompanionView';
 
 const PREFS_KEY = 'lubancode.studio.prefs.v2';
 const LEGACY_PREFS_KEY = 'lubancode.studio.prefs.v1';
 
 interface StoredPrefs {
   theme?: ThemeMode;
+  appMode?: AppMode;
   showContextRing?: boolean;
   sidebarCollapsed?: boolean;
   inspectorOpen?: boolean;
@@ -136,6 +148,40 @@ export function App() {
     expired: 0,
   });
 
+  // Companion Mode state (dedicated single companion)
+  const [appMode, setAppMode] = useState<AppMode>(
+    initialPrefs.appMode === 'companion' ? 'companion' : 'dev',
+  );
+  const [companionSnapshot, setCompanionSnapshot] = useState<CompanionSnapshot | null>(null);
+  const [companionThreadId, setCompanionThreadId] = useState<string>('');
+  const [companionEpisodes, setCompanionEpisodes] = useState<CompanionEpisode[]>([]);
+  const [companionMilestones, setCompanionMilestones] = useState<CompanionMilestone[]>([]);
+  const [companionProfileMd, setCompanionProfileMd] = useState<string>('');
+  const [companionDiaries, setCompanionDiaries] = useState<CompanionDiarySummary[]>([]);
+  const [selectedDiary, setSelectedDiary] = useState<{ date: string; content: string } | null>(
+    null,
+  );
+  const [companionStudyDocs, setCompanionStudyDocs] = useState<CompanionStudyDoc[]>([]);
+  const [selectedStudy, setSelectedStudy] = useState<CompanionStudyDetail | null>(null);
+  const [companionTimeline, setCompanionTimeline] = useState<CompanionTimelineEvent[]>([]);
+  const [companionDrawerOpen, setCompanionDrawerOpen] = useState<boolean>(true);
+  const [companionDrawerTab, setCompanionDrawerTab] = useState<CompanionDrawerTab>('soul');
+  const [companionDraft, setCompanionDraft] = useState<string>('');
+  const [companionProactiveBanner, setCompanionProactiveBanner] = useState<{
+    message: string;
+    mood: string;
+    timestampMs: number;
+  } | null>(null);
+  const [companionUnread, setCompanionUnread] = useState<boolean>(false);
+  const [companionBusy, setCompanionBusy] = useState<string | null>(null);
+
+  const appModeRef = useRef(appMode);
+  appModeRef.current = appMode;
+  const companionNameRef = useRef('林汐');
+  companionNameRef.current = companionSnapshot?.persona.name || '林汐';
+  const selectedStudyDocIdRef = useRef<string>('');
+  selectedStudyDocIdRef.current = selectedStudy?.doc.docId || '';
+
   const binaryPathRef = useRef(binaryPath);
   binaryPathRef.current = binaryPath;
 
@@ -164,6 +210,7 @@ export function App() {
     document.documentElement.setAttribute('data-theme', state.theme);
     savePrefs({
       theme: state.theme,
+      appMode,
       showContextRing: state.showContextRing,
       sidebarCollapsed: state.sidebarCollapsed,
       inspectorOpen: state.inspectorOpen,
@@ -174,6 +221,7 @@ export function App() {
       binaryPath: binaryPath || undefined,
     });
   }, [
+    appMode,
     binaryPath,
     state.theme,
     state.showContextRing,
@@ -460,6 +508,95 @@ export function App() {
     }
   }, [hydrateThread, initialTarget.threadId, initialTarget.workspaceKey, syncWorkspaceInspect, transport]);
 
+  const syncCompanionMemories = useCallback(
+    async (query = '') => {
+      try {
+        const res = await transport.rpc<{
+          episodes?: CompanionEpisode[];
+          milestones?: CompanionMilestone[];
+          userProfileMd?: string;
+        }>('companion/memory/list', { query, limit: 150 });
+        setCompanionEpisodes(res.episodes ?? []);
+        setCompanionMilestones(res.milestones ?? []);
+        if (typeof res.userProfileMd === 'string') setCompanionProfileMd(res.userProfileMd);
+      } catch {
+        // daemon may not expose companion/* yet
+      }
+    },
+    [transport],
+  );
+
+  const syncCompanionDiaries = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{ diaries?: CompanionDiarySummary[] }>(
+        'companion/diary/list',
+        {},
+      );
+      setCompanionDiaries(res.diaries ?? []);
+    } catch {
+      // ignore
+    }
+  }, [transport]);
+
+  const syncCompanionStudies = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{ docs?: CompanionStudyDoc[] }>('companion/study/list', {});
+      setCompanionStudyDocs(res.docs ?? []);
+      if (selectedStudyDocIdRef.current) {
+        const detail = await transport
+          .rpc<CompanionStudyDetail>('companion/study/read', {
+            docId: selectedStudyDocIdRef.current,
+          })
+          .catch(() => null);
+        if (detail) setSelectedStudy(detail);
+      }
+    } catch {
+      // ignore
+    }
+  }, [transport]);
+
+  const syncCompanionTimeline = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{ events?: CompanionTimelineEvent[] }>(
+        'companion/life/timeline',
+        { limit: 60 },
+      );
+      setCompanionTimeline(res.events ?? []);
+    } catch {
+      // ignore
+    }
+  }, [transport]);
+
+  const syncCompanionAll = useCallback(async () => {
+    try {
+      const snap = await transport.rpc<CompanionSnapshot>('companion/get', {});
+      setCompanionSnapshot(snap);
+      const ensure = await transport
+        .rpc<{ threadId?: string; needsCreate?: boolean }>('companion/ensure_thread', {})
+        .catch(() => null);
+      const tid = ensure?.threadId || '';
+      setCompanionThreadId(tid);
+      if (tid) {
+        void hydrateThread(tid);
+      }
+      await Promise.allSettled([
+        syncCompanionMemories(''),
+        syncCompanionDiaries(),
+        syncCompanionStudies(),
+        syncCompanionTimeline(),
+      ]);
+    } catch {
+      // ignore if connected daemon predates companion/*
+    }
+  }, [
+    hydrateThread,
+    syncCompanionDiaries,
+    syncCompanionMemories,
+    syncCompanionStudies,
+    syncCompanionTimeline,
+    transport,
+  ]);
+
   const runConnect = useCallback(
     async (opts?: { profile?: string; binaryPathOverride?: string }) => {
       const targetBinary =
@@ -476,6 +613,7 @@ export function App() {
         if (status.connected) {
           void syncAllSnapshots();
           void syncIdeas();
+          void syncCompanionAll();
         }
         return status;
       } catch (err) {
@@ -489,7 +627,7 @@ export function App() {
         setConnecting(false);
       }
     },
-    [isTauri, syncAllSnapshots, syncIdeas, transport],
+    [isTauri, syncAllSnapshots, syncCompanionAll, syncIdeas, transport],
   );
 
   const runConnectRef = useRef(runConnect);
@@ -500,6 +638,16 @@ export function App() {
   syncLiveThreadsRef.current = syncLiveThreadsAndPanes;
   const syncIdeasRef = useRef(syncIdeas);
   syncIdeasRef.current = syncIdeas;
+  const syncCompanionAllRef = useRef(syncCompanionAll);
+  syncCompanionAllRef.current = syncCompanionAll;
+  const syncCompanionMemoriesRef = useRef(syncCompanionMemories);
+  syncCompanionMemoriesRef.current = syncCompanionMemories;
+  const syncCompanionDiariesRef = useRef(syncCompanionDiaries);
+  syncCompanionDiariesRef.current = syncCompanionDiaries;
+  const syncCompanionStudiesRef = useRef(syncCompanionStudies);
+  syncCompanionStudiesRef.current = syncCompanionStudies;
+  const syncCompanionTimelineRef = useRef(syncCompanionTimeline);
+  syncCompanionTimelineRef.current = syncCompanionTimeline;
 
   // Connect transport & subscribe events once on mount
   useEffect(() => {
@@ -514,11 +662,40 @@ export function App() {
         }
         void syncAllSnapshotsRef.current();
         void syncIdeasRef.current();
+        void syncCompanionAllRef.current();
         return;
       }
       if ((ev.kind === 'rpc_event' || ev.kind === 'rpc_request') && ev.method) {
         if (ev.method === 'idea/updated') {
           void syncIdeasRef.current();
+        } else if (ev.method === 'companion/state') {
+          void transport
+            .rpc<CompanionSnapshot>('companion/get', {})
+            .then((s) => setCompanionSnapshot(s))
+            .catch(() => undefined);
+          void syncCompanionTimelineRef.current();
+        } else if (ev.method === 'companion/memory/updated') {
+          void syncCompanionMemoriesRef.current('');
+          void syncCompanionTimelineRef.current();
+        } else if (ev.method === 'companion/diary/updated') {
+          void syncCompanionDiariesRef.current();
+          void syncCompanionTimelineRef.current();
+        } else if (ev.method === 'companion/study/progress') {
+          void syncCompanionStudiesRef.current();
+          void syncCompanionTimelineRef.current();
+        } else if (ev.method === 'companion/proactive') {
+          const p = (ev.params ?? {}) as Record<string, unknown>;
+          const message = typeof p.message === 'string' ? p.message : '';
+          const mood = typeof p.mood === 'string' ? p.mood : 'warm';
+          const timestampMs = typeof p.timestampMs === 'number' ? p.timestampMs : Date.now();
+          if (message) {
+            setCompanionProactiveBanner({ message, mood, timestampMs });
+            if (appModeRef.current !== 'companion') {
+              setCompanionUnread(true);
+            }
+            void transport.notifyCompanion?.(companionNameRef.current, message).catch(() => undefined);
+          }
+          void syncCompanionTimelineRef.current();
         }
         dispatch({
           type: 'RPC_EVENT',
@@ -623,17 +800,32 @@ export function App() {
     dispatch({ type: 'CLEAR_PANE', paneId: state.focusedPaneId });
   }, [state.focusedPaneId]);
 
+  // Filter companion workspace & thread out of Dev Mode navigation
+  const devWorkspaces = useMemo(
+    () => filterDevWorkspaces(state.workspaces, companionSnapshot?.workspaceDir),
+    [state.workspaces, companionSnapshot?.workspaceDir],
+  );
+  const devThreads = useMemo(
+    () =>
+      filterDevThreads(
+        state.threads,
+        companionSnapshot?.workspaceDir,
+        companionThreadId || companionSnapshot?.persona.threadId,
+      ),
+    [state.threads, companionSnapshot?.workspaceDir, companionSnapshot?.persona.threadId, companionThreadId],
+  );
+
   // Computed sidebar groups and global inbox
   const { groups, ungrouped } = useMemo(
     () =>
       groupWorkspacesAndThreads(
-        state.workspaces,
-        state.threads,
+        devWorkspaces,
+        devThreads,
         state.activeThreads,
         state.localPermissions,
         state.localQuestions,
       ),
-    [state.workspaces, state.threads, state.activeThreads, state.localPermissions, state.localQuestions],
+    [devWorkspaces, devThreads, state.activeThreads, state.localPermissions, state.localQuestions],
   );
 
   const inbox = useMemo(
@@ -1360,19 +1552,123 @@ export function App() {
     [showToast, transport],
   );
 
+  const handleSwitchMode = useCallback(
+    (nextMode: AppMode) => {
+      setAppMode(nextMode);
+      if (nextMode === 'companion') {
+        setCompanionUnread(false);
+        if (state.daemonStatus.connected) {
+          void syncCompanionAll();
+        }
+      }
+    },
+    [state.daemonStatus.connected, syncCompanionAll],
+  );
+
+  const companionDraftKey = 'companion:default';
+
+  const handleCompanionSend = useCallback(async () => {
+    const text = companionDraft.trim();
+    const images = state.draftImages[companionDraftKey] || [];
+    if (!text && images.length === 0) return;
+
+    setCompanionDraft('');
+    if (images.length > 0) {
+      dispatch({ type: 'CLEAR_DRAFT_IMAGES', key: companionDraftKey });
+    }
+    try {
+      let tid = companionThreadId;
+      if (!tid) {
+        const ensure = await transport.rpc<{
+          workspaceDir?: string;
+          threadId?: string;
+          needsCreate?: boolean;
+        }>('companion/ensure_thread', {});
+        if (ensure.threadId && !ensure.needsCreate) {
+          tid = ensure.threadId;
+        } else {
+          const cwd = ensure.workspaceDir || companionSnapshot?.workspaceDir || '';
+          const started = await transport.rpc<{ threadId: string; cwd?: string }>('thread/start', {
+            cwd,
+            clientOperationId: makeClientOperationId('compthread'),
+          });
+          tid = started.threadId;
+          await transport.rpc('companion/update', { threadId: tid }).catch(() => undefined);
+          dispatch({
+            type: 'RPC_EVENT',
+            method: 'thread/started',
+            params: { threadId: tid, cwd: started.cwd || cwd },
+          });
+        }
+        setCompanionThreadId(tid);
+      } else {
+        const isActive = Boolean(state.activeThreads[tid]);
+        await ensureThreadResumedBeforeTurn({
+          threadId: tid,
+          isActive,
+          rpc: (method, params) => transport.rpc(method, params),
+        });
+      }
+
+      dispatch({
+        type: 'APPEND_OPTIMISTIC_USER_ITEM',
+        threadId: tid,
+        text,
+        ...(images.length > 0 ? { images } : {}),
+      });
+      await transport.rpc('turn/start', {
+        threadId: tid,
+        text: resolveTurnTextWithImages(text, images.length),
+        ...(images.length > 0 ? { images: images.map(buildTurnImagePayload) } : {}),
+        clientOperationId: makeClientOperationId('compturn'),
+      });
+    } catch (err) {
+      setCompanionDraft(text);
+      if (images.length > 0) {
+        dispatch({ type: 'ADD_DRAFT_IMAGES', key: companionDraftKey, images });
+      }
+      showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [
+    companionDraft,
+    companionSnapshot?.workspaceDir,
+    companionThreadId,
+    showToast,
+    state.activeThreads,
+    state.draftImages,
+    transport,
+  ]);
+
+  const handleCompanionInterrupt = useCallback(async () => {
+    if (!companionThreadId) return;
+    try {
+      await transport.rpc('turn/interrupt', {
+        threadId: companionThreadId,
+        turnId: state.threadData[companionThreadId]?.turnId,
+      });
+    } catch (err) {
+      showToast(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [companionThreadId, showToast, state.threadData, transport]);
+
   const handleSwitcherSelect = useCallback(
     (item: SwitcherItem) => {
       if (item.kind === 'workspace' && item.workspaceKey) {
+        handleSwitchMode('dev');
         dispatch({ type: 'SELECT_WORKSPACE', workspaceKey: item.workspaceKey });
         dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'changes' });
         void syncWorkspaceInspect(item.workspaceKey);
       } else if (item.kind === 'thread' && item.threadId) {
+        handleSwitchMode('dev');
         handleSelectThread(item.threadId, item.workspaceKey);
       } else if (item.kind === 'node' && item.nodeId) {
+        handleSwitchMode('dev');
         const node = state.nodes.find((n) => n.nodeId === item.nodeId);
         if (node) handleSelectNode(node);
       } else if (item.kind === 'action') {
-        if (item.actionId === 'new_session') void handleNewThreadInWorkspace();
+        if (item.actionId === 'toggle_mode') {
+          handleSwitchMode(appMode === 'companion' ? 'dev' : 'companion');
+        } else if (item.actionId === 'new_session') void handleNewThreadInWorkspace();
         else if (item.actionId === 'add_project') void handleAddProjectTrigger();
         else if (item.actionId === 'toggle_split') {
           dispatch({
@@ -1390,10 +1686,12 @@ export function App() {
       }
     },
     [
+      appMode,
       handleAddProjectTrigger,
       handleNewThreadInWorkspace,
       handleSelectNode,
       handleSelectThread,
+      handleSwitchMode,
       state.inspectorOpen,
       state.nodes,
       state.splitMode,
@@ -1431,8 +1729,8 @@ export function App() {
         daemonStatus={state.daemonStatus}
         configStatus={state.configStatus}
         connecting={connecting}
-        workspaces={state.workspaces}
-        threads={state.threads}
+        workspaces={devWorkspaces}
+        threads={devThreads}
         nodes={state.nodes}
         threadData={sel.targetType === 'local' && sel.threadId ? state.threadData[sel.threadId] : undefined}
         remoteStream={rKey ? state.remoteStreams[rKey] : undefined}
@@ -1491,6 +1789,8 @@ export function App() {
         onSend={() => void handleSendInPane(paneId)}
         onInterrupt={() => void handleInterruptPane(paneId)}
         onQuickNewSession={handleNewChat}
+        onSwitchToCompanion={() => handleSwitchMode('companion')}
+        companionUnread={companionUnread}
         onAddProject={() => void handleAddProjectTrigger()}
         onReconnect={() => handleReconnect()}
         onPickBinary={transport.pickLubancodeBinary ? () => void handlePickBinary() : undefined}
@@ -1531,6 +1831,275 @@ export function App() {
       ? `${focusedSelection.nodeId}::${focusedSelection.sessionId}`
       : undefined;
 
+  if (appMode === 'companion') {
+    return (
+      <>
+        <CompanionView
+          theme={state.theme}
+          daemonStatus={state.daemonStatus}
+          configStatus={state.configStatus}
+          snapshot={companionSnapshot}
+          threadData={companionThreadId ? state.threadData[companionThreadId] : undefined}
+          episodes={companionEpisodes}
+          milestones={companionMilestones}
+          userProfileMd={companionProfileMd}
+          diaries={companionDiaries}
+          selectedDiary={selectedDiary}
+          studyDocs={companionStudyDocs}
+          selectedStudy={selectedStudy}
+          timeline={companionTimeline}
+          drawerOpen={companionDrawerOpen}
+          drawerTab={companionDrawerTab}
+          draft={companionDraft}
+          draftImages={state.draftImages[companionDraftKey] || []}
+          proactiveBanner={companionProactiveBanner}
+          busyAction={companionBusy}
+          onSwitchToDev={() => handleSwitchMode('dev')}
+          onToggleTheme={() =>
+            dispatch({ type: 'SET_THEME', theme: state.theme === 'dark' ? 'light' : 'dark' })
+          }
+          onToggleDrawer={() => setCompanionDrawerOpen((v) => !v)}
+          onDrawerTabChange={setCompanionDrawerTab}
+          onDraftChange={setCompanionDraft}
+          onAddImages={(files) => void handleAddImages(companionDraftKey, files)}
+          onRemoveImage={(imageId) =>
+            dispatch({ type: 'REMOVE_DRAFT_IMAGE', key: companionDraftKey, imageId })
+          }
+          onSend={() => void handleCompanionSend()}
+          onInterrupt={() => void handleCompanionInterrupt()}
+          onDismissProactive={() => setCompanionProactiveBanner(null)}
+          onReplyProactive={(msg) => {
+            setCompanionProactiveBanner(null);
+            setCompanionDraft(`关于你刚才说的“${msg.slice(0, 40)}”，`);
+          }}
+          onOpenConnectionModal={() => setConnModalOpen(true)}
+          onUpdatePersona={async (patch) => {
+            setCompanionBusy('save_soul');
+            try {
+              const snap = await transport.rpc<CompanionSnapshot>('companion/update', patch);
+              setCompanionSnapshot(snap);
+              showToast('已保存灵魂与伴侣设置');
+            } catch (err) {
+              showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onSearchMemories={async (q) => {
+            await syncCompanionMemories(q);
+          }}
+          onUpsertMemory={async (payload) => {
+            try {
+              await transport.rpc('companion/memory/upsert', payload as unknown as Record<string, unknown>);
+              await syncCompanionMemories('');
+              showToast('已保存记忆');
+            } catch (err) {
+              showToast(`保存记忆失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onDeleteMemory={async (id) => {
+            try {
+              await transport.rpc('companion/memory/delete', { id });
+              await syncCompanionMemories('');
+            } catch (err) {
+              showToast(`删除记忆失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onUpdateProfile={async (md) => {
+            setCompanionBusy('save_profile');
+            try {
+              await transport.rpc('companion/profile/update', { userProfileMd: md });
+              setCompanionProfileMd(md);
+              showToast('已保存关于你的档案');
+            } catch (err) {
+              showToast(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onUpsertMilestone={async (payload) => {
+            try {
+              await transport.rpc(
+                'companion/milestone/upsert',
+                payload as unknown as Record<string, unknown>,
+              );
+              await syncCompanionMemories('');
+              showToast('已记录里程碑');
+            } catch (err) {
+              showToast(`记录失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onDeleteMilestone={async (id) => {
+            try {
+              await transport.rpc('companion/milestone/delete', { id });
+              await syncCompanionMemories('');
+            } catch (err) {
+              showToast(`删除失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onReadDiary={async (date) => {
+            try {
+              const res = await transport.rpc<{ date: string; content: string }>(
+                'companion/diary/read',
+                { date },
+              );
+              setSelectedDiary(res);
+            } catch (err) {
+              showToast(`读取日记失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onGenerateDiary={async () => {
+            setCompanionBusy('gen_diary');
+            try {
+              const res = await transport.rpc<{ date: string; content: string }>(
+                'companion/diary/generate',
+                {},
+              );
+              setSelectedDiary(res);
+              await syncCompanionDiaries();
+              await syncCompanionTimeline();
+              showToast(`已写下 ${res.date} 日记`);
+            } catch (err) {
+              showToast(`写日记失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onAddStudy={async (payload) => {
+            setCompanionBusy('add_study');
+            try {
+              const res = await transport.rpc<{ doc: CompanionStudyDoc; deduplicated?: boolean }>(
+                'companion/study/add',
+                payload as unknown as Record<string, unknown>,
+              );
+              await syncCompanionStudies();
+              await syncCompanionTimeline();
+              showToast(res.deduplicated ? `已在书架：《${res.doc.title}》` : `已入架：《${res.doc.title}》`);
+            } catch (err) {
+              showToast(`添加资料失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onReadStudy={async (docId) => {
+            try {
+              const detail = await transport.rpc<CompanionStudyDetail>('companion/study/read', {
+                docId,
+              });
+              setSelectedStudy(detail);
+            } catch (err) {
+              showToast(`读取笔记失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onStepStudy={async (docId) => {
+            setCompanionBusy(`step_study:${docId}`);
+            try {
+              await transport.rpc('companion/study/step', { docId });
+              const detail = await transport.rpc<CompanionStudyDetail>('companion/study/read', {
+                docId,
+              });
+              setSelectedStudy(detail);
+              await syncCompanionStudies();
+              await syncCompanionTimeline();
+              showToast(`研读完成：《${detail.doc.title}》`);
+            } catch (err) {
+              showToast(`研读失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onRemoveStudy={async (docId) => {
+            try {
+              await transport.rpc('companion/study/remove', { docId });
+              if (selectedStudy?.doc.docId === docId) setSelectedStudy(null);
+              await syncCompanionStudies();
+            } catch (err) {
+              showToast(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onLifeTick={async () => {
+            setCompanionBusy('life_tick');
+            try {
+              const res = await transport.rpc<{
+                lifeState?: CompanionSnapshot['lifeState'];
+                proactiveMessage?: string;
+                wroteDiary?: boolean;
+              }>('companion/life/tick', {});
+              if (res.lifeState) {
+                setCompanionSnapshot((cur) =>
+                  cur ? { ...cur, lifeState: res.lifeState! } : cur,
+                );
+              }
+              await Promise.allSettled([
+                syncCompanionStudies(),
+                syncCompanionDiaries(),
+                syncCompanionTimeline(),
+              ]);
+              showToast(
+                res.wroteDiary
+                  ? '已推进生活并写下今日日记'
+                  : res.proactiveMessage
+                    ? '已推进生活并收到一条问候'
+                    : '已推进一次生活节律',
+              );
+            } catch (err) {
+              showToast(`推进失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onPickStudyFile={transport.pickStudyFile ? () => transport.pickStudyFile!() : undefined}
+          onPickStudyDir={
+            transport.pickProjectFolder ? () => transport.pickProjectFolder!() : undefined
+          }
+        />
+
+        <QuickSwitcher
+          open={switcherOpen}
+          workspaces={devWorkspaces}
+          threads={devThreads}
+          nodes={state.nodes}
+          splitMode={state.splitMode}
+          theme={state.theme}
+          appMode={appMode}
+          onClose={() => setSwitcherOpen(false)}
+          onSelect={handleSwitcherSelect}
+        />
+
+        <ConnectionModal
+          open={connModalOpen}
+          isTauri={isTauri}
+          status={state.daemonStatus}
+          binaryPath={binaryPath}
+          onClose={() => setConnModalOpen(false)}
+          onConnectLocal={async (profile, nextBinary) => {
+            const normalized = nextBinary?.trim() || '';
+            setBinaryPath(normalized);
+            binaryPathRef.current = normalized;
+            await runConnect({ profile, binaryPathOverride: normalized || undefined });
+          }}
+          onConnectRemote={async (opts) => {
+            if (!transport.connectRemote) return;
+            const st = await transport.connectRemote(opts);
+            dispatch({ type: 'SET_DAEMON_STATUS', status: st });
+            if (st.connected) {
+              void syncAllSnapshots();
+              void syncIdeas();
+              void syncCompanionAll();
+            }
+          }}
+          onPickBinary={transport.pickLubancodeBinary ? handlePickBinary : undefined}
+          onClearBinary={handleClearBinary}
+          onDisconnect={async () => {
+            await transport.disconnect();
+          }}
+        />
+
+        {toast && <div className="toast" role="status">{toast}</div>}
+      </>
+    );
+  }
+
   return (
     <div
       className={`studio-shell ${state.sidebarCollapsed ? 'sb-collapsed' : ''} ${state.inspectorOpen ? '' : 'insp-collapsed'}`}
@@ -1541,6 +2110,7 @@ export function App() {
           daemonStatus={state.daemonStatus}
           connecting={connecting}
           transportKind={transport.kind}
+          companionUnread={companionUnread}
           inbox={inbox}
           groups={groups}
           ungroupedThreads={ungrouped}
@@ -1552,6 +2122,7 @@ export function App() {
           }
           focusedRemoteKey={focusedRemoteKey}
           selectedWorkspaceKey={activeWorkspace?.workspaceKey}
+          onSwitchToCompanion={() => handleSwitchMode('companion')}
           onToggleCollapse={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
           onToggleTheme={() =>
             dispatch({ type: 'SET_THEME', theme: state.theme === 'dark' ? 'light' : 'dark' })
@@ -1776,11 +2347,12 @@ export function App() {
 
       <QuickSwitcher
         open={switcherOpen}
-        workspaces={state.workspaces}
-        threads={state.threads}
+        workspaces={devWorkspaces}
+        threads={devThreads}
         nodes={state.nodes}
         splitMode={state.splitMode}
         theme={state.theme}
+        appMode={appMode}
         onClose={() => setSwitcherOpen(false)}
         onSelect={handleSwitcherSelect}
       />
@@ -1810,6 +2382,7 @@ export function App() {
           if (st.connected) {
             void syncAllSnapshots();
             void syncIdeas();
+            void syncCompanionAll();
           }
         }}
         onPickBinary={transport.pickLubancodeBinary ? handlePickBinary : undefined}

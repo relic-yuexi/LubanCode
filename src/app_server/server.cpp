@@ -2313,6 +2313,8 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
     // 本轮操作号留底(P1:终态账行按它对账;空 = 防御路径没经接纳)。
     const std::string operation_id = input.operation_id;
     nlohmann::json completed_params;
+    bool hook_turn_succeeded = false;
+    std::string hook_assistant_text;
     const auto publish_completion = [this, &record](const nlohmann::json& params) {
         // Publishing a terminal frame lets the client submit its next turn.
         // Commit the snapshot and release admission first. AcceptTurnStart
@@ -2668,7 +2670,6 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
                 trajectory_bridge->RecordInput(user_message);
             }
         }
-
         // ---- agent(子代理)工具接线 ----
         if (tools::Tool* raw_agent = registry.Find("agent"); raw_agent != nullptr) {
             if (auto* agent_tool = dynamic_cast<tools::AgentTool*>(raw_agent); agent_tool != nullptr) {
@@ -2776,12 +2777,36 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
             }
         }
 
+        // 可选回合前钩子(伴侣模式刷新人设与每轮动态上下文;缺省空无副作用)。
+        if (options_.before_turn_hook) {
+            try {
+                options_.before_turn_hook(thread_id, record->cwd, input.text, loop);
+            } catch (...) {
+                // 钩子异常不拦主回合。
+            }
+        }
         // 图片走 Message 入口(与字符串入口同义,图片原样入 history)。
         const std::expected<agent::RunOutcome, std::string> outcome =
             loop.Run(user_message, wiring, &record->interrupt_requested);
         if (trajectory_bridge != nullptr) {
             trajectory_bridge->EndTurn(outcome.has_value(), outcome.has_value() && outcome->cancelled,
                                        outcome.has_value() ? std::string() : outcome.error());
+        }
+        hook_turn_succeeded = outcome.has_value() && !outcome->cancelled;
+        if (options_.after_turn_hook) {
+            const auto& hist = loop.history();
+            for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+                if (it->role != api::Role::Assistant) continue;
+                for (const auto& block : it->content) {
+                    if (const auto* text_block = std::get_if<api::TextBlock>(&block)) {
+                        if (!hook_assistant_text.empty()) {
+                            hook_assistant_text.push_back('\n');
+                        }
+                        hook_assistant_text += text_block->text;
+                    }
+                }
+                if (!hook_assistant_text.empty()) break;
+            }
         }
         turn_bindings.Reset();
         // 事件流收口:没收尾的条目(正文/思考/没终态的工具)由适配器统一
@@ -2846,6 +2871,14 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
     // Wait 的;防御:中断路径上 future 撤了 promise 没收的,这里兜底)。
     record->interactions->CancelPending();
     publish_completion(completed_params);
+    if (options_.after_turn_hook) {
+        try {
+            options_.after_turn_hook(thread_id, record->cwd, turn_id, input.text,
+                                     hook_assistant_text, hook_turn_succeeded);
+        } catch (...) {
+            // 钩子异常不炸回合线程。
+        }
+    }
 }
 
 nlohmann::json Server::HandleTurnInterrupt(const std::string& thread_id, const std::string& turn_id,

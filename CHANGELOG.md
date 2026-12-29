@@ -8,6 +8,8 @@
 - **Responses 兼容、会话轨迹与自更新修复（#415/#418/#419/#420）。**为 `gpt-6.2/6.3` 将 instructions 置于 `input[0]` developer 消息；会话标题精炼采纳时打印提示；轨迹持久化 steering 用户消息并在切换时同步 wire 名；自更新解压提升顶层 `lubancode/` 目录确保找到 `manifest.json`。
 - **并发建树、Windows 管道与 Studio 极简改版（#422）。**串行化同仓 worktree 创建，修复 Windows `PeerPipeServer` 停机竞态及同步客户端重载缺失导致的 MSVC 编译失败；LubanCode Studio 默认收起右侧面板改为极简对话布局，修复本机 `lubancode` 自动发现、`assistant.lock` 直连复用与手动路径选择。
 - **Responses 加密思考与贴图预算修复、Studio 0.1.2 内置内核与贴图上传。**为 OpenAI Responses `reasoning.encrypted_content` 建立 2 MiB 有界 `bytes/4` 预算口径，并为四家协议的用户图片块接入像素口径适配层预算与 `PreRequest` 媒体剥离，修复 `context.unestimated_media_or_reasoning` 误拦；Studio 桌面端安装包内置 `lubancode` 内核、随包 `rg`、`web/assistant` 与 `skills` 支持双击直启，新增剪贴板粘贴/拖拽/点击上传图片、自动压缩与点击灯箱预览，并补齐 Android 构建 `tauri` 脚本。
+- **CLI 实时同步、工具折叠、输入框控制项、上下文压力环与子代理支持（#426）。**支持 Studio 与 CLI 会话实时同步及 `CLI` 占用标记、工具调用分组折叠、输入框模型/思考强度/审批模式/文件附件控制、上下文占用压力环，以及 `assistant` 子代理池与 `web_fetch`/`todo_write`/`ask_user`/`agent` 工具接线，并支持共享 `RebuildableBackend` 会话中途切换 provider 即时生效。
+- **专一伴侣模式（Companion Mode）与 Studio 0.1.3（#425）。**新增持久化数字生命伴侣基础能力（人设与三观、四层记忆与每日日记、学习书架导入/切块/SHA-256 去重、生活节律与防打扰主动问候、可选独立轻量后台模型及每日预算），预留 2D/Live2D 形象与情绪标签接口；伴侣工作区以空 `ToolRegistry` 运行并在开发模式隐藏隔离，新增 Tauri 原生文件选择与通知命令以及 Studio 四标签伴侣侧抽屉与深浅色主题。
 
 ## [v0.26.283] - 2026-12-24
 

@@ -2,7 +2,15 @@ export type ThemeMode = 'dark' | 'light';
 export type SplitMode = 'single' | 'split';
 export type PaneId = 'primary' | 'secondary';
 export type InspectorTab = 'changes' | 'tasks' | 'ideas' | 'settings';
+export type AppMode = 'dev' | 'companion';
+export type CompanionDrawerTab = 'soul' | 'memory' | 'study' | 'life';
 export type ExternalTarget = 'vscode' | 'cursor' | 'zed' | 'terminal' | 'file_manager';
+
+export interface ProviderSummary {
+  name: string;
+  model: string;
+  wire: string;
+}
 
 export interface DaemonStatus {
   connected: boolean;
@@ -413,6 +421,7 @@ export interface ConfigStatus {
   keySource?: string;
   userAgent?: string;
   userAgentPresets?: Array<{ id: string; name: string; value: string }>;
+  availableProviders?: ProviderSummary[];
   reasoningEffort?: string;
   approvalMode?: ApprovalModeValue | string;
   contextWindowTokens?: number;
@@ -543,4 +552,129 @@ export interface IdeaCardRecord {
   snoozeUntilMs: number;
   acceptedJobId: string;
   decisionReason: string;
+}
+
+export interface CompanionBackgroundModel {
+  enabled: boolean;
+  provider: string;
+  model: string;
+}
+
+export interface CompanionAvatarConfig {
+  kind: 'none' | '2d' | 'live2d' | string;
+  modelPath: string;
+  voiceProvider: string;
+  voiceId: string;
+}
+
+export interface CompanionPersona {
+  id: string;
+  name: string;
+  userCallName: string;
+  language: string;
+  relationshipStyle: string;
+  revision: number;
+  threadId: string;
+  lifeLoopEnabled: boolean;
+  lifeTickMinutes: number;
+  quietHoursStart: number;
+  quietHoursEnd: number;
+  proactiveEnabled: boolean;
+  proactiveCooldownMinutes: number;
+  proactiveDailyLimit: number;
+  dailyBackgroundCallLimit: number;
+  backgroundModel: CompanionBackgroundModel;
+  avatar: CompanionAvatarConfig;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface CompanionLifeState {
+  mood: string;
+  expressionTag: string;
+  currentActivity: string;
+  innerThought: string;
+  currentStudyDocId: string;
+  currentStudyTitle: string;
+  lastTickMs: number;
+  lastUserInteractionMs: number;
+  lastProactiveMs: number;
+  counterDate: string;
+  dailyProactiveCount: number;
+  dailyBackgroundCalls: number;
+  lastDiaryDate: string;
+  latestProactiveMessage: string;
+  latestProactiveAtMs: number;
+}
+
+export interface CompanionSnapshot {
+  persona: CompanionPersona;
+  soulMd: string;
+  worldviewMd: string;
+  userProfileMd: string;
+  workspaceDir: string;
+  lifeState: CompanionLifeState;
+  counts: {
+    episodes: number;
+    milestones: number;
+    studyDocs: number;
+    diaries: number;
+  };
+}
+
+export interface CompanionEpisode {
+  id: string;
+  kind: 'episode' | 'preference' | 'promise' | 'reflection' | string;
+  summary: string;
+  tags: string[];
+  importance: number;
+  pinned: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+  sourceTurnId?: string;
+}
+
+export interface CompanionMilestone {
+  id: string;
+  title: string;
+  date: string;
+  note: string;
+  createdAtMs: number;
+}
+
+export interface CompanionDiarySummary {
+  date: string;
+  preview: string;
+  bytes: number;
+}
+
+export interface CompanionStudyDoc {
+  docId: string;
+  title: string;
+  sourceKind: 'file' | 'directory' | 'text' | 'url' | string;
+  sourceRef: string;
+  contentSha256: string;
+  status: 'queued' | 'reading' | 'completed' | 'paused' | string;
+  totalChapters: number;
+  completedChapters: number;
+  chapterTitles: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
+  lastError?: string;
+}
+
+export interface CompanionStudyDetail {
+  doc: CompanionStudyDoc;
+  factsMd: string;
+  reflectionsMd: string;
+  summaryMd: string;
+}
+
+export interface CompanionTimelineEvent {
+  id: string;
+  kind: 'life' | 'study' | 'memory' | 'diary' | 'proactive' | string;
+  title: string;
+  detail: string;
+  mood: string;
+  timestampMs: number;
 }

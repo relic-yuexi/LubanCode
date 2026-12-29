@@ -11,7 +11,14 @@ import {
   fuzzyFilterSwitcherItems,
   type SwitcherItem,
 } from '../lib/switcher';
-import type { NodeSummary, SplitMode, ThemeMode, ThreadSummary, WorkspaceSummary } from '../types';
+import type {
+  AppMode,
+  NodeSummary,
+  SplitMode,
+  ThemeMode,
+  ThreadSummary,
+  WorkspaceSummary,
+} from '../types';
 
 interface QuickSwitcherProps {
   open: boolean;
@@ -20,6 +27,7 @@ interface QuickSwitcherProps {
   nodes: NodeSummary[];
   splitMode: SplitMode;
   theme: ThemeMode;
+  appMode?: AppMode;
   onClose: () => void;
   onSelect: (item: SwitcherItem) => void;
 }
@@ -37,8 +45,9 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
         nodes: props.nodes,
         splitMode: props.splitMode,
         theme: props.theme,
+        appMode: props.appMode,
       }),
-    [props.workspaces, props.threads, props.nodes, props.splitMode, props.theme],
+    [props.workspaces, props.threads, props.nodes, props.splitMode, props.theme, props.appMode],
   );
 
   const filtered = useMemo(

@@ -15,6 +15,7 @@ import {
   Flame,
   FolderOpen,
   FolderPlus,
+  Heart,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -357,6 +358,8 @@ interface StudioPaneProps {
   onSend: () => void;
   onInterrupt: () => void;
   onQuickNewSession: () => void;
+  onSwitchToCompanion?: () => void;
+  companionUnread?: boolean;
   onAddProject: () => void;
   onReconnect: () => void;
   onPickBinary?: () => void;
@@ -1424,6 +1427,18 @@ export function StudioPane(props: StudioPaneProps) {
               >
                 <SquarePen size={16} />
               </button>
+              {props.onSwitchToCompanion && (
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost pane-companion-btn"
+                  onClick={props.onSwitchToCompanion}
+                  title="切换到伴侣模式"
+                >
+                  <Heart size={12} />
+                  <span>伴侣</span>
+                  {props.companionUnread && <span className="mode-unread-dot" aria-label="有新问候" />}
+                </button>
+              )}
             </>
           )}
 
