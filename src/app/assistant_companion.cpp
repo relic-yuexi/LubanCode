@@ -1,11 +1,10 @@
 #include "app/assistant_companion.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <sstream>
 #include <utility>
-
-#include <cpr/cpr.h>
 
 #include "agent/agent.hpp"
 #include "agent/sample_model.hpp"
@@ -14,6 +13,16 @@
 #include "app_server/protocol.hpp"
 #include "platform/paths.hpp"
 #include "platform/text_encoding.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+#include <cpr/cpr.h>
 
 namespace lubancode::app {
 namespace {
@@ -51,7 +60,7 @@ std::expected<std::string, std::string> DefaultFetchUrl(const std::string& url) 
             return false;
         }
         const std::size_t room = kMaxUrlFetchBytes - body.size();
-        body.append(chunk.data(), std::min(chunk.size(), room));
+        body.append(chunk.data(), (std::min)(chunk.size(), room));
         if (chunk.size() > room) {
             capped = true;
             return false;
@@ -820,7 +829,7 @@ void AssistantCompanionFace::WorkerLoop() {
         {
             const std::int64_t now = NowMs();
             if (auto p = store_.LoadPersona(now); p.has_value()) {
-                wait_minutes = std::max(5, p->life_tick_minutes);
+                wait_minutes = (std::max)(5, p->life_tick_minutes);
             }
             std::unique_lock<std::mutex> lock(worker_mutex_);
             worker_cv_.wait_for(lock, std::chrono::seconds(30), [this]() {
