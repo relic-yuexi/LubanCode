@@ -2373,6 +2373,733 @@ body,
   background: rgba(0, 0, 0, 0.82);
 }
 
+/* Collapsible Tool Call Group Block & CLI Sync Badges */
+.thread-cli-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 2px 5px;
+  border-radius: 5px;
+  background: var(--emerald-soft, rgba(16, 185, 129, 0.14));
+  color: var(--emerald);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+  margin-left: auto;
+}
+
+.pane-cli-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--emerald-soft, rgba(16, 185, 129, 0.14));
+  color: var(--emerald);
+  border: 1px solid rgba(16, 185, 129, 0.26);
+}
+
+.tool-group-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  transition: border-color 0.14s;
+}
+
+.tool-group-card:hover {
+  border-color: var(--border-strong);
+}
+
+.tool-group-has-error {
+  border-color: rgba(239, 107, 107, 0.36);
+}
+
+.tool-group-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tool-group-header:hover {
+  background: var(--bg-hover);
+}
+
+.tool-group-header-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.tool-group-title {
+  font-weight: 500;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.tool-group-subtag {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.tool-group-preview {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tool-group-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tool-group-action-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.tool-group-body {
+  border-top: 1px solid var(--border);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--bg-canvas);
+}
+
+.tool-card-embedded {
+  border-radius: 9px;
+  background: var(--bg-elevated);
+}
+
+.tool-card-embedded .tool-card-header-row {
+  padding: 6px 10px;
+}
+
+.tool-card-embedded .diff-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.tool-embedded-thinking {
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  background: transparent;
+  overflow: hidden;
+}
+
+.tool-embedded-thinking-toggle {
+  padding: 6px 10px;
+}
+
+.tool-embedded-thinking-label {
+  flex-shrink: 0;
+}
+
+/* Composer Interactive Controls: Model, Think, YOLO, File Picker, Context Ring, Voice */
+.composer-box {
+  position: relative;
+}
+
+.composer-box-yolo {
+  border-color: rgba(226, 160, 63, 0.42);
+}
+
+.composer-box-yolo:focus-within {
+  border-color: var(--amber);
+}
+
+.composer-meta-left {
+  gap: 6px;
+}
+
+.composer-actions {
+  gap: 8px;
+}
+
+.composer-btn-active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.composer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 190px;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.composer-pill:hover,
+.composer-pill-open {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-pill-think-active {
+  background: var(--info-soft);
+  border-color: rgba(138, 180, 248, 0.35);
+  color: var(--info);
+}
+
+.composer-pill-auto {
+  background: var(--emerald-soft);
+  border-color: rgba(16, 163, 127, 0.34);
+  color: var(--emerald);
+}
+
+.composer-pill-yolo {
+  background: var(--amber-soft);
+  border-color: rgba(226, 160, 63, 0.48);
+  color: var(--amber);
+  font-weight: 600;
+}
+
+.composer-pill-yolo:hover {
+  background: rgba(226, 160, 63, 0.22);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+/* Composer Popovers (Model / Think / Approval / @File) */
+.composer-popover {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(360px, 100%);
+  max-height: 310px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-menu);
+  overflow: hidden;
+  z-index: 60;
+}
+
+.composer-shell-centered .composer-popover {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.file-mention-popover {
+  width: min(440px, 100%);
+}
+
+.composer-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.composer-popover-search {
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.composer-popover-empty {
+  padding: 16px 14px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.composer-popover-list {
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.popover-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 4px;
+}
+
+.popover-group + .popover-group {
+  border-top: 1px solid var(--border);
+  padding-top: 5px;
+}
+
+.popover-group-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.text-subtle {
+  font-weight: 400;
+  text-transform: none;
+  opacity: 0.8;
+}
+
+.composer-popover-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s;
+}
+
+.composer-popover-option:hover,
+.composer-popover-option-active {
+  background: var(--bg-active);
+}
+
+.composer-popover-option-yolo .popover-option-title,
+.composer-popover-option-yolo .popover-option-icon {
+  color: var(--amber);
+}
+
+.popover-option-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.popover-option-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.popover-option-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popover-option-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.file-option-path {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-popover-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-canvas);
+  flex-shrink: 0;
+}
+
+.shrink-0 {
+  flex-shrink: 0;
+}
+
+/* File Attachment Chips */
+.composer-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  max-width: 240px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.composer-file-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-file-chip-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  flex-shrink: 0;
+}
+
+.composer-file-chip-remove {
+  width: 16px;
+  height: 16px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.composer-file-chip-remove:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.msg-user-files {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Context Length Circular Progress Ring */
+.context-ring-wrap {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  cursor: default;
+  flex-shrink: 0;
+}
+
+.context-ring-wrap:hover {
+  background: var(--bg-hover);
+}
+
+.context-ring-svg {
+  display: block;
+}
+
+.context-ring-track {
+  stroke: var(--border-strong);
+}
+
+.context-ring-progress {
+  stroke: var(--emerald);
+  transition: stroke-dashoffset 0.25s ease, stroke 0.2s ease;
+}
+
+.context-ring-warn .context-ring-progress {
+  stroke: var(--amber);
+}
+
+.context-ring-critical .context-ring-progress {
+  stroke: var(--danger);
+}
+
+.context-ring-tooltip {
+  position: absolute;
+  bottom: calc(100% + 7px);
+  right: 0;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-menu);
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.14s, transform 0.14s;
+  z-index: 70;
+}
+
+.context-ring-wrap:hover .context-ring-tooltip {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Voice Dictation Button */
+.composer-mic-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.composer-mic-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.composer-mic-btn-listening {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+  animation: luban-mic-pulse 1.4s ease-in-out infinite;
+}
+
+.composer-mic-btn-listening:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+@keyframes luban-mic-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(239, 107, 107, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(239, 107, 107, 0);
+  }
+}
+
+/* Subagent Card & Nested Child Tools */
+.tool-card-subagent {
+  border-color: rgba(138, 180, 248, 0.28);
+}
+
+.subagent-role-badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--info-soft);
+  color: var(--info);
+  flex-shrink: 0;
+}
+
+.subagent-title {
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-stats-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.subagent-live-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px 8px 32px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.subagent-live-tool {
+  color: var(--text-secondary);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.subagent-live-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-child-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.subagent-child-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  padding: 2px 4px;
+}
+
+.subagent-child-status {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.subagent-child-name {
+  font-weight: 500;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.subagent-child-input {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.subagent-child-dur {
+  color: var(--text-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.tool-group-subtag-subagent {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: var(--info-soft);
+  border-color: rgba(138, 180, 248, 0.3);
+  color: var(--info);
+}
+
+/* Settings Toggle Row & Provider Switcher Pills */
+.settings-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.settings-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-toggle-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-toggle-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
+.settings-switch-input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--emerald);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.settings-provider-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.provider-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.provider-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.provider-chip-active {
+  background: var(--emerald-soft);
+  border-color: rgba(16, 163, 127, 0.4);
+  color: var(--emerald);
+  font-weight: 600;
+}
+
 /* =========================================================================
    Mode Switcher & Digital-Life Companion Mode (CSP-safe, dark & light)
    ========================================================================= */
@@ -3093,5 +3820,3 @@ body,
     box-shadow: var(--shadow-lg);
   }
 }
-
-

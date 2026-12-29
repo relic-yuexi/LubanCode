@@ -76,8 +76,12 @@ export interface ThreadSummary {
   updatedAt?: string | number;
   createdAtMs?: number;
   updatedAtMs?: number;
+  messageCount?: number;
+  runKind?: string;
   archived?: boolean;
   active?: boolean;
+  externalActive?: boolean;
+  locked?: boolean;
   turnRunning?: boolean;
   turnId?: string;
   pendingApprovals?: number;
@@ -118,6 +122,8 @@ export type StreamItemStatus =
   | 'declined'
   | 'cancelled';
 
+export type ApprovalModeValue = 'default' | 'accept_edits' | 'auto' | 'yolo';
+
 export interface DraftImageAttachment {
   id: string;
   mediaType: string;
@@ -127,6 +133,30 @@ export interface DraftImageAttachment {
   width?: number;
   height?: number;
   sizeBytes: number;
+}
+
+export interface DraftFileAttachment {
+  id: string;
+  path: string;
+  source: 'workspace' | 'local';
+  sizeBytes: number;
+  content?: string;
+  truncated?: boolean;
+}
+
+export interface WorkspaceListedFile {
+  path: string;
+  sizeBytes?: number;
+}
+
+export interface SubagentChildTool {
+  id: string;
+  toolName: string;
+  inputSummary?: string;
+  status: StreamItemStatus;
+  isError?: boolean;
+  startedAtMs?: number;
+  endedAtMs?: number;
 }
 
 export interface StreamItem {
@@ -141,6 +171,7 @@ export interface StreamItem {
   nodeId?: string;
   text: string;
   images?: DraftImageAttachment[];
+  files?: DraftFileAttachment[];
   input?: Record<string, unknown> | string | null;
   resultText?: string;
   fullResultText?: string;
@@ -155,6 +186,8 @@ export interface StreamItem {
   diff?: DiffTable;
   subagentSteps?: number;
   subagentTools?: number;
+  subagentLiveText?: string;
+  subagentChildTools?: SubagentChildTool[];
   timestampMs?: number;
 }
 
@@ -169,8 +202,11 @@ export interface TurnUsage {
 export interface ContextPressure {
   usedTokens?: number;
   limitTokens?: number;
+  projectedTokens?: number;
+  windowTokens?: number;
   ratio?: number;
   level?: string;
+  phase?: string;
   [key: string]: unknown;
 }
 
@@ -335,6 +371,45 @@ export interface TaskSummary {
   latest?: TaskLatestOccurrence;
 }
 
+export interface ThinkLevelOption {
+  effort: string;
+  description?: string;
+}
+
+export interface ProviderModelOption {
+  id: string;
+  name: string;
+  description?: string;
+  providerPreset?: string;
+  contextWindowTokens?: number;
+  defaultThink?: string;
+  supportedThinkLevels?: ThinkLevelOption[];
+}
+
+export interface ConfiguredProviderSummary {
+  name: string;
+  model?: string;
+  wire?: string;
+  baseUrl?: string;
+  authMode?: string;
+  keyEnv?: string;
+  apiKeyConfigured?: boolean;
+  reasoningEffort?: string;
+  contextWindowTokens?: number;
+  active?: boolean;
+  models?: ProviderModelOption[];
+}
+
+export interface ProviderPresetOption {
+  id: string;
+  name: string;
+  description?: string;
+  wire: string;
+  baseUrl: string;
+  keyEnv?: string;
+  defaultModel?: string;
+}
+
 export interface ConfigStatus {
   configured: boolean;
   provider?: string;
@@ -342,10 +417,19 @@ export interface ConfigStatus {
   wire?: string;
   baseUrl?: string;
   apiKeyConfigured?: boolean;
+  apiKeySource?: string;
   keySource?: string;
   userAgent?: string;
   userAgentPresets?: Array<{ id: string; name: string; value: string }>;
   availableProviders?: ProviderSummary[];
+  reasoningEffort?: string;
+  approvalMode?: ApprovalModeValue | string;
+  contextWindowTokens?: number;
+  thinkingDeclined?: boolean;
+  supportedThinkLevels?: ThinkLevelOption[];
+  providers?: ConfiguredProviderSummary[];
+  catalogModels?: ProviderModelOption[];
+  providerPresets?: ProviderPresetOption[];
 }
 
 export interface ChannelAccount {
@@ -391,6 +475,7 @@ export interface ThreadRuntimeData {
 
 export interface StudioState {
   theme: ThemeMode;
+  showContextRing: boolean;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
   inspectorTab: InspectorTab;
@@ -423,8 +508,11 @@ export interface StudioState {
   collapsedWorkspaces: Record<string, boolean>;
   drafts: Record<string, string>;
   draftImages: Record<string, DraftImageAttachment[]>;
+  draftFiles: Record<string, DraftFileAttachment[]>;
   composerTargetNode: Record<PaneId, string>; // 'local' or nodeId
   composerFullResult: Record<PaneId, boolean>;
+  composerApprovalMode: Record<PaneId, ApprovalModeValue>;
+  composerReasoningEffort: Record<PaneId, string>;
   selectedWorkspaceKey?: string;
   lastError?: string | null;
 }

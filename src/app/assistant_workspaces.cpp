@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -803,6 +804,85 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRemove(const nlohmann::jso
     return nlohmann::json{{"ok", true}, {"workspaceKey", workspace_key}};
 }
 
+bool AssistantWorkspaceFace::ResolveWorkspaceRoot(const nlohmann::json& params,
+                                                  const char* method_name,
+                                                  std::string& out_workspace_key,
+                                                  std::string& out_root_path,
+                                                  int& err_code,
+                                                  std::string& err_msg) const {
+    out_workspace_key = ReadOptionalString(params, "workspaceKey");
+    std::string raw_path = ReadOptionalString(params, "rootPath");
+    if (raw_path.empty()) {
+        raw_path = ReadOptionalString(params, "path");
+    }
+    if (out_workspace_key.empty() && raw_path.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = std::string(method_name) + ": workspaceKey or path is required";
+        return false;
+    }
+
+    out_root_path.clear();
+    if (!out_workspace_key.empty()) {
+        std::vector<PinnedEntry> pinned;
+        {
+            std::lock_guard<std::mutex> lock(registry_mutex_);
+            if (!LoadRegistryLocked(pinned, err_msg)) {
+                err_code = app_server::kErrInternalError;
+                return false;
+            }
+        }
+        for (const PinnedEntry& entry : pinned) {
+            if (entry.workspace_key == out_workspace_key) {
+                out_root_path = entry.root_path;
+                break;
+            }
+        }
+        if (out_root_path.empty() && !options_.workspaces_root.empty()) {
+            const auto rooms = workspace::index::ScanRooms(options_.workspaces_root);
+            for (const auto& room : rooms) {
+                if (room.manifest.workspace_key == out_workspace_key) {
+                    out_root_path = PickRoomRootPath(room.manifest);
+                    break;
+                }
+            }
+        }
+        if (out_root_path.empty() && raw_path.empty()) {
+            err_code = app_server::kErrInvalidParams;
+            err_msg = std::string(method_name) + ": workspace not found: " + out_workspace_key;
+            return false;
+        }
+    }
+
+    if (out_root_path.empty()) {
+        if (HasNul(raw_path) || !platform::IsValidUtf8(raw_path)) {
+            err_code = app_server::kErrInvalidParams;
+            err_msg = std::string(method_name) + ": path must be valid UTF-8 without NUL";
+            return false;
+        }
+        const std::filesystem::path dir = platform::Utf8ToPath(raw_path);
+        if (!dir.is_absolute()) {
+            err_code = app_server::kErrInvalidParams;
+            err_msg = std::string(method_name) + ": path must be absolute";
+            return false;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec) || ec ||
+            !std::filesystem::is_directory(dir, ec) || ec) {
+            err_code = app_server::kErrInvalidParams;
+            err_msg = std::string(method_name) + ": directory does not exist";
+            return false;
+        }
+        out_root_path = NormalizeRootPath(dir);
+        if (out_workspace_key.empty()) {
+            auto identity_res = workspace::ResolveWorkspaceIdentity(dir, options_.state_root);
+            out_workspace_key = identity_res.has_value()
+                                    ? identity_res->workspace_key
+                                    : workspace::MakeFallbackIdentity(dir).workspace_key;
+        }
+    }
+    return true;
+}
+
 nlohmann::json AssistantWorkspaceFace::HandleWorkspaceInspect(const nlohmann::json& params,
                                                               int& err_code,
                                                               std::string& err_msg) {
@@ -813,74 +893,11 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceInspect(const nlohmann::js
         err_msg = "workspace/inspect: params must be an object";
         return nlohmann::json();
     }
-    std::string workspace_key = ReadOptionalString(params, "workspaceKey");
-    const std::string raw_path = ReadOptionalString(params, "path");
-    if (workspace_key.empty() && raw_path.empty()) {
-        err_code = app_server::kErrInvalidParams;
-        err_msg = "workspace/inspect: workspaceKey or path is required";
-        return nlohmann::json();
-    }
-
+    std::string workspace_key;
     std::string root_path;
-    if (!workspace_key.empty()) {
-        std::vector<PinnedEntry> pinned;
-        {
-            std::lock_guard<std::mutex> lock(registry_mutex_);
-            if (!LoadRegistryLocked(pinned, err_msg)) {
-                err_code = app_server::kErrInternalError;
-                return nlohmann::json();
-            }
-        }
-        for (const PinnedEntry& entry : pinned) {
-            if (entry.workspace_key == workspace_key) {
-                root_path = entry.root_path;
-                break;
-            }
-        }
-        if (root_path.empty() && !options_.workspaces_root.empty()) {
-            const auto rooms = workspace::index::ScanRooms(options_.workspaces_root);
-            for (const auto& room : rooms) {
-                if (room.manifest.workspace_key == workspace_key) {
-                    root_path = PickRoomRootPath(room.manifest);
-                    break;
-                }
-            }
-        }
-        if (root_path.empty() && !raw_path.empty()) {
-            // Fall through to explicit path validation below.
-        } else if (root_path.empty()) {
-            err_code = app_server::kErrInvalidParams;
-            err_msg = "workspace/inspect: workspace not found: " + workspace_key;
-            return nlohmann::json();
-        }
-    }
-
-    if (root_path.empty()) {
-        if (HasNul(raw_path) || !platform::IsValidUtf8(raw_path)) {
-            err_code = app_server::kErrInvalidParams;
-            err_msg = "workspace/inspect: path must be valid UTF-8 without NUL";
-            return nlohmann::json();
-        }
-        const std::filesystem::path dir = platform::Utf8ToPath(raw_path);
-        if (!dir.is_absolute()) {
-            err_code = app_server::kErrInvalidParams;
-            err_msg = "workspace/inspect: path must be absolute";
-            return nlohmann::json();
-        }
-        std::error_code ec;
-        if (!std::filesystem::exists(dir, ec) || ec ||
-            !std::filesystem::is_directory(dir, ec) || ec) {
-            err_code = app_server::kErrInvalidParams;
-            err_msg = "workspace/inspect: directory does not exist";
-            return nlohmann::json();
-        }
-        root_path = NormalizeRootPath(dir);
-        if (workspace_key.empty()) {
-            auto identity_res = workspace::ResolveWorkspaceIdentity(dir, options_.state_root);
-            workspace_key = identity_res.has_value()
-                                ? identity_res->workspace_key
-                                : workspace::MakeFallbackIdentity(dir).workspace_key;
-        }
+    if (!ResolveWorkspaceRoot(params, "workspace/inspect", workspace_key, root_path, err_code,
+                              err_msg)) {
+        return nlohmann::json();
     }
 
     const GitProbeResult git = ProbeGitStatus(root_path);
@@ -893,6 +910,334 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceInspect(const nlohmann::js
         {"behindCount", git.behind_count},
         {"dirtyCount", git.dirty_count},
         {"files", GitProbeToFilesJson(git)},
+    };
+}
+
+namespace {
+
+std::string ToLowerAscii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+bool ShouldSkipWalkDir(std::string_view name) {
+    return name == ".git" || name == "node_modules" || name == "build" || name == "dist" ||
+           name == "target" || name == ".next" || name == ".nuxt" || name == ".turbo" ||
+           name == ".cache" || name == "__pycache__" || name == ".venv" || name == "venv" ||
+           name == ".lubancode";
+}
+
+// Returns match score > 0 when rel_path matches query_lower; 0 if not matched.
+int ScoreWorkspaceFileMatch(const std::string& rel_path, const std::string& query_lower) {
+    if (query_lower.empty()) {
+        return 1;
+    }
+    const std::string path_lower = ToLowerAscii(rel_path);
+    const std::size_t slash = path_lower.rfind('/');
+    const std::string_view base_lower =
+        slash == std::string::npos ? std::string_view(path_lower)
+                                   : std::string_view(path_lower).substr(slash + 1);
+    if (base_lower == query_lower) {
+        return 100;
+    }
+    if (base_lower.rfind(query_lower, 0) == 0) {
+        return 85;
+    }
+    if (base_lower.find(query_lower) != std::string_view::npos) {
+        return 70;
+    }
+    if (path_lower.rfind(query_lower, 0) == 0) {
+        return 60;
+    }
+    if (path_lower.find(query_lower) != std::string::npos) {
+        return 45;
+    }
+    // Subsequence match for quick fuzzy typing (e.g. "spane" -> "StudioPane.tsx")
+    std::size_t qi = 0;
+    for (char ch : path_lower) {
+        if (ch == query_lower[qi]) {
+            ++qi;
+            if (qi == query_lower.size()) {
+                return 20;
+            }
+        }
+    }
+    return 0;
+}
+
+bool IsPathWithinRoot(const std::filesystem::path& root_canonical,
+                      const std::filesystem::path& candidate_canonical) {
+    auto r_it = root_canonical.begin();
+    auto c_it = candidate_canonical.begin();
+    for (; r_it != root_canonical.end(); ++r_it, ++c_it) {
+        if (c_it == candidate_canonical.end() || *r_it != *c_it) {
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+nlohmann::json AssistantWorkspaceFace::HandleWorkspaceFiles(const nlohmann::json& params,
+                                                            int& err_code,
+                                                            std::string& err_msg) {
+    err_code = 0;
+    err_msg.clear();
+    if (!params.is_object()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/files: params must be an object";
+        return nlohmann::json();
+    }
+    std::string workspace_key;
+    std::string root_path;
+    if (!ResolveWorkspaceRoot(params, "workspace/files", workspace_key, root_path, err_code,
+                              err_msg)) {
+        return nlohmann::json();
+    }
+
+    const std::string query = ReadOptionalString(params, "query");
+    const std::string query_lower = ToLowerAscii(query);
+    int limit = 200;
+    if (params.contains("limit") && params["limit"].is_number_integer()) {
+        limit = std::clamp(params["limit"].get<int>(), 1, 500);
+    }
+
+    std::vector<std::string> raw_files;
+    constexpr std::size_t kMaxScannedFiles = 15000;
+    constexpr std::size_t kMaxGitLsBytes = 2 * 1024 * 1024;
+    const platform::ProcessResult git_ls = platform::RunProcess(
+        {"git", "-C", root_path, "--no-optional-locks", "ls-files", "-z", "--cached", "--others",
+         "--exclude-standard"},
+        kGitProbeTimeoutMs, {}, kMaxGitLsBytes);
+    if (!git_ls.spawn_failed && !git_ls.timed_out && !git_ls.cancelled && git_ls.exit_code == 0 &&
+        !git_ls.output.empty()) {
+        std::size_t start = 0;
+        while (start < git_ls.output.size() && raw_files.size() < kMaxScannedFiles) {
+            std::size_t end = git_ls.output.find('\0', start);
+            if (end == std::string::npos) {
+                end = git_ls.output.size();
+            }
+            if (end > start) {
+                std::string rel =
+                    platform::SanitizeExternalText(git_ls.output.substr(start, end - start));
+                std::replace(rel.begin(), rel.end(), '\\', '/');
+                if (!rel.empty()) {
+                    raw_files.push_back(std::move(rel));
+                }
+            }
+            start = end + 1;
+        }
+    } else {
+        const std::filesystem::path root_dir = platform::Utf8ToPath(root_path);
+        std::error_code ec;
+        std::filesystem::recursive_directory_iterator it(
+            root_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::recursive_directory_iterator end_it;
+        while (!ec && it != end_it && raw_files.size() < kMaxScannedFiles) {
+            const std::filesystem::path entry_path = it->path();
+            const std::string name = platform::PathToUtf8(entry_path.filename());
+            std::error_code sym_ec;
+            const auto sym_st = it->symlink_status(sym_ec);
+            if (sym_ec || std::filesystem::is_symlink(sym_st)) {
+                it.disable_recursion_pending();
+                it.increment(ec);
+                continue;
+            }
+            if (std::filesystem::is_directory(sym_st)) {
+                if (ShouldSkipWalkDir(name)) {
+                    it.disable_recursion_pending();
+                }
+                it.increment(ec);
+                continue;
+            }
+            if (std::filesystem::is_regular_file(sym_st)) {
+                std::error_code rel_ec;
+                const auto rel_p = std::filesystem::relative(entry_path, root_dir, rel_ec);
+                if (!rel_ec && !rel_p.empty()) {
+                    std::string rel = platform::PathToUtf8(rel_p);
+                    std::replace(rel.begin(), rel.end(), '\\', '/');
+                    if (!rel.empty()) {
+                        raw_files.push_back(std::move(rel));
+                    }
+                }
+            }
+            it.increment(ec);
+        }
+    }
+
+    struct ScoredFile {
+        int score = 0;
+        std::string path;
+    };
+    std::vector<ScoredFile> matched;
+    matched.reserve(std::min<std::size_t>(raw_files.size(), 1024));
+    for (std::string& rel : raw_files) {
+        const int score = ScoreWorkspaceFileMatch(rel, query_lower);
+        if (score > 0) {
+            matched.push_back(ScoredFile{score, std::move(rel)});
+        }
+    }
+    std::sort(matched.begin(), matched.end(), [](const ScoredFile& a, const ScoredFile& b) {
+        if (a.score != b.score) {
+            return a.score > b.score;
+        }
+        if (a.path.size() != b.path.size()) {
+            return a.path.size() < b.path.size();
+        }
+        return a.path < b.path;
+    });
+
+    const std::size_t total_matched = matched.size();
+    const std::filesystem::path root_dir = platform::Utf8ToPath(root_path);
+    nlohmann::json files_json = nlohmann::json::array();
+    const std::size_t take = std::min<std::size_t>(matched.size(), static_cast<std::size_t>(limit));
+    for (std::size_t i = 0; i < take; ++i) {
+        std::error_code sz_ec;
+        const auto full_p = root_dir / platform::Utf8ToPath(matched[i].path);
+        const auto fsize = std::filesystem::file_size(full_p, sz_ec);
+        files_json.push_back(nlohmann::json{
+            {"path", matched[i].path},
+            {"sizeBytes", sz_ec ? std::uint64_t{0} : static_cast<std::uint64_t>(fsize)},
+        });
+    }
+
+    return nlohmann::json{
+        {"workspaceKey", workspace_key},
+        {"rootPath", root_path},
+        {"totalMatched", total_matched},
+        {"files", std::move(files_json)},
+    };
+}
+
+nlohmann::json AssistantWorkspaceFace::HandleWorkspaceFileRead(const nlohmann::json& params,
+                                                               int& err_code,
+                                                               std::string& err_msg) {
+    err_code = 0;
+    err_msg.clear();
+    if (!params.is_object()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: params must be an object";
+        return nlohmann::json();
+    }
+    const std::string file_path_str = ReadOptionalString(params, "filePath");
+    if (file_path_str.empty() || HasNul(file_path_str) || !platform::IsValidUtf8(file_path_str)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: filePath is required";
+        return nlohmann::json();
+    }
+
+    std::string workspace_key;
+    std::string root_path;
+    if (!ResolveWorkspaceRoot(params, "workspace/file/read", workspace_key, root_path, err_code,
+                              err_msg)) {
+        return nlohmann::json();
+    }
+
+    std::size_t max_bytes = 32 * 1024;
+    if (params.contains("maxBytes") && params["maxBytes"].is_number_integer()) {
+        const int req_max = params["maxBytes"].get<int>();
+        if (req_max > 0) {
+            max_bytes = static_cast<std::size_t>(std::clamp(req_max, 512, 128 * 1024));
+        }
+    }
+
+    std::error_code ec;
+    const std::filesystem::path root_dir = platform::Utf8ToPath(root_path);
+    const std::filesystem::path root_canonical = std::filesystem::weakly_canonical(root_dir, ec);
+    if (ec || root_canonical.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: invalid workspace root";
+        return nlohmann::json();
+    }
+
+    const std::filesystem::path input_path = platform::Utf8ToPath(file_path_str);
+    const std::filesystem::path candidate =
+        input_path.is_absolute() ? input_path : (root_canonical / input_path);
+    const std::filesystem::path candidate_canonical =
+        std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || candidate_canonical.empty() || !IsPathWithinRoot(root_canonical, candidate_canonical)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: filePath must stay within workspace root";
+        return nlohmann::json();
+    }
+    if (!std::filesystem::exists(candidate_canonical, ec) || ec ||
+        !std::filesystem::is_regular_file(candidate_canonical, ec) || ec) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: file not found";
+        return nlohmann::json();
+    }
+    if (!platform::RejectReparsePoint(candidate_canonical)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: symlink or reparse point rejected";
+        return nlohmann::json();
+    }
+
+    const auto total_size = std::filesystem::file_size(candidate_canonical, ec);
+    if (ec) {
+        err_code = app_server::kErrInternalError;
+        err_msg = "workspace/file/read: failed to stat file";
+        return nlohmann::json();
+    }
+
+    std::ifstream in(candidate_canonical, std::ios::binary);
+    if (!in) {
+        err_code = app_server::kErrInternalError;
+        err_msg = "workspace/file/read: failed to open file";
+        return nlohmann::json();
+    }
+    std::string content(std::min<std::uintmax_t>(total_size, max_bytes), '\0');
+    if (!content.empty()) {
+        in.read(content.data(), static_cast<std::streamsize>(content.size()));
+        const auto got = in.gcount();
+        content.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+    }
+    if (HasNul(content)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/file/read: binary file is not supported as text attachment";
+        return nlohmann::json();
+    }
+
+    const bool truncated = total_size > content.size();
+    if (truncated && !content.empty()) {
+        // Trim any trailing incomplete UTF-8 multibyte sequence at truncation boundary
+        std::size_t cut = content.size();
+        while (cut > 0 && (content.size() - cut) < 4 &&
+               (static_cast<unsigned char>(content[cut - 1]) & 0xC0u) == 0x80u) {
+            --cut;
+        }
+        if (cut > 0 && (static_cast<unsigned char>(content[cut - 1]) & 0x80u) != 0) {
+            const unsigned char lead = static_cast<unsigned char>(content[cut - 1]);
+            std::size_t expected_len = 1;
+            if ((lead & 0xE0u) == 0xC0u) expected_len = 2;
+            else if ((lead & 0xF0u) == 0xE0u) expected_len = 3;
+            else if ((lead & 0xF8u) == 0xF0u) expected_len = 4;
+            if (content.size() - (cut - 1) < expected_len) {
+                content.resize(cut - 1);
+            }
+        }
+    }
+    content = platform::SanitizeExternalText(content);
+
+    std::error_code rel_ec;
+    std::string rel_utf8 = file_path_str;
+    const auto rel_p = std::filesystem::relative(candidate_canonical, root_canonical, rel_ec);
+    if (!rel_ec && !rel_p.empty()) {
+        rel_utf8 = platform::PathToUtf8(rel_p);
+        std::replace(rel_utf8.begin(), rel_utf8.end(), '\\', '/');
+    }
+
+    return nlohmann::json{
+        {"workspaceKey", workspace_key},
+        {"rootPath", root_path},
+        {"path", rel_utf8},
+        {"sizeBytes", static_cast<std::uint64_t>(total_size)},
+        {"truncated", truncated},
+        {"content", std::move(content)},
     };
 }
 
@@ -922,6 +1267,10 @@ void RegisterAssistantWorkspaceMethods(app_server::Dispatcher& dispatcher,
                               wrap(&AssistantWorkspaceFace::HandleWorkspaceRemove));
     dispatcher.RegisterMethod("workspace/inspect",
                               wrap(&AssistantWorkspaceFace::HandleWorkspaceInspect));
+    dispatcher.RegisterMethod("workspace/files",
+                              wrap(&AssistantWorkspaceFace::HandleWorkspaceFiles));
+    dispatcher.RegisterMethod("workspace/file/read",
+                              wrap(&AssistantWorkspaceFace::HandleWorkspaceFileRead));
 }
 
 }  // namespace lubancode::app

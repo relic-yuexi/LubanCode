@@ -1,34 +1,47 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Columns2,
   Copy,
+  Cpu,
   ExternalLink,
+  FileCode2,
+  Flame,
   FolderOpen,
   FolderPlus,
   Heart,
   ImagePlus,
   KeyRound,
   Loader2,
+  Mic,
+  MicOff,
   MoreHorizontal,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
+  Paperclip,
   RefreshCw,
   Settings2,
+  Shield,
+  ShieldCheck,
+  Sparkles,
   Square,
   SquarePen,
   Terminal,
+  Upload,
   X,
 } from 'lucide-react';
 import type {
+  ApprovalModeValue,
   ConfigStatus,
   DaemonStatus,
+  DraftFileAttachment,
   DraftImageAttachment,
   ExternalTarget,
   NodeSummary,
@@ -42,19 +55,66 @@ import type {
   StreamItem,
   ThreadRuntimeData,
   ThreadSummary,
+  WorkspaceListedFile,
   WorkspaceSummary,
 } from '../types';
 import { extractClipboardImageFiles } from '../lib/images';
 import { mapRemoteRecordsToItems } from '../lib/remoteStream';
-import { normalizeNodeHealth } from '../lib/state';
+import {
+  computeContextMetrics,
+  formatCompactTokenCount,
+  groupStreamItemsForDisplay,
+  normalizeNodeHealth,
+} from '../lib/state';
 import { MarkdownView } from './MarkdownView';
-import { ToolCard } from './ToolCard';
+import { ToolCard, ToolGroupCard } from './ToolCard';
 import { DiffView } from './DiffView';
 import {
   AskUserCard,
   PermissionCard,
   RemoteApprovalCard,
 } from './ApprovalCards';
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: SpeechRecognitionResultLike;
+  };
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+
+function getSpeechRecognitionCtor(): SpeechRecognitionCtor | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionCtor;
+    webkitSpeechRecognition?: SpeechRecognitionCtor;
+  };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
+}
 
 function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -81,6 +141,172 @@ function getInstallCommand(): string {
     : 'curl -fsSL https://raw.githubusercontent.com/relic-yuexi/LubanCode/main/scripts/install.sh | sh';
 }
 
+const APPROVAL_OPTIONS: Array<{
+  value: ApprovalModeValue;
+  label: string;
+  shortLabel: string;
+  desc: string;
+}> = [
+  {
+    value: 'default',
+    label: '默认审批',
+    shortLabel: '默认审批',
+    desc: '写文件与执行命令前请求确认',
+  },
+  {
+    value: 'accept_edits',
+    label: '自动编辑',
+    shortLabel: '自动编辑',
+    desc: '自动允许文件读写修改，命令仍需确认',
+  },
+  {
+    value: 'auto',
+    label: '智能自动',
+    shortLabel: '智能自动',
+    desc: '常规安全操作自动放行，高危操作询问',
+  },
+  {
+    value: 'yolo',
+    label: 'YOLO 全自动',
+    shortLabel: 'YOLO',
+    desc: '自动放行全部工具与终端命令，无需人工审批',
+  },
+];
+
+const DEFAULT_THINK_OPTIONS: Array<{ effort: string; label: string; desc: string }> = [
+  { effort: '', label: '默认', desc: '跟随当前模型默认推理档位' },
+  { effort: 'none', label: '关闭', desc: '不启用扩展思考，响应最快' },
+  { effort: 'low', label: '低 (Low)', desc: '轻量思考，适合常规问答与小改' },
+  { effort: 'medium', label: '中 (Medium)', desc: '均衡推理深度与响应速度' },
+  { effort: 'high', label: '高 (High)', desc: '深度推理，适合复杂架构与排障' },
+  { effort: 'xhigh', label: '最高 (Max)', desc: '最大推理预算，适合高难问题' },
+];
+
+function thinkShortLabel(effort: string): string {
+  switch (effort.trim().toLowerCase()) {
+    case 'none':
+      return '思考: 关';
+    case 'low':
+      return '思考: 低';
+    case 'medium':
+      return '思考: 中';
+    case 'high':
+      return '思考: 高';
+    case 'xhigh':
+      return '思考: 最高';
+    default:
+      return 'Think';
+  }
+}
+
+function parseUserMessageDisplay(
+  rawText: string,
+  attachedFiles?: DraftFileAttachment[],
+): { cleanText: string; fileBadges: Array<{ path: string; source: 'workspace' | 'local' }> } {
+  const badges: Array<{ path: string; source: 'workspace' | 'local' }> = [];
+  const seen = new Set<string>();
+  if (attachedFiles) {
+    for (const f of attachedFiles) {
+      const key = `${f.source}:${f.path}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        badges.push({ path: f.path, source: f.source });
+      }
+    }
+  }
+
+  let rest = rawText;
+  const blockRegex =
+    /^<(attached_file|attached_local_file)\s+(?:path|name)="([^"]+)"[^>]*>[\s\S]*?<\/\1>\s*/;
+  while (true) {
+    const m = rest.match(blockRegex);
+    if (!m) break;
+    const source = m[1] === 'attached_file' ? 'workspace' : 'local';
+    const p = m[2];
+    const key = `${source}:${p}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      badges.push({ path: p, source });
+    }
+    rest = rest.slice(m[0].length);
+  }
+  return { cleanText: rest.trim(), fileBadges: badges };
+}
+
+function detectAtMention(
+  text: string,
+  cursorPos: number,
+): { start: number; end: number; query: string } | null {
+  const upto = text.slice(0, cursorPos);
+  const match = upto.match(/(?:^|\s)@([^\s@]*)$/);
+  if (!match) return null;
+  const query = match[1] ?? '';
+  const start = cursorPos - query.length - 1;
+  if (start < 0) return null;
+  return { start, end: cursorPos, query };
+}
+
+function ContextRing({
+  threadData,
+  configStatus,
+}: {
+  threadData?: ThreadRuntimeData;
+  configStatus?: ConfigStatus | null;
+}) {
+  const metrics = useMemo(
+    () => computeContextMetrics(threadData, configStatus),
+    [threadData, configStatus],
+  );
+  const radius = 7;
+  const circumference = 2 * Math.PI * radius;
+  const visualRatio =
+    metrics.usedTokens > 0 ? Math.max(0.04, metrics.ratio) : 0;
+  const dashOffset = circumference * (1 - visualRatio);
+  const usedLabel = formatCompactTokenCount(metrics.usedTokens);
+  const limitLabel = formatCompactTokenCount(metrics.limitTokens);
+  const summary = `上下文长度: ${usedLabel} / ${limitLabel} tokens (${metrics.percent}%)`;
+
+  return (
+    <div
+      className={`context-ring-wrap context-ring-${metrics.level}`}
+      title={summary}
+      aria-label={summary}
+    >
+      <svg
+        className="context-ring-svg"
+        width="18"
+        height="18"
+        viewBox="0 0 18 18"
+        aria-hidden="true"
+      >
+        <circle
+          className="context-ring-track"
+          cx="9"
+          cy="9"
+          r={radius}
+          fill="none"
+          strokeWidth="2.1"
+        />
+        <circle
+          className="context-ring-progress"
+          cx="9"
+          cy="9"
+          r={radius}
+          fill="none"
+          strokeWidth="2.1"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          transform="rotate(-90 9 9)"
+        />
+      </svg>
+      <span className="context-ring-tooltip mono">
+        {usedLabel} / {limitLabel} ({metrics.percent}%)
+      </span>
+    </div>
+  );
+}
+
 interface StudioPaneProps {
   paneId: PaneId;
   selection: PaneSelection;
@@ -88,6 +314,7 @@ interface StudioPaneProps {
   splitMode: SplitMode;
   sidebarCollapsed: boolean;
   inspectorOpen: boolean;
+  showContextRing: boolean;
   pendingIdeaCount?: number;
   isTauri: boolean;
   daemonStatus: DaemonStatus;
@@ -106,8 +333,11 @@ interface StudioPaneProps {
   paneRemoteApprovals: PendingRemoteApproval[];
   draft: string;
   draftImages: DraftImageAttachment[];
+  draftFiles: DraftFileAttachment[];
   composerTarget: string;
   composerFullResult: boolean;
+  approvalMode: ApprovalModeValue;
+  reasoningEffort: string;
   onFocus: () => void;
   onToggleSidebar: () => void;
   onSetSplitMode: (mode: SplitMode) => void;
@@ -115,8 +345,16 @@ interface StudioPaneProps {
   onDraftChange: (value: string) => void;
   onAddImages: (files: File[]) => void;
   onRemoveImage: (imageId: string) => void;
+  onAddLocalFiles: (files: File[]) => void;
+  onRemoveDraftFile: (fileId: string) => void;
+  onSearchWorkspaceFiles: (query: string) => Promise<WorkspaceListedFile[]>;
+  onAttachWorkspaceFile: (path: string) => Promise<void>;
   onComposerTargetChange: (target: string) => void;
   onComposerFullResultChange: (enabled: boolean) => void;
+  onSwitchModel: (payload: { provider?: string; model: string }) => Promise<void>;
+  onReasoningEffortChange: (effort: string) => void;
+  onApprovalModeChange: (mode: ApprovalModeValue) => void;
+  onShowToast?: (message: string, kind?: 'info' | 'warn' | 'err') => void;
   onSend: () => void;
   onInterrupt: () => void;
   onQuickNewSession: () => void;
@@ -139,12 +377,15 @@ interface StudioPaneProps {
   onRespondRemoteApproval: (item: PendingRemoteApproval, decision: 'approve' | 'deny') => void;
 }
 
+type ComposerPopoverKind = 'model' | 'think' | 'approval' | 'files' | null;
+
 export function StudioPane(props: StudioPaneProps) {
   const {
     paneId,
     selection,
     isFocused,
     splitMode,
+    showContextRing,
     isTauri,
     daemonStatus,
     configStatus,
@@ -162,15 +403,46 @@ export function StudioPane(props: StudioPaneProps) {
     paneRemoteApprovals,
     draft,
     draftImages,
+    draftFiles,
     composerTarget,
     composerFullResult,
+    approvalMode,
+    reasoningEffort,
   } = props;
 
+  const paneStreamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const prevThreadKeyRef = useRef<string>('');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const localFileInputRef = useRef<HTMLInputElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const composerPopoverRef = useRef<HTMLDivElement | null>(null);
+
   const [menuOpen, setMenuOpen] = useState(false);
+  const [activePopover, setActivePopover] = useState<ComposerPopoverKind>(null);
+  const [customModelInput, setCustomModelInput] = useState('');
+  const [switchingModel, setSwitchingModel] = useState(false);
+
+  // Workspace file search & @mention state
+  const [fileQuery, setFileQuery] = useState('');
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceListedFile[]>([]);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [fileCursor, setFileCursor] = useState(0);
+  const [mentionRange, setMentionRange] = useState<{
+    start: number;
+    end: number;
+    query: string;
+  } | null>(null);
+
+  // Voice dictation state
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceBaseDraftRef = useRef<string>('');
+  const draftLatestRef = useRef<string>(draft);
+  draftLatestRef.current = draft;
+  const [voiceListening, setVoiceListening] = useState(false);
+
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<DraftImageAttachment | null>(null);
@@ -193,7 +465,10 @@ export function StudioPane(props: StudioPaneProps) {
     ? mapRemoteRecordsToItems(remoteStream?.records ?? [], remoteReadyResults, remoteFullResults)
     : threadData?.items ?? [];
 
+  const displaySegments = useMemo(() => groupStreamItemsForDisplay(items), [items]);
+
   const isRunning = isRemote ? remoteRunning : Boolean(threadData?.running);
+  const isCliExternalActive = Boolean(isLocal && currentThread?.externalActive);
   const historyGap = isRemote && Boolean(remoteStream?.historyGap);
   const showTopGlobalLeft = paneId === 'primary';
   const showTopGlobalRight =
@@ -206,11 +481,135 @@ export function StudioPane(props: StudioPaneProps) {
     paneRemoteApprovals.length > 0;
   const isDisconnectedEmpty = !daemonStatus.connected && items.length === 0 && !hasApprovals;
   const isConnectedEmpty = daemonStatus.connected && items.length === 0 && !hasApprovals;
-  const canSend = Boolean(draft.trim()) || draftImages.length > 0;
+  const canSend =
+    Boolean(draft.trim()) || draftImages.length > 0 || draftFiles.length > 0;
+
+  const stopVoiceListening = useCallback(() => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      try {
+        rec.onresult = null;
+        rec.onerror = null;
+        rec.onend = null;
+        rec.stop();
+      } catch {
+        // ignore stop errors
+      }
+    }
+    setVoiceListening(false);
+  }, []);
 
   useEffect(() => {
-    streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [items.length, panePermissions.length, paneQuestions.length, paneRemoteApprovals.length]);
+    return () => {
+      stopVoiceListening();
+    };
+  }, [stopVoiceListening]);
+
+  const toggleVoiceListening = () => {
+    if (voiceListening) {
+      stopVoiceListening();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      props.onShowToast?.(
+        '当前系统 WebView 暂不支持 Web Speech 语音输入，可在支持语音识别的浏览器或系统中使用',
+        'warn',
+      );
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang =
+        (typeof navigator !== 'undefined' && navigator.language) || 'zh-CN';
+      const base = draftLatestRef.current;
+      voiceBaseDraftRef.current =
+        base && !/\s$/.test(base) ? `${base} ` : base;
+      let finalAccum = '';
+
+      rec.onresult = (event) => {
+        let interim = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const res = event.results[i];
+          const piece = res?.[0]?.transcript ?? '';
+          if (res.isFinal) {
+            finalAccum += piece;
+          } else {
+            interim += piece;
+          }
+        }
+        props.onDraftChange(`${voiceBaseDraftRef.current}${finalAccum}${interim}`);
+      };
+      rec.onerror = (ev) => {
+        setVoiceListening(false);
+        recognitionRef.current = null;
+        if (ev?.error && ev.error !== 'aborted' && ev.error !== 'no-speech') {
+          props.onShowToast?.(`语音输入中断: ${ev.error}`, 'warn');
+        }
+      };
+      rec.onend = () => {
+        setVoiceListening(false);
+        recognitionRef.current = null;
+      };
+
+      recognitionRef.current = rec;
+      rec.start();
+      setVoiceListening(true);
+      textareaRef.current?.focus();
+    } catch (err) {
+      setVoiceListening(false);
+      recognitionRef.current = null;
+      props.onShowToast?.(
+        `无法启动语音输入: ${err instanceof Error ? err.message : String(err)}`,
+        'warn',
+      );
+    }
+  };
+
+  const triggerSend = () => {
+    if (voiceListening) {
+      stopVoiceListening();
+    }
+    setMentionRange(null);
+    setActivePopover(null);
+    props.onSend();
+  };
+
+  const handleStreamScroll = () => {
+    const el = paneStreamRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+  };
+
+  const activeSelectionKey = isRemote
+    ? `remote:${selection.nodeId ?? ''}:${selection.sessionId ?? ''}`
+    : isLocal
+      ? `local:${selection.threadId ?? ''}`
+      : 'empty';
+
+  useEffect(() => {
+    const switched = prevThreadKeyRef.current !== activeSelectionKey;
+    if (switched) {
+      prevThreadKeyRef.current = activeSelectionKey;
+      stickToBottomRef.current = true;
+    }
+    const lastItem = items[items.length - 1];
+    if (switched || stickToBottomRef.current || lastItem?.kind === 'user') {
+      streamEndRef.current?.scrollIntoView({
+        behavior: switched ? 'auto' : 'smooth',
+        block: 'end',
+      });
+    }
+  }, [
+    activeSelectionKey,
+    items,
+    panePermissions.length,
+    paneQuestions.length,
+    paneRemoteApprovals.length,
+  ]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -221,14 +620,26 @@ export function StudioPane(props: StudioPaneProps) {
   }, [draft, isConnectedEmpty]);
 
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !activePopover) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (menuOpen && menuRef.current && !menuRef.current.contains(target)) {
         setMenuOpen(false);
+      }
+      if (
+        activePopover &&
+        composerPopoverRef.current &&
+        !composerPopoverRef.current.contains(target)
+      ) {
+        setActivePopover(null);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        setMenuOpen(false);
+        setActivePopover(null);
+        setMentionRange(null);
+      }
     };
     window.addEventListener('mousedown', onPointerDown);
     window.addEventListener('keydown', onKeyDown);
@@ -236,7 +647,7 @@ export function StudioPane(props: StudioPaneProps) {
       window.removeEventListener('mousedown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [menuOpen]);
+  }, [menuOpen, activePopover]);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -247,15 +658,97 @@ export function StudioPane(props: StudioPaneProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightboxImage]);
 
+  // Workspace file search effect for either @mention or files popover
+  const effectiveFileSearch =
+    mentionRange !== null
+      ? mentionRange.query
+      : activePopover === 'files'
+        ? fileQuery
+        : null;
+
+  useEffect(() => {
+    if (effectiveFileSearch === null || !daemonStatus.connected) return;
+    let cancelled = false;
+    setLoadingFiles(true);
+    const timer = window.setTimeout(() => {
+      void props
+        .onSearchWorkspaceFiles(effectiveFileSearch)
+        .then((files) => {
+          if (cancelled) return;
+          setWorkspaceFiles(files);
+          setFileCursor(0);
+        })
+        .catch(() => {
+          if (!cancelled) setWorkspaceFiles([]);
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingFiles(false);
+        });
+    }, 90);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [effectiveFileSearch, daemonStatus.connected, currentWorkspace?.workspaceKey]);
+
+  const handleSelectWorkspaceFile = async (filePath: string) => {
+    if (mentionRange) {
+      const before = draft.slice(0, mentionRange.start);
+      const after = draft.slice(mentionRange.end);
+      const cleaned = `${before}${after}`.replace(/^\s+/, '');
+      props.onDraftChange(cleaned);
+      setMentionRange(null);
+    }
+    setActivePopover(null);
+    await props.onAttachWorkspaceFile(filePath);
+    textareaRef.current?.focus();
+  };
+
+  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const val = e.target.value;
+    props.onDraftChange(val);
+    const pos = e.target.selectionStart ?? val.length;
+    const mention = detectAtMention(val, pos);
+    setMentionRange(mention);
+    if (mention) {
+      setActivePopover(null);
+    }
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // Ignore Enter while confirming Chinese/Japanese/Korean IME candidates
     if (e.nativeEvent.isComposing || e.keyCode === 229) {
       return;
     }
+    if (mentionRange && workspaceFiles.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setFileCursor((c) => (c + 1) % workspaceFiles.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setFileCursor((c) => (c - 1 + workspaceFiles.length) % workspaceFiles.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        const picked = workspaceFiles[fileCursor] ?? workspaceFiles[0];
+        if (picked) {
+          void handleSelectWorkspaceFile(picked.path);
+        }
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMentionRange(null);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (canSend && !isRunning) {
-        props.onSend();
+        triggerSend();
       }
     }
   };
@@ -285,15 +778,16 @@ export function StudioPane(props: StudioPaneProps) {
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     setDragOver(false);
-    const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
-      f.type.startsWith('image/'),
-    );
-    if (files.length === 0) return;
+    const allFiles = Array.from(e.dataTransfer?.files || []);
+    if (allFiles.length === 0) return;
     e.preventDefault();
-    props.onAddImages(files);
+    const imgFiles = allFiles.filter((f) => f.type.startsWith('image/'));
+    const docFiles = allFiles.filter((f) => !f.type.startsWith('image/'));
+    if (imgFiles.length > 0) props.onAddImages(imgFiles);
+    if (docFiles.length > 0) props.onAddLocalFiles(docFiles);
   };
 
-  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []).filter((f) =>
       f.type.startsWith('image/'),
     );
@@ -301,6 +795,29 @@ export function StudioPane(props: StudioPaneProps) {
       props.onAddImages(files);
     }
     e.target.value = '';
+  };
+
+  const handleLocalFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const allFiles = Array.from(e.target.files || []);
+    const imgFiles = allFiles.filter((f) => f.type.startsWith('image/'));
+    const docFiles = allFiles.filter((f) => !f.type.startsWith('image/'));
+    if (imgFiles.length > 0) props.onAddImages(imgFiles);
+    if (docFiles.length > 0) props.onAddLocalFiles(docFiles);
+    e.target.value = '';
+    setActivePopover(null);
+  };
+
+  const handlePickModel = async (provider: string | undefined, model: string) => {
+    const trimmed = model.trim();
+    if (!trimmed || switchingModel) return;
+    setSwitchingModel(true);
+    try {
+      await props.onSwitchModel({ provider, model: trimmed });
+      setCustomModelInput('');
+      setActivePopover(null);
+    } finally {
+      setSwitchingModel(false);
+    }
   };
 
   const title = isRemote
@@ -311,20 +828,43 @@ export function StudioPane(props: StudioPaneProps) {
         '新对话'
       : 'LubanCode';
 
-  const contextRatio =
-    typeof threadData?.context?.ratio === 'number'
-      ? Math.max(0, Math.min(100, Math.round(threadData.context.ratio * 100)))
-      : typeof threadData?.context?.usedTokens === 'number' &&
-          typeof threadData?.context?.limitTokens === 'number' &&
-          threadData.context.limitTokens > 0
-        ? Math.max(
-            0,
-            Math.min(
-              100,
-              Math.round((threadData.context.usedTokens / threadData.context.limitTokens) * 100),
-            ),
-          )
-        : null;
+  const activeModelName = threadData?.model || configStatus?.model || '';
+  const shortModelLabel = activeModelName
+    ? activeModelName.split('/').pop() || activeModelName
+    : '选择模型';
+
+  const thinkOptions = useMemo(() => {
+    const declared = configStatus?.supportedThinkLevels;
+    if (!declared || declared.length === 0) {
+      return DEFAULT_THINK_OPTIONS;
+    }
+    const items: Array<{ effort: string; label: string; desc: string }> = [
+      { effort: '', label: '默认', desc: '跟随当前模型默认推理设置' },
+      { effort: 'none', label: '关闭', desc: '不启用扩展思考' },
+    ];
+    for (const lv of declared) {
+      const eff = lv.effort.trim().toLowerCase();
+      if (!eff || eff === 'none') continue;
+      const preset = DEFAULT_THINK_OPTIONS.find((d) => d.effort === eff);
+      items.push({
+        effort: eff,
+        label: preset?.label || lv.effort,
+        desc: lv.description || preset?.desc || '',
+      });
+    }
+    return items;
+  }, [configStatus?.supportedThinkLevels]);
+
+  const currentApprovalOption =
+    APPROVAL_OPTIONS.find((o) => o.value === approvalMode) ?? APPROVAL_OPTIONS[0];
+  const isThinkActive = Boolean(
+    reasoningEffort && reasoningEffort.trim() && reasoningEffort !== 'none',
+  );
+  const thinkingUnsupported = Boolean(
+    configStatus?.thinkingDeclined &&
+      (!configStatus?.supportedThinkLevels ||
+        configStatus.supportedThinkLevels.length === 0),
+  );
 
   const extPath = currentWorkspace?.rootPath || currentThread?.cwd || '';
   const installCmd = getInstallCommand();
@@ -337,20 +877,321 @@ export function StudioPane(props: StudioPaneProps) {
     });
   };
 
-  const hasComposerMeta =
-    nodes.length > 0 || (isLocal && (Boolean(threadData?.model) || Boolean(threadData?.usage) || contextRatio !== null));
+  const renderApprovalIcon = (mode: ApprovalModeValue) => {
+    switch (mode) {
+      case 'yolo':
+        return <Flame size={13} />;
+      case 'auto':
+        return <Sparkles size={13} />;
+      case 'accept_edits':
+        return <ShieldCheck size={13} />;
+      default:
+        return <Shield size={13} />;
+    }
+  };
 
   const renderComposer = (centered = false) => (
     <div className={`composer-shell ${centered ? 'composer-shell-centered' : ''}`}>
       <div
-        className={`composer-box ${dragOver ? 'composer-box-dragover' : ''}`}
+        ref={composerPopoverRef}
+        className={`composer-box ${dragOver ? 'composer-box-dragover' : ''} ${
+          approvalMode === 'yolo' ? 'composer-box-yolo' : ''
+        }`}
         onPaste={handlePaste}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
-        {draftImages.length > 0 && (
-          <div className="composer-attachments" aria-label="已附加图片">
+        {/* Inline @ workspace file autocomplete popover */}
+        {mentionRange && (
+          <div className="composer-popover file-mention-popover" role="listbox" aria-label="选择工作区文件">
+            <div className="composer-popover-head">
+              <span>引用工作区文件 {mentionRange.query ? `“${mentionRange.query}”` : ''}</span>
+              {loadingFiles && <Loader2 size={12} className="spin text-muted" />}
+            </div>
+            {workspaceFiles.length === 0 ? (
+              <div className="composer-popover-empty">
+                {loadingFiles ? '正在检索文件…' : '未找到匹配的工作区文件'}
+              </div>
+            ) : (
+              <div className="composer-popover-list">
+                {workspaceFiles.map((f, idx) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    className={`composer-popover-option ${
+                      idx === fileCursor ? 'composer-popover-option-active' : ''
+                    }`}
+                    onMouseEnter={() => setFileCursor(idx)}
+                    onClick={() => void handleSelectWorkspaceFile(f.path)}
+                  >
+                    <FileCode2 size={13} className="text-accent shrink-0" />
+                    <span className="file-option-path mono">{f.path}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Explicit button-triggered popovers */}
+        {activePopover === 'files' && (
+          <div className="composer-popover file-mention-popover" role="dialog" aria-label="添加文件到对话">
+            <div className="composer-popover-head">
+              <span>添加文件上下文</span>
+              <button
+                type="button"
+                className="btn btn-xs btn-secondary"
+                onClick={() => localFileInputRef.current?.click()}
+              >
+                <Upload size={11} />
+                <span>选择本地文件…</span>
+              </button>
+            </div>
+            <div className="composer-popover-search">
+              <input
+                type="text"
+                className="input input-xs mono"
+                placeholder="搜索当前工作区文件（也可在输入框输入 @）…"
+                value={fileQuery}
+                autoFocus
+                onChange={(e) => setFileQuery(e.target.value)}
+              />
+            </div>
+            {workspaceFiles.length === 0 ? (
+              <div className="composer-popover-empty">
+                {loadingFiles
+                  ? '正在加载工作区文件…'
+                  : currentWorkspace || currentThread?.cwd
+                    ? '未找到匹配文件，可直接点击右上角选择本地文件'
+                    : '尚未打开项目目录，可点击右上角选择本地文件'}
+              </div>
+            ) : (
+              <div className="composer-popover-list">
+                {workspaceFiles.map((f) => (
+                  <button
+                    key={f.path}
+                    type="button"
+                    className="composer-popover-option"
+                    onClick={() => void handleSelectWorkspaceFile(f.path)}
+                  >
+                    <FileCode2 size={13} className="text-accent shrink-0" />
+                    <span className="file-option-path mono">{f.path}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {activePopover === 'model' && (
+          <div className="composer-popover model-switcher-popover" role="dialog" aria-label="切换模型">
+            <div className="composer-popover-head">
+              <span>切换模型</span>
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                onClick={() => {
+                  setActivePopover(null);
+                  props.onOpenSettings();
+                }}
+              >
+                <Settings2 size={11} />
+                <span>API 设置</span>
+              </button>
+            </div>
+
+            <div className="composer-popover-list">
+              {(configStatus?.providers ?? []).map((prov) => {
+                const provModels =
+                  prov.models && prov.models.length > 0
+                    ? prov.models
+                    : prov.model
+                      ? [{ id: prov.model, name: prov.model }]
+                      : [];
+                if (provModels.length === 0) return null;
+                return (
+                  <div key={prov.name} className="popover-group">
+                    <div className="popover-group-label mono">
+                      <span>{prov.name}</span>
+                      {prov.wire && <span className="text-subtle">{prov.wire}</span>}
+                    </div>
+                    {provModels.map((m) => {
+                      const isCurrent =
+                        activeModelName === m.id &&
+                        (!configStatus?.provider || configStatus.provider === prov.name);
+                      return (
+                        <button
+                          key={`${prov.name}:${m.id}`}
+                          type="button"
+                          className={`composer-popover-option ${
+                            isCurrent ? 'composer-popover-option-active' : ''
+                          }`}
+                          disabled={switchingModel}
+                          onClick={() => void handlePickModel(prov.name, m.id)}
+                        >
+                          <div className="popover-option-main">
+                            <span className="popover-option-title mono">{m.name || m.id}</span>
+                            {m.description && (
+                              <span className="popover-option-desc">{m.description}</span>
+                            )}
+                          </div>
+                          {isCurrent && <Check size={13} className="text-emerald shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+
+              {(configStatus?.catalogModels ?? []).length > 0 && (
+                <div className="popover-group">
+                  <div className="popover-group-label">常用模型目录</div>
+                  {(configStatus?.catalogModels ?? []).slice(0, 10).map((m) => {
+                    const isCurrent = activeModelName === m.id;
+                    return (
+                      <button
+                        key={`cat:${m.id}`}
+                        type="button"
+                        className={`composer-popover-option ${
+                          isCurrent ? 'composer-popover-option-active' : ''
+                        }`}
+                        disabled={switchingModel}
+                        onClick={() => void handlePickModel(undefined, m.id)}
+                      >
+                        <div className="popover-option-main">
+                          <span className="popover-option-title mono">{m.id}</span>
+                          {m.name && m.name !== m.id && (
+                            <span className="popover-option-desc">{m.name}</span>
+                          )}
+                        </div>
+                        {isCurrent && <Check size={13} className="text-emerald shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <form
+              className="composer-popover-custom-row"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handlePickModel(undefined, customModelInput);
+              }}
+            >
+              <input
+                type="text"
+                className="input input-xs mono"
+                placeholder="输入自定义模型 ID…"
+                value={customModelInput}
+                onChange={(e) => setCustomModelInput(e.target.value)}
+              />
+              <button
+                type="submit"
+                className="btn btn-xs btn-primary"
+                disabled={!customModelInput.trim() || switchingModel}
+              >
+                切换
+              </button>
+            </form>
+          </div>
+        )}
+
+        {activePopover === 'think' && (
+          <div className="composer-popover think-switcher-popover" role="dialog" aria-label="思考模式">
+            <div className="composer-popover-head">
+              <span>Think 推理深度</span>
+              {thinkingUnsupported && (
+                <span className="badge badge-amber">当前模型未声明支持</span>
+              )}
+            </div>
+            <div className="composer-popover-list">
+              {thinkOptions.map((opt) => {
+                const selected = (reasoningEffort || '') === opt.effort;
+                return (
+                  <button
+                    key={`think-${opt.effort || 'default'}`}
+                    type="button"
+                    className={`composer-popover-option ${
+                      selected ? 'composer-popover-option-active' : ''
+                    }`}
+                    onClick={() => {
+                      props.onReasoningEffortChange(opt.effort);
+                      setActivePopover(null);
+                    }}
+                  >
+                    <div className="popover-option-main">
+                      <span className="popover-option-title">{opt.label}</span>
+                      {opt.desc && <span className="popover-option-desc">{opt.desc}</span>}
+                    </div>
+                    {selected && <Check size={13} className="text-emerald shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {activePopover === 'approval' && (
+          <div className="composer-popover approval-switcher-popover" role="dialog" aria-label="审批与 YOLO 模式">
+            <div className="composer-popover-head">
+              <span>执行权限与 YOLO 模式</span>
+            </div>
+            <div className="composer-popover-list">
+              {APPROVAL_OPTIONS.map((opt) => {
+                const selected = approvalMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`composer-popover-option ${
+                      selected ? 'composer-popover-option-active' : ''
+                    } ${opt.value === 'yolo' ? 'composer-popover-option-yolo' : ''}`}
+                    onClick={() => {
+                      props.onApprovalModeChange(opt.value);
+                      setActivePopover(null);
+                    }}
+                  >
+                    <span className="popover-option-icon">{renderApprovalIcon(opt.value)}</span>
+                    <div className="popover-option-main">
+                      <span className="popover-option-title">{opt.label}</span>
+                      <span className="popover-option-desc">{opt.desc}</span>
+                    </div>
+                    {selected && <Check size={13} className="text-emerald shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {(draftImages.length > 0 || draftFiles.length > 0) && (
+          <div className="composer-attachments" aria-label="已附加内容">
+            {draftFiles.map((file) => {
+              const baseName = file.path.split('/').pop() || file.path;
+              return (
+                <div
+                  key={file.id}
+                  className="composer-file-chip mono"
+                  title={`${file.path}${file.truncated ? ' (内容已截断至 64KB)' : ''}`}
+                >
+                  <FileCode2 size={13} className="text-accent shrink-0" />
+                  <span className="composer-file-chip-name">{baseName}</span>
+                  {file.truncated && <span className="composer-file-chip-tag">截断</span>}
+                  <button
+                    type="button"
+                    className="composer-file-chip-remove"
+                    onClick={() => props.onRemoveDraftFile(file.id)}
+                    title="移除文件"
+                    aria-label={`移除文件 ${baseName}`}
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })}
+
             {draftImages.map((img) => (
               <div key={img.id} className="composer-thumb">
                 <img
@@ -377,35 +1218,105 @@ export function StudioPane(props: StudioPaneProps) {
           className="composer-input"
           rows={1}
           value={draft}
-          onChange={(e) => props.onDraftChange(e.target.value)}
+          onChange={handleTextareaChange}
           onKeyDown={handleKeyDown}
           placeholder={
             composerTarget !== 'local'
               ? `向节点 ${composerTarget} 发送消息…`
               : currentWorkspace
-                ? `在 ${currentWorkspace.displayName} 中提问…（支持粘贴或拖拽图片）`
-                : '发消息给 LubanCode…（支持粘贴或拖拽图片）'
+                ? `在 ${currentWorkspace.displayName} 中提问…（输入 @ 引用文件，支持粘贴图片或语音输入）`
+                : '发消息给 LubanCode…（输入 @ 引用文件，支持拖拽文件/图片或语音输入）'
           }
         />
+
         <div className="composer-bottom-row">
           <div className="composer-meta-left">
             <input
-              ref={fileInputRef}
+              ref={imageInputRef}
               className="composer-file-input"
               type="file"
               accept="image/png,image/jpeg,image/webp,image/gif"
               multiple
-              onChange={handleFileInputChange}
+              onChange={handleImageInputChange}
             />
+            <input
+              ref={localFileInputRef}
+              className="composer-file-input"
+              type="file"
+              multiple
+              onChange={handleLocalFileInputChange}
+            />
+
+            <button
+              type="button"
+              className={`composer-attach-btn ${activePopover === 'files' ? 'composer-btn-active' : ''}`}
+              onClick={() =>
+                setActivePopover((cur) => (cur === 'files' ? null : 'files'))
+              }
+              title="选择工作区文件 (@) 或本地代码/文本文件"
+              aria-label="添加文件"
+            >
+              <Paperclip size={15} />
+            </button>
+
             <button
               type="button"
               className="composer-attach-btn"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => imageInputRef.current?.click()}
               title="上传图片（也可直接粘贴 Ctrl/Cmd+V 或拖拽）"
               aria-label="上传图片"
             >
-              <ImagePlus size={16} />
+              <ImagePlus size={15} />
             </button>
+
+            {composerTarget === 'local' && !isRemote && (
+              <>
+                <button
+                  type="button"
+                  className={`composer-pill ${activePopover === 'model' ? 'composer-pill-open' : ''}`}
+                  onClick={() =>
+                    setActivePopover((cur) => (cur === 'model' ? null : 'model'))
+                  }
+                  title={`当前模型: ${activeModelName || '未配置'}（点击切换）`}
+                >
+                  <Cpu size={12} />
+                  <span className="composer-pill-text mono">{shortModelLabel}</span>
+                  <ChevronDown size={11} />
+                </button>
+
+                <button
+                  type="button"
+                  className={`composer-pill ${
+                    isThinkActive ? 'composer-pill-think-active' : ''
+                  } ${activePopover === 'think' ? 'composer-pill-open' : ''}`}
+                  onClick={() =>
+                    setActivePopover((cur) => (cur === 'think' ? null : 'think'))
+                  }
+                  title="切换 Think 思考推理深度"
+                >
+                  <Brain size={12} />
+                  <span className="composer-pill-text">{thinkShortLabel(reasoningEffort)}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`composer-pill ${
+                    approvalMode === 'yolo'
+                      ? 'composer-pill-yolo'
+                      : approvalMode !== 'default'
+                        ? 'composer-pill-auto'
+                        : ''
+                  } ${activePopover === 'approval' ? 'composer-pill-open' : ''}`}
+                  onClick={() =>
+                    setActivePopover((cur) => (cur === 'approval' ? null : 'approval'))
+                  }
+                  title={currentApprovalOption.desc}
+                >
+                  {renderApprovalIcon(approvalMode)}
+                  <span className="composer-pill-text">{currentApprovalOption.shortLabel}</span>
+                </button>
+              </>
+            )}
 
             {nodes.length > 0 && (
               <select
@@ -438,18 +1349,26 @@ export function StudioPane(props: StudioPaneProps) {
                 <span>Full</span>
               </label>
             )}
-            {isLocal && hasComposerMeta && (
-              <span className="composer-usage mono">
-                {threadData?.model ? `${threadData.model}` : ''}
-                {contextRatio !== null ? `${threadData?.model ? ' · ' : ''}ctx ${contextRatio}%` : ''}
-                {threadData?.usage
-                  ? `${threadData?.model || contextRatio !== null ? ' · ' : ''}${threadData.usage.inputTokens ?? 0}/${threadData.usage.outputTokens ?? 0}`
-                  : ''}
-              </span>
-            )}
           </div>
 
           <div className="composer-actions">
+            {showContextRing && !isRemote && (
+              <ContextRing threadData={threadData} configStatus={configStatus} />
+            )}
+
+            <button
+              type="button"
+              className={`composer-circle-btn composer-mic-btn ${
+                voiceListening ? 'composer-mic-btn-listening' : ''
+              }`}
+              onClick={toggleVoiceListening}
+              title={voiceListening ? '正在语音听写（点击停止）' : '语音输入'}
+              aria-label={voiceListening ? '停止语音输入' : '语音输入'}
+              aria-pressed={voiceListening}
+            >
+              {voiceListening ? <MicOff size={14} /> : <Mic size={15} />}
+            </button>
+
             {isRunning ? (
               <button
                 type="button"
@@ -465,7 +1384,7 @@ export function StudioPane(props: StudioPaneProps) {
                 type="button"
                 className="composer-circle-btn composer-send-btn"
                 disabled={!canSend}
-                onClick={props.onSend}
+                onClick={triggerSend}
                 title="发送 (Enter)"
                 aria-label="发送"
               >
@@ -529,6 +1448,14 @@ export function StudioPane(props: StudioPaneProps) {
           {currentWorkspace && (isLocal || isConnectedEmpty) && (
             <span className="pane-subtitle" title={currentWorkspace.rootPath}>
               {currentWorkspace.displayName}
+            </span>
+          )}
+          {isCliExternalActive && (
+            <span
+              className="pane-cli-pill mono"
+              title="该会话正在 CLI 终端中打开，Studio 自动同步最新输出；在此发送消息将自动基于当前上下文分叉续聊"
+            >
+              CLI 实时同步
             </span>
           )}
           {isRunning && <Loader2 size={13} className="spin text-muted" aria-label="运行中" />}
@@ -671,7 +1598,11 @@ export function StudioPane(props: StudioPaneProps) {
         </div>
       </header>
 
-      <div className={`pane-stream ${isDisconnectedEmpty || isConnectedEmpty ? 'pane-stream-centered' : ''}`}>
+      <div
+        ref={paneStreamRef}
+        onScroll={handleStreamScroll}
+        className={`pane-stream ${isDisconnectedEmpty || isConnectedEmpty ? 'pane-stream-centered' : ''}`}
+      >
         {historyGap && (
           <div className="gap-banner">
             <AlertTriangle size={14} />
@@ -775,39 +1706,75 @@ export function StudioPane(props: StudioPaneProps) {
           </div>
         ) : (
           <div className="stream-list">
-            {items.map((item) => {
+            {displaySegments.map((segment) => {
+              if (segment.kind === 'tool_group') {
+                return (
+                  <ToolGroupCard
+                    key={segment.id}
+                    items={segment.items}
+                    toolCount={segment.toolCount}
+                    thinkingCount={segment.thinkingCount}
+                    onLoadFullResult={isRemote ? props.onLoadFullResult : undefined}
+                  />
+                );
+              }
+
+              const item = segment.item;
               if (item.kind === 'user') {
                 const hasImages = Boolean(item.images && item.images.length > 0);
+                const { cleanText, fileBadges } = parseUserMessageDisplay(
+                  item.text,
+                  item.files,
+                );
+                const hasFiles = fileBadges.length > 0;
                 return (
                   <div key={item.id} className="msg-row msg-user">
-                    {hasImages ? (
+                    {hasImages || hasFiles ? (
                       <div className="msg-user-col">
-                        <div className="msg-user-images">
-                          {item.images!.map((img) => (
-                            <button
-                              key={img.id}
-                              type="button"
-                              className="msg-user-img-btn"
-                              onClick={() => setLightboxImage(img)}
-                              title="点击放大查看"
-                            >
-                              <img
-                                src={img.previewUrl}
-                                alt={img.filename || '附带图片'}
-                                className="msg-user-img"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                        {item.text && (
+                        {hasFiles && (
+                          <div className="msg-user-files">
+                            {fileBadges.map((fb) => (
+                              <span
+                                key={`${fb.source}:${fb.path}`}
+                                className="composer-file-chip mono"
+                                title={fb.path}
+                              >
+                                <FileCode2 size={12} className="text-accent shrink-0" />
+                                <span className="composer-file-chip-name">
+                                  {fb.path.split('/').pop() || fb.path}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {hasImages && (
+                          <div className="msg-user-images">
+                            {item.images!.map((img) => (
+                              <button
+                                key={img.id}
+                                type="button"
+                                className="msg-user-img-btn"
+                                onClick={() => setLightboxImage(img)}
+                                title="点击放大查看"
+                              >
+                                <img
+                                  src={img.previewUrl}
+                                  alt={img.filename || '附带图片'}
+                                  className="msg-user-img"
+                                />
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {cleanText && (
                           <div className="msg-bubble msg-bubble-user">
-                            <MarkdownView content={item.text} />
+                            <MarkdownView content={cleanText} />
                           </div>
                         )}
                       </div>
                     ) : (
                       <div className="msg-bubble msg-bubble-user">
-                        <MarkdownView content={item.text} />
+                        <MarkdownView content={cleanText || item.text} />
                       </div>
                     )}
                   </div>
@@ -826,7 +1793,7 @@ export function StudioPane(props: StudioPaneProps) {
                 return <ThinkingBlock key={item.id} text={item.text} />;
               }
               if (item.kind === 'diff' && item.diff && !item.resultText && !item.input) {
-                return <DiffView key={item.id} diff={item.diff} defaultExpanded />;
+                return <DiffView key={item.id} diff={item.diff} defaultExpanded={false} />;
               }
               if (item.kind === 'notice') {
                 return (

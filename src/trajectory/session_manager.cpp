@@ -2360,10 +2360,16 @@ ResumeOutcome SessionManager::ResumeAsNew(const ResumeRequest& request) {
                         "单发场(one_shot)不参与 resume:轨迹可审计读取,不续聊");
         }
     }
-    // 活锁在外进程:默认拒绝(§10.4 末段)。本进程的 active 已在上面拦了。
+    // 活锁在外进程:默认拒绝(§10.4 末段);若调用方显式允许 fork_if_locked
+    //(例如 Studio 向仍在 CLI 终端打开的会话发消息),先放过读侧折算并在第
+    // 5 步走 ResumeAsNewV3Locked 派生带完整上下文的新场,不碰源场写锁。
+    bool source_locked_externally = false;
     if (const auto holder = SessionLock::Inspect(source_dir); holder.has_value()) {
         if (ProbeLockHolder(*holder) == LockHolderState::Alive) {
-            return fail("resume.source_locked", "source session 仍被别的进程持写锁");
+            if (!request.fork_if_locked || options_.named_result_factory) {
+                return fail("resume.source_locked", "source session 仍被别的进程持写锁");
+            }
+            source_locked_externally = true;
         }
     }
     // ---- 源格式分派(session_switch 接线点 2/3):两回路并存,按源目录
@@ -2598,6 +2604,19 @@ ResumeOutcome SessionManager::ResumeAsNew(const ResumeRequest& request) {
     // 写不动,新场另开)。源格式与落点由此绑定:fork 只剩 v2 迁移与未来
     // 显式 fork 两处来路。
     if (outcome.source_is_v3) {
+        if (source_locked_externally) {
+            std::string previous_session_id = request.previous_session_id;
+            if (previous_session_id.empty() && !request.interactive) {
+                previous_session_id = source_id;
+            }
+            ResumeOutcome forked = ResumeAsNewV3Locked(
+                request, source_id, previous_session_id, source_run_id, source_last_event_id,
+                source_seq, std::move(outcome), has_chain_fold ? &chain_fold : nullptr);
+            if (forked.error_code.empty()) {
+                forked.forked_from_locked_source = true;
+            }
+            return forked;
+        }
         return ResumeInPlaceV3Locked(request, source_id, source_run_id, source_run_kind,
                                      std::move(outcome));
     }

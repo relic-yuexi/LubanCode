@@ -361,6 +361,9 @@ struct ResumeRequest {
     // previous_session_id 落 source。空串 = 让 manager 自取。
     std::string previous_session_id;
     ResumeBoundaryCommand boundary_command;  // interactive 时必填
+    // 源场被外部活进程持锁(例如 CLI 终端仍开着)时,v3 源不原地冲突,改为
+    // 走 ResumeAsNewV3Locked 派生带完整上下文链的新场(AppServer/Studio 用)。
+    bool fork_if_locked = false;
 };
 
 struct ResumeOutcome {
@@ -383,6 +386,7 @@ struct ResumeOutcome {
     std::string source_main_last_event_hash;
     std::uint64_t source_event_count = 0;
     bool source_truncated_tail = false;  // incomplete 前缀恢复(§3.3.2)
+    bool forked_from_locked_source = false;  // 源场活锁未放,已按 fork 新场续接
     // v3 源(session_switch 接线点 2/3,两回路按源目录格式分派):有效
     // 对话来自 ReadV3Ledger + ProjectModelContext 链投影,不是 v2 折叠;
     // runtime 侧据此走 v3 显示投影(RestoredHistoryView)。
