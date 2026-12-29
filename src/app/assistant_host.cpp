@@ -61,11 +61,17 @@
 #include "app_server/session_assembly.hpp"
 #include "channel/manager.hpp"  // DefaultChannelsStateRoot(W3 渠道面)
 #include "config/config.hpp"
+#include "config/model_catalog.hpp"
+#include "config/provider_catalog.hpp"
 #include "gateway/profile.hpp"
 #include "platform/paths.hpp"
 #include "platform/process.hpp"
+#include "runtime/assembly/builtin_tools.hpp"
+#include "tools/agent_tool.hpp"
+#include "tools/ask_user.hpp"
 #include "tools/path_utils.hpp"
 #include "tools/registry.hpp"
+#include "tools/todo_tool.hpp"
 #include "workspace/identity.hpp"
 
 namespace lubancode::app {
@@ -427,21 +433,87 @@ void OpenBrowserFor(const std::string& url) {
 
 class AssistantConfigState {
 public:
-    explicit AssistantConfigState(config::ConfigResult initial) : current_(std::move(initial)) {}
+    struct FullSnapshot {
+        config::ConfigResult config_result;
+        config::ProviderCatalog provider_catalog;
+        config::ModelCatalog model_catalog;
+        std::optional<std::string> live_model_override;
+        std::optional<std::string> live_effort_override;
+        lubancode::ApprovalMode approval_mode = lubancode::ApprovalMode::Default;
+    };
 
-    void Update(config::ConfigResult next) {
+    explicit AssistantConfigState(config::ConfigResult initial)
+        : current_(std::move(initial)),
+          provider_catalog_(config::LoadProviderCatalog()),
+          model_catalog_(config::LoadModelCatalog()) {}
+
+    void Update(config::ConfigResult next, bool clear_live_model = false) {
         std::lock_guard<std::mutex> lock(mutex_);
         current_ = std::move(next);
+        provider_catalog_ = config::LoadProviderCatalog();
+        model_catalog_ = config::LoadModelCatalog();
+        if (clear_live_model) {
+            live_model_override_.reset();
+        }
+    }
+
+    void SetLiveOverrides(std::optional<std::string> model,
+                          std::optional<std::string> effort,
+                          std::optional<lubancode::ApprovalMode> approval) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (model.has_value()) {
+            if (model->empty()) {
+                live_model_override_.reset();
+            } else {
+                live_model_override_ = std::move(*model);
+            }
+        }
+        if (effort.has_value()) {
+            live_effort_override_ = std::move(*effort);
+        }
+        if (approval.has_value()) {
+            approval_mode_ = *approval;
+        }
+    }
+
+    void ClearLiveEffort() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        live_effort_override_.reset();
     }
 
     config::ConfigResult Snapshot() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return current_;
+        config::ConfigResult out = current_;
+        if (live_model_override_.has_value() && !live_model_override_->empty()) {
+            out.config.model = *live_model_override_;
+        }
+        if (live_effort_override_.has_value()) {
+            out.config.think = *live_effort_override_;
+        }
+        return out;
+    }
+
+    FullSnapshot SnapshotFull() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        FullSnapshot snap{current_, provider_catalog_, model_catalog_, live_model_override_,
+                          live_effort_override_, approval_mode_};
+        if (snap.live_model_override.has_value() && !snap.live_model_override->empty()) {
+            snap.config_result.config.model = *snap.live_model_override;
+        }
+        if (snap.live_effort_override.has_value()) {
+            snap.config_result.config.think = *snap.live_effort_override;
+        }
+        return snap;
     }
 
 private:
     mutable std::mutex mutex_;
     config::ConfigResult current_;
+    config::ProviderCatalog provider_catalog_;
+    config::ModelCatalog model_catalog_;
+    std::optional<std::string> live_model_override_;
+    std::optional<std::string> live_effort_override_;
+    lubancode::ApprovalMode approval_mode_ = lubancode::ApprovalMode::Default;
 };
 
 // ---------------------------------------------------------------------------
@@ -453,6 +525,7 @@ private:
 constexpr const char* kMethodAssistantStatus = "assistant/status";
 constexpr const char* kMethodConfigStatus = "config/status";
 constexpr const char* kMethodConfigModelSet = "config/model/set";
+constexpr const char* kMethodConfigProviderSwitch = "config/provider/switch";
 constexpr const char* kMethodConfigTest = "config/test";
 // W2 任务/审批/补账方法面(全部 additive;名字表与 RegisterAssistantTaskMethods
 // 的注册清单同源)。
@@ -497,7 +570,10 @@ constexpr const char* kMethodWorkspaceList = "workspace/list";
 constexpr const char* kMethodWorkspaceAdd = "workspace/add";
 constexpr const char* kMethodWorkspaceRemove = "workspace/remove";
 constexpr const char* kMethodWorkspaceInspect = "workspace/inspect";
+constexpr const char* kMethodWorkspaceFiles = "workspace/files";
+constexpr const char* kMethodWorkspaceFileRead = "workspace/file/read";
 constexpr const char* kMethodThreadActive = "thread/active";
+constexpr const char* kMethodThreadPolicySet = "thread/policy/set";
 constexpr const char* kMethodPermissionRespond = "permission/respond";
 
 struct AssistantIdentity {
@@ -508,7 +584,59 @@ struct AssistantIdentity {
     std::int64_t started_at_ms = 0;
 };
 
-nlohmann::json BuildConfigStatus(const config::ConfigResult& config_result) {
+const config::ModelCatalogEntry* FindCatalogModelEntry(const config::ModelCatalog& catalog,
+                                                       const std::string& provider_name,
+                                                       const std::string& model_slug) {
+    if (model_slug.empty()) {
+        return nullptr;
+    }
+    if (!provider_name.empty()) {
+        if (const auto* exact = catalog.FindByProviderAndSlug(provider_name, model_slug);
+            exact != nullptr) {
+            return exact;
+        }
+    }
+    return catalog.FindBySlug(model_slug);
+}
+
+nlohmann::json BuildSupportedThinkLevelsJson(const config::ModelCatalogEntry* entry,
+                                             const std::vector<std::string>& provider_levels) {
+    nlohmann::json levels = nlohmann::json::array();
+    if (entry != nullptr && entry->reasoning.declined) {
+        return levels;
+    }
+    if (entry != nullptr && !entry->supported_think_levels.empty()) {
+        for (const auto& lv : entry->supported_think_levels) {
+            levels.push_back(nlohmann::json{{"effort", lv.effort}, {"description", lv.description}});
+        }
+        return levels;
+    }
+    if (entry != nullptr && !entry->reasoning.supported_efforts.empty()) {
+        for (const auto& eff : entry->reasoning.supported_efforts) {
+            levels.push_back(nlohmann::json{{"effort", eff}, {"description", std::string()}});
+        }
+        return levels;
+    }
+    if (!provider_levels.empty()) {
+        for (const auto& eff : provider_levels) {
+            levels.push_back(nlohmann::json{{"effort", eff}, {"description", std::string()}});
+        }
+        return levels;
+    }
+    // Undeclared / custom endpoint: expose standard neutral effort choices
+    for (const auto& [eff, desc] : std::vector<std::pair<const char*, const char*>>{
+             {"none", "关闭思考"},
+             {"low", "轻量推理"},
+             {"medium", "均衡推理"},
+             {"high", "深度推理"},
+             {"xhigh", "最高推理"}}) {
+        levels.push_back(nlohmann::json{{"effort", eff}, {"description", desc}});
+    }
+    return levels;
+}
+
+nlohmann::json BuildConfigStatus(const AssistantConfigState::FullSnapshot& snap) {
+    const config::ConfigResult& config_result = snap.config_result;
     const config::Config& config = config_result.config;
     const bool configured = config::RequireConfigured(config_result).has_value();
     const config::ProviderConfig* provider =
@@ -522,27 +650,193 @@ nlohmann::json BuildConfigStatus(const config::ConfigResult& config_result) {
                                    ? provider->key_env
                                    : std::string("LUBAN_API_KEY"));
     }
-    const bool key_configured = !config.auth_token.empty();
+    const bool key_configured =
+        config.auth_mode == config::ProviderAuthMode::None || !config.auth_token.empty();
     nlohmann::json presets = nlohmann::json::array();
     for (const auto& preset : config::UserAgentPresets()) {
         presets.push_back(
             nlohmann::json{{"id", preset.id}, {"name", preset.name}, {"value", preset.value}});
     }
-    return nlohmann::json{{"configured", configured},
-                          {"provider", config.active_provider},
-                          {"model", config.model},
-                          {"wire", config::ProviderWireName(config.wire)},
-                          {"baseUrl", config.base_url},
-                          {"apiKeyConfigured", key_configured},
-                          {"apiKeySource", key_source},
-                          {"userAgent", config::ResolveUserAgentValue(config.user_agent)},
-                          {"userAgentPresets", std::move(presets)}};
+
+    const std::string bound_provider =
+        config::BoundProviderName(config, config.active_provider);
+    const config::ModelCatalogEntry* active_entry =
+        FindCatalogModelEntry(snap.model_catalog,
+                              bound_provider.empty() ? config.active_provider : bound_provider,
+                              config.model);
+    const std::size_t context_window_tokens =
+        (active_entry != nullptr && active_entry->context_window_tokens.has_value() &&
+         *active_entry->context_window_tokens > 0)
+            ? *active_entry->context_window_tokens
+            : (config.context_window_tokens > 0 ? config.context_window_tokens
+                                                : config::kDefaultContextWindowTokens);
+    const bool thinking_declined = active_entry != nullptr && active_entry->reasoning.declined;
+
+    auto collect_models_for_provider = [&](const std::string& prov_name,
+                                           config::Wire prov_wire,
+                                           const std::string& prov_base_url,
+                                           const std::string& current_model) {
+        nlohmann::json models_arr = nlohmann::json::array();
+        std::vector<std::string> seen_ids;
+        const auto add_model = [&](const std::string& id, const std::string& display_name,
+                                   const std::string& desc, std::size_t ctx_tokens,
+                                   const std::string& default_think) {
+            if (id.empty()) return;
+            if (std::find(seen_ids.begin(), seen_ids.end(), id) != seen_ids.end()) return;
+            seen_ids.push_back(id);
+            const auto* cat_entry = FindCatalogModelEntry(snap.model_catalog, prov_name, id);
+            const std::size_t resolved_ctx =
+                ctx_tokens > 0
+                    ? ctx_tokens
+                    : (cat_entry != nullptr && cat_entry->context_window_tokens.has_value()
+                           ? *cat_entry->context_window_tokens
+                           : std::size_t{0});
+            models_arr.push_back(nlohmann::json{
+                {"id", id},
+                {"name", display_name.empty() ? id : display_name},
+                {"description", desc},
+                {"contextWindowTokens", resolved_ctx},
+                {"defaultThink", default_think},
+                {"supportedThinkLevels", BuildSupportedThinkLevelsJson(cat_entry, {})},
+            });
+        };
+
+        if (!current_model.empty()) {
+            const auto* cur_cat = FindCatalogModelEntry(snap.model_catalog, prov_name, current_model);
+            add_model(current_model,
+                      cur_cat != nullptr && !cur_cat->display_name.empty() ? cur_cat->display_name
+                                                                           : current_model,
+                      cur_cat != nullptr ? cur_cat->description : std::string(),
+                      cur_cat != nullptr && cur_cat->context_window_tokens.has_value()
+                          ? *cur_cat->context_window_tokens
+                          : std::size_t{0},
+                      cur_cat != nullptr ? cur_cat->default_think : std::string());
+        }
+
+        const config::ProviderPreset* matched_preset =
+            !prov_name.empty() ? snap.provider_catalog.FindProvider(prov_name) : nullptr;
+        if (matched_preset == nullptr && !prov_base_url.empty()) {
+            for (const auto& preset : snap.provider_catalog.providers) {
+                if (preset.wire == prov_wire && preset.base_url == prov_base_url) {
+                    matched_preset = &preset;
+                    break;
+                }
+            }
+        }
+        if (matched_preset != nullptr) {
+            for (const auto& m : matched_preset->models) {
+                add_model(m.id, m.name, m.description,
+                          m.context_window_tokens.value_or(0), m.default_think);
+            }
+        }
+        for (const auto& entry : snap.model_catalog.models) {
+            if (!prov_name.empty() && entry.provider_id == prov_name) {
+                add_model(entry.slug, entry.display_name, entry.description,
+                          entry.context_window_tokens.value_or(0), entry.default_think);
+            }
+        }
+        return models_arr;
+    };
+
+    nlohmann::json providers_json = nlohmann::json::array();
+    for (const auto& p : config.providers) {
+        bool p_key_ok = p.auth == config::ProviderAuthMode::None || !p.api_key.empty();
+        if (!p_key_ok && p.auth == config::ProviderAuthMode::Env && !p.key_env.empty()) {
+            const char* env_v = std::getenv(p.key_env.c_str());
+            p_key_ok = (env_v != nullptr && *env_v != '\0');
+        }
+        const bool is_active = (p.name == config.active_provider);
+        const std::string p_model = is_active && !config.model.empty() ? config.model : p.model;
+        providers_json.push_back(nlohmann::json{
+            {"name", p.name},
+            {"model", p_model},
+            {"wire", config::ProviderWireName(p.wire)},
+            {"baseUrl", p.base_url},
+            {"authMode", config::ProviderAuthModeName(p.auth)},
+            {"keyEnv", p.key_env},
+            {"apiKeyConfigured", p_key_ok},
+            {"reasoningEffort", is_active ? config.think : p.model_reasoning_effort},
+            {"contextWindowTokens", p.context_window_tokens},
+            {"active", is_active},
+            {"models", collect_models_for_provider(p.name, p.wire, p.base_url, p_model)},
+        });
+    }
+
+    nlohmann::json catalog_models = collect_models_for_provider(
+        config.active_provider, config.wire, config.base_url, config.model);
+    if (catalog_models.size() <= 1) {
+        // Also surface wire-compatible builtin preset models so users with custom
+        // gateway baseUrl can still pick common models in one click.
+        std::vector<std::string> seen;
+        for (const auto& item : catalog_models) {
+            if (item.contains("id") && item["id"].is_string()) {
+                seen.push_back(item["id"].get<std::string>());
+            }
+        }
+        for (const auto& preset : snap.provider_catalog.providers) {
+            if (preset.wire != config.wire) continue;
+            for (const auto& m : preset.models) {
+                if (m.id.empty() ||
+                    std::find(seen.begin(), seen.end(), m.id) != seen.end()) {
+                    continue;
+                }
+                seen.push_back(m.id);
+                const auto* cat_entry = FindCatalogModelEntry(snap.model_catalog, preset.id, m.id);
+                catalog_models.push_back(nlohmann::json{
+                    {"id", m.id},
+                    {"name", m.name.empty() ? m.id : m.name},
+                    {"description", m.description},
+                    {"providerPreset", preset.name},
+                    {"contextWindowTokens", m.context_window_tokens.value_or(0)},
+                    {"defaultThink", m.default_think},
+                    {"supportedThinkLevels", BuildSupportedThinkLevelsJson(cat_entry, {})},
+                });
+                if (catalog_models.size() >= 24) break;
+            }
+            if (catalog_models.size() >= 24) break;
+        }
+    }
+
+    nlohmann::json provider_presets = nlohmann::json::array();
+    for (const auto& preset : snap.provider_catalog.providers) {
+        provider_presets.push_back(nlohmann::json{
+            {"id", preset.id},
+            {"name", preset.name},
+            {"description", preset.description},
+            {"wire", config::ProviderWireName(preset.wire)},
+            {"baseUrl", preset.base_url},
+            {"keyEnv", preset.key_env},
+            {"defaultModel", preset.default_model},
+        });
+    }
+
+    return nlohmann::json{
+        {"configured", configured},
+        {"provider", config.active_provider},
+        {"model", config.model},
+        {"wire", config::ProviderWireName(config.wire)},
+        {"baseUrl", config.base_url},
+        {"apiKeyConfigured", key_configured},
+        {"apiKeySource", key_source},
+        {"userAgent", config::ResolveUserAgentValue(config.user_agent)},
+        {"userAgentPresets", std::move(presets)},
+        {"reasoningEffort", config.think},
+        {"approvalMode", ApprovalModeMachineName(snap.approval_mode)},
+        {"contextWindowTokens", context_window_tokens},
+        {"thinkingDeclined", thinking_declined},
+        {"supportedThinkLevels",
+         BuildSupportedThinkLevelsJson(active_entry, config.provider_think_levels)},
+        {"providers", std::move(providers_json)},
+        {"catalogModels", std::move(catalog_models)},
+        {"providerPresets", std::move(provider_presets)},
+    };
 }
 
 void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                               const std::shared_ptr<AssistantConfigState>& config_state,
                               const AssistantIdentity& identity,
                               const std::shared_ptr<AssistantAutomationFace>& task_face,
+                              const std::shared_ptr<RebuildableBackend>& chat_backend,
                               const std::shared_ptr<RebuildableBackend>& automation_backend,
                               const std::shared_ptr<AssistantRemoteFacade>& remote_facade) {
     // assistant/status:实例健康快照(页头用;停止助理走既有 shutdown)。
@@ -589,15 +883,16 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                 return app_server::MakeError(request.id, app_server::kErrInvalidParams,
                                              "config/status: params 须是对象");
             }
-            return app_server::MakeResult(request.id, BuildConfigStatus(config_state->Snapshot()));
+            return app_server::MakeResult(request.id,
+                                          BuildConfigStatus(config_state->SnapshotFull()));
         });
 
     // config/model/set:定点保存模型配置(provider 名缺省 "assistant")。
     // 保存与连接检查分开(§五:"测试连接失败与配置保存成功分开显示")。
     dispatcher.RegisterMethod(
         kMethodConfigModelSet,
-        [config_state, automation_backend](const app_server::IncomingRequest& request,
-                                           app_server::DispatchContext&)
+        [config_state, chat_backend, automation_backend](
+            const app_server::IncomingRequest& request, app_server::DispatchContext&)
             -> std::optional<nlohmann::json> {
             const nlohmann::json& params = request.params;
             if (!params.is_object()) {
@@ -613,14 +908,25 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
             const config::ConfigResult snapshot = config_state->Snapshot();
             std::string target_name = read_string("name");
             if (target_name.empty()) {
-                target_name = "assistant";
+                target_name = !snapshot.config.active_provider.empty()
+                                  ? snapshot.config.active_provider
+                                  : std::string("assistant");
             }
             const config::ProviderConfig* existing =
                 config::FindProvider(snapshot.config.providers, target_name);
             config::ProviderConfig provider = existing != nullptr ? *existing : config::ProviderConfig{};
             provider.name = target_name;
-            provider.base_url = read_string("baseUrl");
-            provider.model = read_string("model");
+            const std::string given_base_url = read_string("baseUrl");
+            if (!given_base_url.empty()) {
+                provider.base_url = given_base_url;
+            }
+            const std::string given_model = read_string("model");
+            if (!given_model.empty()) {
+                provider.model = given_model;
+            }
+            if (params.contains("reasoningEffort") && params["reasoningEffort"].is_string()) {
+                provider.model_reasoning_effort = params["reasoningEffort"].get<std::string>();
+            }
             const std::string wire_name = read_string("wire");
             if (!wire_name.empty()) {
                 const auto wire = config::ParseProviderWire(wire_name);
@@ -645,9 +951,13 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                 }
                 provider.user_agent = config::ResolveUserAgentValue(raw_ua);
             }
+            const std::string auth_mode_str = read_string("authMode");
             const std::string api_key = read_string("apiKey");
             const std::string key_env = read_string("keyEnv");
-            if (!api_key.empty()) {
+            if (auth_mode_str == "none") {
+                provider.auth = config::ProviderAuthMode::None;
+                provider.key_env.clear();
+            } else if (!api_key.empty()) {
                 provider.auth = config::ProviderAuthMode::Inline;
                 provider.api_key = api_key;
             } else if (!key_env.empty()) {
@@ -677,13 +987,17 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
                                                  activated.error(),
                                              nlohmann::json{{"code", "config_write_failed"}});
             }
-            // 活配置换血:新开 thread 吃新账;已开 thread 的材料不动(冻结
-            // 合同,§六——改配置不追改在途请求)。任务泵的 backend 同步
-            // 换内芯(下一次任务执行生效,在飞不追改);模型名经泵的
-            // model_provider 每次执行取活账。
+            if (params.contains("reasoningEffort") && params["reasoningEffort"].is_string()) {
+                config_state->SetLiveOverrides(std::nullopt,
+                                               params["reasoningEffort"].get<std::string>(),
+                                               std::nullopt);
+            }
             const auto reloaded = config::LoadFromEnv();
             if (reloaded.has_value()) {
-                config_state->Update(*reloaded);
+                config_state->Update(*reloaded, /*clear_live_model=*/true);
+                if (chat_backend != nullptr) {
+                    chat_backend->Rebuild(reloaded->config);
+                }
                 if (automation_backend != nullptr) {
                     automation_backend->Rebuild(reloaded->config);
                 }
@@ -694,12 +1008,136 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
             result["model"] = provider.model;
             result["userAgent"] = provider.user_agent;
             result["savedTo"] = saved->path;
-            // HC-07:已替换未确认耐久照实带上(换名已生效,断电耐久没确认),
-            // 不冒充全绿也不冒充没写成。
             if (saved->outcome == platform::WriteOutcome::CommittedDurabilityUnconfirmed) {
                 result["durability"] = "unconfirmed";
             }
             return app_server::MakeResult(request.id, std::move(result));
+        });
+
+    // config/provider/switch:对话框快捷切换 Provider / 模型 / Think 推理档位 / 默认审批模式。
+    dispatcher.RegisterMethod(
+        kMethodConfigProviderSwitch,
+        [config_state, chat_backend, automation_backend](
+            const app_server::IncomingRequest& request, app_server::DispatchContext&)
+            -> std::optional<nlohmann::json> {
+            const nlohmann::json& params = request.params;
+            if (!params.is_object()) {
+                return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                             "config/provider/switch: params 须是对象");
+            }
+            const config::ConfigResult snapshot = config_state->Snapshot();
+            std::string target_provider = snapshot.config.active_provider;
+            bool provider_changed = false;
+
+            if (params.contains("provider") && !params["provider"].is_null()) {
+                if (!params["provider"].is_string()) {
+                    return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                                 "config/provider/switch: provider 须是字符串");
+                }
+                const std::string req_prov = params["provider"].get<std::string>();
+                if (!req_prov.empty() && req_prov != snapshot.config.active_provider) {
+                    if (config::FindProvider(snapshot.config.providers, req_prov) == nullptr) {
+                        return app_server::MakeError(
+                            request.id, app_server::kErrInvalidParams,
+                            "config/provider/switch: 未找到已配置的 provider: " + req_prov);
+                    }
+                    const auto activated = config::SetActiveProviderInGlobalConfig(req_prov);
+                    if (!activated.has_value()) {
+                        return app_server::MakeError(
+                            request.id, app_server::kErrInternalError,
+                            "config/provider/switch: 切换 provider 失败——" + activated.error());
+                    }
+                    target_provider = req_prov;
+                    provider_changed = true;
+                    config_state->ClearLiveEffort();
+                }
+            }
+
+            std::optional<std::string> next_live_model;
+            if (provider_changed) {
+                next_live_model = std::string();  // clear previous model override
+            }
+            if (params.contains("model") && !params["model"].is_null()) {
+                if (!params["model"].is_string()) {
+                    return app_server::MakeError(request.id, app_server::kErrInvalidParams,
+                                                 "config/provider/switch: model 须是字符串");
+                }
+                const std::string req_model = params["model"].get<std::string>();
+                if (!req_model.empty()) {
+                    next_live_model = req_model;
+                    if (const auto global_path = config::GlobalConfigFilePath();
+                        global_path.has_value()) {
+                        bool updated_in_provider = false;
+                        if (!target_provider.empty()) {
+                            const auto up = config::UpdateProviderModelInConfigFile(
+                                *global_path, target_provider, req_model);
+                            updated_in_provider = up.has_value() && *up;
+                        }
+                        if (!updated_in_provider) {
+                            (void)config::UpdateModelInConfigFile(*global_path, req_model);
+                        }
+                        if (const auto catalog_path = config::ModelCatalogPath();
+                            catalog_path.has_value()) {
+                            (void)config::RememberModelChoiceInCatalog(
+                                *catalog_path, target_provider, req_model, req_model);
+                        }
+                    }
+                }
+            }
+
+            std::optional<std::string> next_effort;
+            if (params.contains("reasoningEffort") && !params["reasoningEffort"].is_null()) {
+                if (!params["reasoningEffort"].is_string()) {
+                    return app_server::MakeError(
+                        request.id, app_server::kErrInvalidParams,
+                        "config/provider/switch: reasoningEffort 须是字符串");
+                }
+                const std::string req_effort = params["reasoningEffort"].get<std::string>();
+                next_effort = req_effort;
+                if (!target_provider.empty()) {
+                    const auto latest = config::LoadFromEnv();
+                    if (latest.has_value()) {
+                        if (const auto* existing =
+                                config::FindProvider(latest->config.providers, target_provider);
+                            existing != nullptr) {
+                            config::ProviderConfig updated = *existing;
+                            updated.model_reasoning_effort = req_effort;
+                            (void)config::ReplaceProviderInGlobalConfig(target_provider, updated);
+                        }
+                    }
+                }
+            }
+
+            std::optional<lubancode::ApprovalMode> next_approval;
+            if (params.contains("approvalMode") && !params["approvalMode"].is_null()) {
+                if (!params["approvalMode"].is_string()) {
+                    return app_server::MakeError(
+                        request.id, app_server::kErrInvalidParams,
+                        "config/provider/switch: approvalMode 须是字符串");
+                }
+                const auto parsed =
+                    ParseApprovalMode(params["approvalMode"].get<std::string>());
+                if (!parsed.has_value()) {
+                    return app_server::MakeError(
+                        request.id, app_server::kErrInvalidParams,
+                        "config/provider/switch: approvalMode 仅支持 default|accept_edits|auto|dont_ask|yolo");
+                }
+                next_approval = *parsed;
+            }
+
+            const auto reloaded = config::LoadFromEnv();
+            if (reloaded.has_value()) {
+                config_state->Update(*reloaded, /*clear_live_model=*/false);
+                if (chat_backend != nullptr) {
+                    chat_backend->Rebuild(reloaded->config);
+                }
+                if (automation_backend != nullptr) {
+                    automation_backend->Rebuild(reloaded->config);
+                }
+            }
+            config_state->SetLiveOverrides(next_live_model, next_effort, next_approval);
+            return app_server::MakeResult(request.id,
+                                          BuildConfigStatus(config_state->SnapshotFull()));
         });
 
     // config/test:端点连通检查(如实:只验 TCP 可达,不冒充"鉴权通过")。
@@ -738,8 +1176,6 @@ void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
             const std::future_status status = probe.wait_for(std::chrono::seconds(8));
             nlohmann::json result = nlohmann::json::object();
             if (status == std::future_status::timeout) {
-                // async 的探测线程可能还吊在 connect 上——future 析构会等它;
-                // 这里到点就答,不等(线程由运行时收)。
                 result["reachable"] = false;
                 result["detail"] = "8 秒内连不上 " + host + ":" + std::to_string(port);
             } else {
@@ -767,6 +1203,7 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodAssistantStatus);
     capabilities["methods"].push_back(kMethodConfigStatus);
     capabilities["methods"].push_back(kMethodConfigModelSet);
+    capabilities["methods"].push_back(kMethodConfigProviderSwitch);
     capabilities["methods"].push_back(kMethodConfigTest);
     // W2:任务/审批/补账方法面(方法在;任务面不可用时回稳定错误,
     // 页面对 pending 方法不画可点控件——可用性走 assistant/status)。
@@ -808,7 +1245,10 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodWorkspaceAdd);
     capabilities["methods"].push_back(kMethodWorkspaceRemove);
     capabilities["methods"].push_back(kMethodWorkspaceInspect);
+    capabilities["methods"].push_back(kMethodWorkspaceFiles);
+    capabilities["methods"].push_back(kMethodWorkspaceFileRead);
     capabilities["methods"].push_back(kMethodThreadActive);
+    capabilities["methods"].push_back(kMethodThreadPolicySet);
     capabilities["methods"].push_back(kMethodPermissionRespond);
     return result;
 }
@@ -1022,23 +1462,61 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     }
 
     // ---- 6. AppServer(助理模式) ----
+    class SharedBackendProxy final : public api::Backend {
+    public:
+        explicit SharedBackendProxy(std::shared_ptr<RebuildableBackend> shared)
+            : shared_(std::move(shared)) {}
+
+        std::expected<void, api::Error> send_stream(
+            const api::Request& request,
+            const std::function<void(const api::StreamEvent&)>& on_event,
+            const std::atomic<bool>* cancel = nullptr) override {
+            return shared_->send_stream(request, on_event, cancel);
+        }
+        std::string SerializeForDiagnostics(const api::Request& request) const override {
+            return shared_->SerializeForDiagnostics(request);
+        }
+        std::expected<std::optional<api::ModelInputSnapshot>, std::string> PrepareModelInput(
+            const api::Request& request) const override {
+            return shared_->PrepareModelInput(request);
+        }
+        api::PreparedWireRequest PrepareWireRequest(const api::Request& request) const override {
+            return shared_->PrepareWireRequest(request);
+        }
+        std::optional<api::WireMessageMap> BuildWireMessageMap(
+            const api::Request& request) const override {
+            return shared_->BuildWireMessageMap(request);
+        }
+        EffectiveOutputLimit GetEffectiveOutputLimit(const api::Request& request) const override {
+            return shared_->GetEffectiveOutputLimit(request);
+        }
+        void ForceMaxOutputTokensOverride(api::Request& request, int tokens) const override {
+            shared_->ForceMaxOutputTokensOverride(request, tokens);
+        }
+
+    private:
+        std::shared_ptr<RebuildableBackend> shared_;
+    };
+
+    struct SubagentRegistryPool {
+        std::mutex mutex;
+        std::vector<std::unique_ptr<tools::ToolRegistry>> owned;
+
+        tools::ToolRegistry* Adopt(std::unique_ptr<tools::ToolRegistry> reg) {
+            std::lock_guard<std::mutex> lock(mutex);
+            owned.push_back(std::move(reg));
+            return owned.back().get();
+        }
+    };
+
+    // Outlive app_server::Server so all active/subagent threads can safely borrow references.
+    auto chat_backend = std::make_shared<RebuildableBackend>(config_state->Snapshot().config);
+    auto subagent_pool = std::make_shared<SubagentRegistryPool>();
+
     app_server::ServerOptions server_options;
     server_options.workspaces_dir = *state_root + "/workspaces";
     server_options.cwd = platform::CurrentDirUtf8();
-    switch (config_result->config.wire) {
-        case config::Wire::Anthropic:
-            server_options.session_wire = "anthropic";
-            break;
-        case config::Wire::Responses:
-            server_options.session_wire = "responses";
-            break;
-        case config::Wire::ChatCompletions:
-            server_options.session_wire = "chat";
-            break;
-        case config::Wire::GoogleGenerateContent:
-            server_options.session_wire = "google-generate-content";
-            break;
-    }
+    server_options.session_wire = config::ProviderWireName(config_result->config.wire);
     server_options.session_model = config_result->config.model;
     // 助理模式不设 connection_snapshot:首配流程会改配置,启动冻结的快照
     // 会误导;当前连接真值走 config/status(活账)。
@@ -1048,24 +1526,89 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // W0 断线合同:Detached——关标签/刷新/断 WS 只撤订阅,不取消已受理
     // 工作;停止任务是 turn/interrupt,停止助理是 shutdown。
     server_options.work_lifetime = app_server::ServerOptions::WorkLifetime::Detached;
-    // 活配置装配:一场 thread 一次,吃当时的快照(首配后新场用新账)。
-    // 无部署档 = 显式零工具默认档(与 RunAppServerMode 同规矩;助理的
-    // 工具面扩编是后续批次,不冒充)。
-    server_options.assembly_factory = [config_state](const std::string& cwd_utf8) {
-        auto snapshot = std::make_shared<config::Config>(config_state->Snapshot().config);
-        app_server::SessionAssemblyRequest request;
-        request.cwd_utf8 = cwd_utf8;
-        request.config = snapshot.get();
-        request.backend_factory = [snapshot]() { return BuildBackend(*snapshot); };
-        request.registry_factory = [cwd_utf8]() {
-            return BuildSessionCwdToolRegistry(cwd_utf8);
+    server_options.live_turn_policy =
+        [config_state](const std::string& model_override,
+                       const std::optional<std::string>& effort_override) {
+            const auto snap = config_state->SnapshotFull();
+            const config::Config& cfg = snap.config_result.config;
+            app_server::ServerOptions::LiveTurnPolicy policy;
+            const std::string bound = config::BoundProviderName(cfg, cfg.active_provider);
+            policy.provider = bound.empty() ? cfg.active_provider : bound;
+            policy.wire = config::ProviderWireName(cfg.wire);
+            policy.model = !model_override.empty() ? model_override : cfg.model;
+            policy.reasoning_effort =
+                effort_override.has_value() ? *effort_override : cfg.think;
+            policy.approval_mode = snap.approval_mode;
+            policy.context_window_tokens =
+                cfg.context_window_tokens > 0 ? cfg.context_window_tokens
+                                              : config::kDefaultContextWindowTokens;
+            if (const auto* entry =
+                    FindCatalogModelEntry(snap.model_catalog, policy.provider, policy.model);
+                entry != nullptr) {
+                policy.reasoning = config::AdaptReasoningForWire(entry->reasoning, cfg.wire);
+                policy.model_instructions = entry->base_instructions;
+                if (entry->context_window_tokens.has_value() &&
+                    *entry->context_window_tokens > 0) {
+                    policy.context_window_tokens = *entry->context_window_tokens;
+                }
+            }
+            return policy;
         };
-        request.system_prompt =
-            agent::DefaultPersona() +
-            "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
-        request.max_steps_per_turn = app_server::ResolveMaxStepsPerTurn(config_state->Snapshot());
-        return app_server::AssembleSession(std::move(request));
-    };
+    // 活配置装配:shared RebuildableBackend 保证会话中途切 provider 立即生效;
+    // 工具表包含 cwd 绑定的核心工具 + web_fetch + todo_write + ask_user + agent(子代理)。
+    server_options.assembly_factory =
+        [config_state, chat_backend, subagent_pool](const std::string& cwd_utf8) {
+            const auto full_snap = config_state->SnapshotFull();
+            auto snapshot = std::make_shared<config::Config>(full_snap.config_result.config);
+            app_server::SessionAssemblyRequest request;
+            request.cwd_utf8 = cwd_utf8;
+            request.config = snapshot.get();
+            request.backend_factory = [chat_backend]() {
+                return std::make_unique<SharedBackendProxy>(chat_backend);
+            };
+            request.registry_factory = [cwd_utf8, chat_backend, subagent_pool, snapshot,
+                                        full_snap]() {
+                auto main_reg = BuildSessionCwdToolRegistry(cwd_utf8);
+                if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
+                    main_reg->Register(std::move(wf));
+                }
+                auto todo_state = std::make_shared<tools::TodoListState>();
+                main_reg->Register(std::make_unique<tools::TodoWriteTool>(todo_state));
+                main_reg->Register(std::make_unique<tools::AskUserTool>(tools::AskUserHandler{}));
+
+                auto sub_reg_owned = BuildSessionCwdToolRegistry(cwd_utf8);
+                if (auto wf = runtime::assembly::CreateLocalTool("web_fetch"); wf != nullptr) {
+                    sub_reg_owned->Register(std::move(wf));
+                }
+                sub_reg_owned->Register(std::make_unique<tools::TodoWriteTool>(
+                    std::make_shared<tools::TodoListState>()));
+                tools::ToolRegistry* sub_reg_ptr = subagent_pool->Adopt(std::move(sub_reg_owned));
+
+                // Explore subagents use sub_reg_ptr with AgentTool's built-in ExploreAllows
+                // read-only tool_filter, preserving SessionCwdTool cwd resolution for read_file & search.
+                const int sub_steps =
+                    snapshot->subagent.max_steps_per_turn.value_or(
+                        app_server::ResolveMaxStepsPerTurn(full_snap.config_result));
+                auto agent_tool = std::make_unique<tools::AgentTool>(
+                    *chat_backend, *sub_reg_ptr, cwd_utf8, snapshot->model, sub_steps,
+                    std::string());
+                agent_tool->SetContextWindowTokens(snapshot->context_window_tokens);
+                agent_tool->SetDispatchGovernance(
+                    snapshot->subagent.max_active.value_or(config::kDefaultSubagentMaxActive),
+                    snapshot->subagent.max_depth.value_or(config::kDefaultSubagentMaxDepth),
+                    snapshot->subagent.max_children_per_task.value_or(0),
+                    snapshot->subagent.max_tree_nodes.value_or(0));
+                sub_reg_ptr->Register(std::make_unique<tools::AgentDispatchTool>(*agent_tool));
+                main_reg->Register(std::move(agent_tool));
+                return main_reg;
+            };
+            request.system_prompt =
+                agent::DefaultPersona() +
+                "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
+            request.max_steps_per_turn =
+                app_server::ResolveMaxStepsPerTurn(full_snap.config_result);
+            return app_server::AssembleSession(std::move(request));
+        };
     const AssistantIdentity identity{boot_id, profile, web_server.actual_port(),
                                      platform::CurrentDirUtf8(), started_at_ms};
 
@@ -1232,11 +1775,11 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     auto proactive_face = std::make_shared<AssistantProactiveFace>(std::move(proactive_options));
 
     server_options.extra_method_registrar =
-        [config_state, identity, task_face, automation_backend,
+        [config_state, identity, task_face, chat_backend, automation_backend,
          channel_face, remote_facade, workspace_face, proactive_face,
          server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
-                                     automation_backend, remote_facade);
+                                     chat_backend, automation_backend, remote_facade);
             RegisterAssistantTaskMethods(dispatcher, task_face);
             RegisterAssistantChannelMethods(dispatcher, channel_face);
             RegisterAssistantRemoteMethods(dispatcher, remote_facade);
@@ -1320,7 +1863,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
 
     app_server::Server server(
         std::move(server_options),
-        [config_state]() { return BuildBackend(config_state->Snapshot().config); },
+        [chat_backend]() { return std::make_unique<SharedBackendProxy>(chat_backend); },
         nullptr);
     server_holder->store(&server, std::memory_order_release);
 

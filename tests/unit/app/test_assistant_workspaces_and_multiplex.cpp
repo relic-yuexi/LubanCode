@@ -22,6 +22,7 @@
 #include "platform/paths.hpp"
 #include "platform/process.hpp"
 #include "runtime/interaction_broker.hpp"
+#include "tools/agent_tool.hpp"
 #include "tools/registry.hpp"
 #include "tools/tool.hpp"
 
@@ -419,3 +420,352 @@ TEST_CASE("ParseCliArgs: assistant --studio flag") {
         CHECK(parsed.action == lubancode::app::CliAction::BadAssistant);
     }
 }
+
+TEST_CASE("AssistantWorkspaceFace: workspace/files and workspace/file/read with containment & binary checks") {
+    TempDirGuard tmp("lubancode-ws-files");
+    const fs::path state_root = tmp.path() / "state";
+    const fs::path workspaces_root = state_root / "workspaces";
+    const fs::path profile_dir = state_root / "assistant" / "default";
+    const fs::path repo_dir = tmp.path() / "project";
+    fs::create_directories(repo_dir / "src");
+    fs::create_directories(tmp.path() / "outside");
+
+    {
+        std::ofstream out(repo_dir / "src" / "hello.cpp", std::ios::binary);
+        out << "int answer() { return 42; }\n";
+    }
+    {
+        std::ofstream out(repo_dir / "README.md", std::ios::binary);
+        out << "# Demo Project\n";
+    }
+    {
+        std::ofstream out(repo_dir / "blob.bin", std::ios::binary);
+        const char bytes[] = {'A', 'B', '\0', 'C'};
+        out.write(bytes, sizeof(bytes));
+    }
+    {
+        std::ofstream out(tmp.path() / "outside" / "secret.txt", std::ios::binary);
+        out << "top-secret";
+    }
+
+    lubancode::app::AssistantWorkspaceFace::Options opts;
+    opts.workspaces_root = workspaces_root;
+    opts.state_root = state_root;
+    opts.profile_dir = profile_dir;
+    lubancode::app::AssistantWorkspaceFace face(std::move(opts));
+
+    int err_code = 0;
+    std::string err_msg;
+    const nlohmann::json added = face.HandleWorkspaceAdd(
+        nlohmann::json{{"path", lubancode::platform::PathToUtf8(repo_dir)}}, err_code, err_msg);
+    REQUIRE(err_code == 0);
+    const std::string ws_key = added["workspace"]["workspaceKey"].get<std::string>();
+
+    // Fuzzy file search
+    const nlohmann::json found = face.HandleWorkspaceFiles(
+        nlohmann::json{{"workspaceKey", ws_key}, {"query", "hello"}, {"limit", 10}},
+        err_code, err_msg);
+    REQUIRE(err_code == 0);
+    REQUIRE(found["files"].is_array());
+    REQUIRE_FALSE(found["files"].empty());
+    CHECK(found["files"][0]["path"] == "src/hello.cpp");
+
+    // Read UTF-8 file inside workspace
+    const nlohmann::json read_ok = face.HandleWorkspaceFileRead(
+        nlohmann::json{{"workspaceKey", ws_key}, {"filePath", "src/hello.cpp"}},
+        err_code, err_msg);
+    REQUIRE(err_code == 0);
+    CHECK(read_ok["path"] == "src/hello.cpp");
+    CHECK(read_ok["content"].get<std::string>().find("return 42") != std::string::npos);
+    CHECK_FALSE(read_ok["truncated"].get<bool>());
+
+    // Reject path traversal outside workspace root
+    err_code = 0;
+    err_msg.clear();
+    (void)face.HandleWorkspaceFileRead(
+        nlohmann::json{{"workspaceKey", ws_key}, {"filePath", "../outside/secret.txt"}},
+        err_code, err_msg);
+    CHECK(err_code == lubancode::app_server::kErrInvalidParams);
+
+    // Reject binary file with NUL bytes
+    err_code = 0;
+    err_msg.clear();
+    (void)face.HandleWorkspaceFileRead(
+        nlohmann::json{{"workspaceKey", ws_key}, {"filePath", "blob.bin"}},
+        err_code, err_msg);
+    CHECK(err_code == lubancode::app_server::kErrInvalidParams);
+}
+
+TEST_CASE("Server: YOLO approvalMode, model/reasoningEffort overrides, and turn/context metrics") {
+    TempDirGuard tmp("lubancode-srv-yolo-policy");
+
+    struct PolicyInspectBackend final : public lubancode::api::Backend {
+        std::string* seen_model = nullptr;
+        std::string* seen_effort = nullptr;
+        std::atomic<int> calls{0};
+
+        std::expected<void, lubancode::api::Error> send_stream(
+            const lubancode::api::Request& req,
+            const std::function<void(const lubancode::api::StreamEvent&)>& on_event,
+            const std::atomic<bool>*) override {
+            const int step = calls.fetch_add(1);
+            if (step == 0) {
+                if (seen_model != nullptr) *seen_model = req.model;
+                if (seen_effort != nullptr) *seen_effort = req.reasoning_effort;
+                on_event(lubancode::api::MessageStart{"m-0", req.model});
+                on_event(lubancode::api::ToolUseStart{0, "tu-yolo", "confirm_dummy"});
+                on_event(lubancode::api::ToolUseInputDelta{0, "{}"});
+                on_event(lubancode::api::ContentBlockDone{0, "tu-yolo"});
+                on_event(lubancode::api::MessageDone{
+                    "tool_use", lubancode::api::Usage{120, 30, 0, 0, 0}, true});
+            } else {
+                on_event(lubancode::api::MessageStart{"m-1", req.model});
+                on_event(lubancode::api::TextDelta{"auto-approved!"});
+                on_event(lubancode::api::ContentBlockDone{0});
+                on_event(lubancode::api::MessageDone{
+                    "end_turn", lubancode::api::Usage{150, 20, 0, 0, 0}, true});
+            }
+            return {};
+        }
+    };
+
+    std::string captured_model;
+    std::string captured_effort;
+
+    lubancode::app_server::ServerOptions opts;
+    opts.workspaces_dir = lubancode::platform::PathToUtf8(tmp.path() / "workspaces");
+    opts.cwd = lubancode::platform::PathToUtf8(tmp.path());
+    opts.approval_timeout_ms = 2000;
+
+    auto server = std::make_unique<lubancode::app_server::Server>(
+        std::move(opts),
+        [&] {
+            auto b = std::make_unique<PolicyInspectBackend>();
+            b->seen_model = &captured_model;
+            b->seen_effort = &captured_effort;
+            return b;
+        },
+        [] {
+            auto reg = std::make_unique<lubancode::tools::ToolRegistry>();
+            reg->Register(std::make_unique<ConfirmRequiredDummyTool>());
+            return reg;
+        });
+
+    std::mutex events_mutex;
+    std::vector<std::pair<std::string, nlohmann::json>> events;
+    auto conn = std::make_unique<lubancode::app_server::StdioConnection>(
+        server->dispatcher_handle(),
+        [](const std::string&) {},
+        [] { return std::string(); });
+    conn->SetEventQueuedObserverForTest(
+        [&](std::string_view method, const nlohmann::json& params) {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.emplace_back(std::string(method), params);
+        });
+    server->AttachForTest(std::move(conn));
+
+    std::string err_code;
+    const nlohmann::json started = server->HandleThreadStart(
+        nlohmann::json{{"cwd", lubancode::platform::PathToUtf8(tmp.path())}}, err_code);
+    REQUIRE(err_code.empty());
+    const std::string thread_id = started["threadId"].get<std::string>();
+
+    // Initialize dispatcher handshake so protocol methods (thread/policy/set & thread/read) work end-to-end
+    lubancode::app_server::DispatchContext dctx;
+    (void)server->dispatcher().HandleRequest(
+        lubancode::app_server::IncomingRequest{1, "initialize", nlohmann::json::object()}, dctx);
+    server->dispatcher().HandleNotification(
+        lubancode::app_server::IncomingNotification{"initialized", nlohmann::json::object()}, dctx);
+
+    const auto policy_out = server->dispatcher().HandleRequest(
+        lubancode::app_server::IncomingRequest{
+            2,
+            "thread/policy/set",
+            nlohmann::json{{"threadId", thread_id},
+                           {"model", "claude-sonnet-4-5"},
+                           {"reasoningEffort", "high"},
+                           {"approvalMode", "yolo"}}},
+        dctx);
+    REQUIRE(policy_out.outbound.size() == 1);
+    const nlohmann::json policy_resp = nlohmann::json::parse(policy_out.outbound[0]);
+    CHECK(policy_resp["result"]["approvalMode"] == "yolo");
+
+    const nlohmann::json completed =
+        server->HandleTurnStart(thread_id, "run under yolo", {}, err_code);
+    REQUIRE(err_code.empty());
+    CHECK(completed["status"] == "success");
+    CHECK(captured_model == "claude-sonnet-4-5");
+    CHECK(captured_effort == "high");
+
+    bool saw_permission_request = false;
+    bool saw_context_fields = false;
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        for (const auto& [method, params] : events) {
+            if (method == "permission/request") {
+                saw_permission_request = true;
+            }
+            if (method == "turn/context" && params.contains("context")) {
+                const auto& ctx = params["context"];
+                if (ctx.contains("usedTokens") && ctx.contains("limitTokens") &&
+                    ctx.contains("ratio")) {
+                    saw_context_fields = true;
+                }
+            }
+        }
+    }
+    CHECK_FALSE(saw_permission_request);
+    CHECK(saw_context_fields);
+
+    const auto read_out = server->dispatcher().HandleRequest(
+        lubancode::app_server::IncomingRequest{
+            3, "thread/read", nlohmann::json{{"threadId", thread_id}, {"lastSeq", 0}}},
+        dctx);
+    REQUIRE(read_out.outbound.size() == 1);
+    const nlohmann::json read_resp = nlohmann::json::parse(read_out.outbound[0]);
+    REQUIRE(read_resp.contains("result"));
+    CHECK(read_resp["result"].contains("contextSummary"));
+    CHECK(read_resp["result"]["contextSummary"].contains("windowTokens"));
+
+    server->HandleThreadStop(thread_id, err_code);
+}
+
+TEST_CASE("Server: AgentTool subagent execution emits subordinate child events and step/tool counts") {
+    TempDirGuard tmp("lubancode-srv-subagent");
+
+    class ReadOnlyEchoTool final : public lubancode::tools::Tool {
+    public:
+        std::string name() const override { return "echo_probe"; }
+        std::string description() const override { return "Read-only probe tool"; }
+        nlohmann::json input_schema() const override {
+            return nlohmann::json{{"type", "object"}, {"properties", nlohmann::json::object()}};
+        }
+        bool needs_confirm() const override { return false; }
+        lubancode::tools::Tool::Result execute(const nlohmann::json&) override {
+            return lubancode::tools::Tool::Result::Text("probe-ok");
+        }
+    };
+
+    class SubagentScriptBackend final : public lubancode::api::Backend {
+    public:
+        explicit SubagentScriptBackend(std::shared_ptr<std::atomic<int>> shared_step)
+            : step_(std::move(shared_step)) {}
+
+        std::expected<void, lubancode::api::Error> send_stream(
+            const lubancode::api::Request&,
+            const std::function<void(const lubancode::api::StreamEvent&)>& on_event,
+            const std::atomic<bool>*) override {
+            const int s = step_->fetch_add(1);
+            on_event(lubancode::api::MessageStart{"m-" + std::to_string(s), "fake-sub"});
+            if (s == 0) {
+                // Parent calls "agent" tool
+                on_event(lubancode::api::ToolUseStart{0, "call-sub-1", "agent"});
+                on_event(lubancode::api::ToolUseInputDelta{
+                    0, R"({"title":"Inspect codebase","prompt":"Run echo_probe"})"});
+                on_event(lubancode::api::ContentBlockDone{0, "call-sub-1"});
+                on_event(lubancode::api::MessageDone{"tool_use", {}, true});
+            } else if (s == 1) {
+                // Subordinate subagent calls "echo_probe"
+                on_event(lubancode::api::ToolUseStart{0, "sub-child-1", "echo_probe"});
+                on_event(lubancode::api::ToolUseInputDelta{0, "{}"});
+                on_event(lubancode::api::ContentBlockDone{0, "sub-child-1"});
+                on_event(lubancode::api::MessageDone{"tool_use", {}, true});
+            } else if (s == 2) {
+                // Subordinate subagent finishes with report
+                on_event(lubancode::api::TextDelta{"Subagent report ready."});
+                on_event(lubancode::api::ContentBlockDone{0});
+                on_event(lubancode::api::MessageDone{"end_turn", {}, true});
+            } else {
+                // Parent finishes turn
+                on_event(lubancode::api::TextDelta{"All done."});
+                on_event(lubancode::api::ContentBlockDone{0});
+                on_event(lubancode::api::MessageDone{"end_turn", {}, true});
+            }
+            return {};
+        }
+
+    private:
+        std::shared_ptr<std::atomic<int>> step_;
+    };
+
+    auto shared_step = std::make_shared<std::atomic<int>>(0);
+    auto shared_sub_backend = std::make_shared<SubagentScriptBackend>(shared_step);
+    auto child_reg = std::make_shared<lubancode::tools::ToolRegistry>();
+    child_reg->Register(std::make_unique<ReadOnlyEchoTool>());
+    const std::string cwd_utf8 = lubancode::platform::PathToUtf8(tmp.path());
+
+    lubancode::app_server::ServerOptions opts;
+    opts.workspaces_dir = lubancode::platform::PathToUtf8(tmp.path() / "workspaces");
+    opts.cwd = cwd_utf8;
+
+    auto server = std::make_unique<lubancode::app_server::Server>(
+        std::move(opts),
+        [shared_step] { return std::make_unique<SubagentScriptBackend>(shared_step); },
+        [shared_sub_backend, child_reg, cwd_utf8] {
+            auto reg = std::make_unique<lubancode::tools::ToolRegistry>();
+            reg->Register(std::make_unique<ReadOnlyEchoTool>());
+            reg->Register(std::make_unique<lubancode::tools::AgentTool>(
+                *shared_sub_backend, *child_reg, cwd_utf8));
+            return reg;
+        });
+
+    std::mutex events_mutex;
+    std::vector<std::pair<std::string, nlohmann::json>> events;
+    auto conn = std::make_unique<lubancode::app_server::StdioConnection>(
+        server->dispatcher_handle(),
+        [](const std::string&) {},
+        [] { return std::string(); });
+    conn->SetEventQueuedObserverForTest(
+        [&](std::string_view method, const nlohmann::json& params) {
+            std::lock_guard<std::mutex> lock(events_mutex);
+            events.emplace_back(std::string(method), params);
+        });
+    server->AttachForTest(std::move(conn));
+
+    std::string err_code;
+    const nlohmann::json started = server->HandleThreadStart(
+        nlohmann::json{{"cwd", lubancode::platform::PathToUtf8(tmp.path())}}, err_code);
+    REQUIRE(err_code.empty());
+    const std::string thread_id = started["threadId"].get<std::string>();
+
+    const nlohmann::json completed =
+        server->HandleTurnStart(thread_id, "delegate to subagent", {}, err_code);
+    REQUIRE(err_code.empty());
+    CHECK(completed["status"] == "success");
+
+    std::string parent_agent_item_id;
+    bool saw_subordinate_child_start = false;
+    bool saw_parent_subagent_counts = false;
+    {
+        std::lock_guard<std::mutex> lock(events_mutex);
+        for (const auto& [method, params] : events) {
+            if (method == "item/started" && params.contains("item")) {
+                const auto& item = params["item"];
+                if (item.value("tool", std::string()) == "agent" &&
+                    !item.value("subordinate", false)) {
+                    parent_agent_item_id = item.value("id", std::string());
+                }
+                if (item.value("tool", std::string()) == "echo_probe" &&
+                    item.value("subordinate", false)) {
+                    saw_subordinate_child_start = true;
+                    CHECK(item.value("parentItemId", std::string()) == parent_agent_item_id);
+                }
+            }
+            if (method == "item/completed" && params.contains("item")) {
+                const auto& item = params["item"];
+                if (!parent_agent_item_id.empty() &&
+                    item.value("id", std::string()) == parent_agent_item_id) {
+                    saw_parent_subagent_counts =
+                        item.value("subagentSteps", 0) >= 1 &&
+                        item.value("subagentTools", 0) == 1;
+                }
+            }
+        }
+    }
+    CHECK_FALSE(parent_agent_item_id.empty());
+    CHECK(saw_subordinate_child_start);
+    CHECK(saw_parent_subagent_counts);
+
+    server->HandleThreadStop(thread_id, err_code);
+}
+

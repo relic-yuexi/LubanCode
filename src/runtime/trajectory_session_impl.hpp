@@ -54,6 +54,9 @@ struct TrajectorySessionLedger::Impl {
     std::function<std::optional<std::string>()> workflow_node_start_fault;
     // --continue 启动路的 resume 投影(没 resume 为空)。
     bool launch_resumed = false;
+    bool launch_resumed_forked_from_locked = false;
+    std::string launch_resume_error_code;
+    std::string launch_resume_error_message;
     std::vector<api::Message> launch_resume_history;
     // 上下文预算单 P1:--continue 折叠出的控制态(resume 成功才有值)。
     std::optional<trajectory::ReplayControlState> launch_resume_control;

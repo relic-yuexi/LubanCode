@@ -238,3 +238,424 @@ describe('draft image attachments', () => {
     expect(state.draftImages['empty:primary']).toEqual([]);
   });
 });
+
+describe('CLI external session auto-refresh & fork-on-lock resume', () => {
+  it('returns forked resumedThreadId + mapped history items when source is locked in CLI, and tolerates active_thread', async () => {
+    const rpc = vi.fn().mockResolvedValueOnce({
+      threadId: 'cli-source-1',
+      resumed: true,
+      resumedThreadId: 'forked-2',
+      forkedFromLocked: true,
+      lastSeq: 6,
+      sourceFormat: 'v3',
+      items: [
+        {
+          kind: 'message',
+          seq: 2,
+          messageId: 'm-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'hello from cli' }],
+        },
+      ],
+    });
+
+    const res = await ensureThreadResumedBeforeTurn({
+      threadId: 'cli-source-1',
+      isActive: false,
+      rpc,
+    });
+    expect(res.resumed).toBe(true);
+    expect(res.threadId).toBe('forked-2');
+    expect(res.forkedFromLocked).toBe(true);
+    expect(res.items).toHaveLength(1);
+    expect(res.items?.[0].text).toBe('hello from cli');
+
+    const activeRpc = vi.fn().mockRejectedValueOnce(new Error('thread/resume: active_thread'));
+    const alreadyActive = await ensureThreadResumedBeforeTurn({
+      threadId: 't-already',
+      isActive: false,
+      rpc: activeRpc,
+    });
+    expect(alreadyActive.resumed).toBe(false);
+    expect(alreadyActive.threadId).toBe('t-already');
+  });
+
+  it('skips redundant background HYDRATE_THREAD_HISTORY updates and protects in-flight local turns', () => {
+    let state = createInitialStudioState();
+    const initialItems = [
+      { id: 'hist-m1-0', kind: 'user' as const, role: 'user' as const, text: 'hi', status: 'succeeded' as const },
+    ];
+    state = studioReducer(state, {
+      type: 'HYDRATE_THREAD_HISTORY',
+      threadId: 't-cli',
+      lastSeq: 3,
+      sourceFormat: 'v3',
+      items: initialItems,
+    });
+
+    // Identical background poll returns exact same state reference (no re-render)
+    const unchanged = studioReducer(state, {
+      type: 'HYDRATE_THREAD_HISTORY',
+      threadId: 't-cli',
+      lastSeq: 3,
+      sourceFormat: 'v3',
+      items: [...initialItems],
+      background: true,
+    });
+    expect(unchanged).toBe(state);
+
+    // New CLI message updates threadData immediately
+    const updatedItems = [
+      ...initialItems,
+      { id: 'hist-m2-0', kind: 'assistant' as const, role: 'assistant' as const, text: 'reply from cli', status: 'succeeded' as const },
+    ];
+    const refreshed = studioReducer(state, {
+      type: 'HYDRATE_THREAD_HISTORY',
+      threadId: 't-cli',
+      lastSeq: 5,
+      sourceFormat: 'v3',
+      items: updatedItems,
+      background: true,
+    });
+    expect(refreshed).not.toBe(state);
+    expect(refreshed.threadData['t-cli'].items).toHaveLength(2);
+
+    // While a local Studio turn is running, background poll must not overwrite stream
+    const runningState = studioReducer(refreshed, {
+      type: 'RPC_EVENT',
+      method: 'turn/started',
+      params: { threadId: 't-cli', turnId: 'turn-1' },
+    });
+    const ignoredDuringTurn = studioReducer(runningState, {
+      type: 'HYDRATE_THREAD_HISTORY',
+      threadId: 't-cli',
+      lastSeq: 99,
+      sourceFormat: 'v3',
+      items: [],
+      background: true,
+    });
+    expect(ignoredDuringTurn).toBe(runningState);
+  });
+});
+
+describe('consecutive tool call folding (groupStreamItemsForDisplay)', () => {
+  it('collapses consecutive tool calls and interleaved thinking blocks into a single tool_group segment', async () => {
+    const { groupStreamItemsForDisplay, mapHistoryItemsToStream } = await import('./state');
+
+    const mapped = mapHistoryItemsToStream(
+      't-cli-live',
+      [
+        {
+          kind: 'message',
+          seq: 1,
+          messageId: 'u1',
+          role: 'user',
+          content: [{ type: 'text', text: 'check repo' }],
+        },
+        {
+          kind: 'message',
+          seq: 2,
+          messageId: 'a1',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', text: 'checking files' },
+            { type: 'tool_use', id: 'call-1', name: 'read_file', input: { path: 'README.md' } },
+          ],
+        },
+        {
+          kind: 'message',
+          seq: 3,
+          messageId: 'tr1',
+          role: 'user',
+          content: [{ type: 'tool_result', toolUseId: 'call-1', content: '# LubanCode' }],
+        },
+        {
+          kind: 'message',
+          seq: 4,
+          messageId: 'a2',
+          role: 'assistant',
+          content: [
+            { type: 'thinking', text: 'running tests' },
+            { type: 'tool_use', id: 'call-2', name: 'run_command', input: { command: 'npm test' } },
+          ],
+        },
+      ],
+      { externalActive: true },
+    );
+
+    // Trailing unresolved tool_use in live CLI session is marked running
+    const lastTool = mapped.find((it) => it.id === 'call-2');
+    expect(lastTool?.status).toBe('running');
+
+    const segments = groupStreamItemsForDisplay(mapped);
+    expect(segments).toHaveLength(2);
+    expect(segments[0].kind).toBe('item');
+    expect(segments[1].kind).toBe('tool_group');
+    if (segments[1].kind === 'tool_group') {
+      expect(segments[1].toolCount).toBe(2);
+      expect(segments[1].thinkingCount).toBe(2);
+      expect(segments[1].items).toHaveLength(4);
+    }
+  });
+
+  it('keeps standalone thinking blocks without tools as regular items', async () => {
+    const { groupStreamItemsForDisplay } = await import('./state');
+    const segments = groupStreamItemsForDisplay([
+      { id: 'u1', kind: 'user', text: 'hi', status: 'succeeded' },
+      { id: 'th1', kind: 'thinking', text: 'just thinking', status: 'succeeded' },
+      { id: 'a1', kind: 'assistant', text: 'hello!', status: 'succeeded' },
+    ]);
+    expect(segments.map((s) => s.kind)).toEqual(['item', 'item', 'item']);
+  });
+});
+
+describe('context ring metrics, file attachments, Think/YOLO policies, and subagent aggregation', () => {
+  it('computes context metrics from projectedTokens/windowTokens, usage fallback, and contextSummary', async () => {
+    const {
+      computeContextMetrics,
+      extractContextFromSummary,
+      formatCompactTokenCount,
+    } = await import('./state');
+
+    let state = createInitialStudioState({ showContextRing: true });
+    expect(state.showContextRing).toBe(true);
+    state = studioReducer(state, { type: 'SET_SHOW_CONTEXT_RING', show: false });
+    expect(state.showContextRing).toBe(false);
+
+    // Normalize projectedTokens / windowTokens from C++ turn/context event
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'turn/context',
+      params: {
+        threadId: 't-ctx',
+        turnId: 'turn-1',
+        context: { projectedTokens: 192_000, windowTokens: 256_000 },
+      },
+    });
+    const m1 = computeContextMetrics(state.threadData['t-ctx'], null);
+    expect(m1.usedTokens).toBe(192_000);
+    expect(m1.limitTokens).toBe(256_000);
+    expect(m1.percent).toBe(75);
+    expect(m1.level).toBe('warn');
+    expect(formatCompactTokenCount(m1.usedTokens)).toBe('192k');
+
+    // Usage fallback when turn/context had projectedTokens = 0
+    let state2 = createInitialStudioState();
+    state2 = studioReducer(state2, {
+      type: 'RPC_EVENT',
+      method: 'turn/usage',
+      params: {
+        threadId: 't-u',
+        usage: { inputTokens: 92_000, outputTokens: 3_000, cacheReadTokens: 0, cacheCreationTokens: 0 },
+      },
+    });
+    const m2 = computeContextMetrics(state2.threadData['t-u'], {
+      configured: true,
+      contextWindowTokens: 100_000,
+    });
+    expect(m2.usedTokens).toBe(95_000);
+    expect(m2.percent).toBe(95);
+    expect(m2.level).toBe('critical');
+
+    const summaryCtx = extractContextFromSummary({
+      estimatedContextTokens: 12_800,
+      windowTokens: 128_000,
+    });
+    expect(summaryCtx?.usedTokens).toBe(12_800);
+    expect(summaryCtx?.limitTokens).toBe(128_000);
+    expect(summaryCtx?.ratio).toBeCloseTo(0.1);
+  });
+
+  it('manages draft file attachments with deduplication and formats structured prompt blocks', async () => {
+    const { formatPromptWithFileAttachments } = await import('./state');
+    let state = createInitialStudioState();
+    const f1 = {
+      id: 'wf-1',
+      path: 'src/main.cpp',
+      source: 'workspace' as const,
+      sizeBytes: 42,
+      content: 'int main() { return 0; }',
+    };
+    const f1Updated = {
+      id: 'wf-2',
+      path: 'src/main.cpp',
+      source: 'workspace' as const,
+      sizeBytes: 48,
+      content: 'int main() { return 1; }',
+    };
+    const f2 = {
+      id: 'lf-1',
+      path: 'notes.md',
+      source: 'local' as const,
+      sizeBytes: 10,
+      content: '# Todo',
+      truncated: true,
+    };
+
+    state = studioReducer(state, {
+      type: 'ADD_DRAFT_FILES',
+      key: 'local:t1',
+      files: [f1, f2],
+    });
+    expect(state.draftFiles['local:t1']).toHaveLength(2);
+
+    // Same source + path updates in place rather than duplicating
+    state = studioReducer(state, {
+      type: 'ADD_DRAFT_FILES',
+      key: 'local:t1',
+      files: [f1Updated],
+    });
+    expect(state.draftFiles['local:t1']).toHaveLength(2);
+    expect(state.draftFiles['local:t1'][0].content).toContain('return 1');
+
+    const formatted = formatPromptWithFileAttachments(
+      'Explain these files',
+      state.draftFiles['local:t1'],
+    );
+    expect(formatted).toContain('<attached_file path="src/main.cpp">');
+    expect(formatted).toContain('<attached_local_file name="notes.md" truncated="true">');
+    expect(formatted).toContain('Explain these files');
+
+    state = studioReducer(state, {
+      type: 'REMOVE_DRAFT_FILE',
+      key: 'local:t1',
+      fileId: 'wf-2',
+    });
+    expect(state.draftFiles['local:t1']).toHaveLength(1);
+
+    state = studioReducer(state, { type: 'CLEAR_DRAFT_FILES', key: 'local:t1' });
+    expect(state.draftFiles['local:t1']).toEqual([]);
+  });
+
+  it('tracks Think reasoningEffort and YOLO approvalMode per pane', () => {
+    let state = createInitialStudioState({
+      approvalMode: 'yolo',
+      reasoningEffort: 'high',
+    });
+    expect(state.composerApprovalMode.primary).toBe('yolo');
+    expect(state.composerReasoningEffort.primary).toBe('high');
+
+    state = studioReducer(state, {
+      type: 'SET_COMPOSER_APPROVAL_MODE',
+      paneId: 'secondary',
+      mode: 'accept_edits',
+    });
+    expect(state.composerApprovalMode.primary).toBe('yolo');
+    expect(state.composerApprovalMode.secondary).toBe('accept_edits');
+
+    state = studioReducer(state, {
+      type: 'SET_COMPOSER_REASONING_EFFORT',
+      effort: 'xhigh',
+    });
+    expect(state.composerReasoningEffort).toEqual({ primary: 'xhigh', secondary: 'xhigh' });
+  });
+
+  it('aggregates subordinate subagent child tools and deltas onto the parent subagent item without top-level stream pollution', () => {
+    let state = createInitialStudioState();
+
+    // Outer subagent tool call starts
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'item/started',
+      params: {
+        threadId: 't-sub',
+        turnId: 'turn-1',
+        item: {
+          id: 'sub-item-1',
+          type: 'tool',
+          tool: 'agent',
+          input: {
+            agent_type: 'Explore',
+            description: '检索协议注册表',
+            prompt: 'Search protocol registrations in src/app_server',
+          },
+        },
+      },
+    });
+
+    // Subordinate child tool starts
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'item/started',
+      params: {
+        threadId: 't-sub',
+        turnId: 'turn-1',
+        item: {
+          id: 'child-tool-1',
+          type: 'tool',
+          tool: 'grep',
+          subordinate: true,
+          parentItemId: 'sub-item-1',
+          subagentSteps: 1,
+          subagentTools: 1,
+          input: { pattern: 'RegisterMethod' },
+        },
+      },
+    });
+
+    // Subordinate child text delta streams
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'item/delta',
+      params: {
+        threadId: 't-sub',
+        turnId: 'turn-1',
+        itemId: 'child-text-1',
+        delta: 'Found 14 registered methods...',
+        subordinate: true,
+        parentItemId: 'sub-item-1',
+      },
+    });
+
+    // Subordinate child tool completes
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'item/completed',
+      params: {
+        threadId: 't-sub',
+        turnId: 'turn-1',
+        item: {
+          id: 'child-tool-1',
+          subordinate: true,
+          parentItemId: 'sub-item-1',
+          result: 'src/app_server/server.cpp:620',
+          isError: false,
+        },
+      },
+    });
+
+    // Outer subagent completes
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'item/completed',
+      params: {
+        threadId: 't-sub',
+        turnId: 'turn-1',
+        item: {
+          id: 'sub-item-1',
+          result: '已检索完所有协议注册点。',
+          isError: false,
+          subagentSteps: 2,
+          subagentTools: 1,
+        },
+      },
+    });
+
+    const items = state.threadData['t-sub'].items;
+    expect(items).toHaveLength(1);
+    expect(items[0].id).toBe('sub-item-1');
+    expect(items[0].status).toBe('succeeded');
+    expect(items[0].subagentSteps).toBe(2);
+    expect(items[0].subagentTools).toBe(1);
+    expect(items[0].subagentLiveText).toContain('Found 14 registered methods');
+    expect(items[0].subagentChildTools).toHaveLength(1);
+    expect(items[0].subagentChildTools?.[0]).toMatchObject({
+      id: 'child-tool-1',
+      toolName: 'grep',
+      inputSummary: 'RegisterMethod',
+      status: 'succeeded',
+    });
+  });
+});
+
+

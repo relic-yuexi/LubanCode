@@ -239,6 +239,7 @@ std::expected<TrajectorySessionLedger, std::string> TrajectorySessionLedger::Ope
             trajectory::ResumeRequest resume;
             resume.source_session_id = source_id;
             resume.interactive = false;  // 启动路没有旧 requested 可指
+            resume.fork_if_locked = options.resume_fork_if_locked;
             const auto resumed = impl.manager->ResumeAsNew(resume);
             if (options.require_v3_resume && !resumed.error_code.empty()) {
                 return std::unexpected(resumed.error_code + ": " + resumed.message);
@@ -247,6 +248,7 @@ std::expected<TrajectorySessionLedger, std::string> TrajectorySessionLedger::Ope
                 impl.active = impl.manager->active();
                 impl.main_run_id = impl.active->manifest.main_run_id;
                 impl.launch_resumed = true;
+                impl.launch_resumed_forked_from_locked = resumed.forked_from_locked_source;
                 // 上下文预算单 P1:控制态整份留底——预算恢复裁决与交互
                 // /resume 走同一只仲裁(装配层 ApplyResumedContextWindow)。
                 impl.launch_resume_control = resumed.control;
@@ -260,7 +262,11 @@ std::expected<TrajectorySessionLedger, std::string> TrajectorySessionLedger::Ope
                 // 已过,这里再读一次是纯读路径(文件小,OS 缓存兜着);
                 // 读不动给空 view,不拦 resume 本身。
                 if (resumed.source_is_v3) {
-                    impl.launch_restored_view = ProjectRestoredHistory(resumed.source_v3_stream);
+                    const std::filesystem::path view_stream =
+                        resumed.forked_from_locked_source && impl.active != nullptr
+                            ? impl.active->directory.v3_stream_path()
+                            : resumed.source_v3_stream;
+                    impl.launch_restored_view = ProjectRestoredHistory(view_stream);
                 }
                 TrajectorySessionLedger ledger;
                 ledger.impl_ = std::make_unique<Impl>(std::move(impl));
@@ -317,6 +323,11 @@ std::expected<TrajectorySessionLedger, std::string> TrajectorySessionLedger::Ope
             }
             // resume 失败回落普通开张:源场坏不拦人开新会话(明错留给
             // /doctor trajectory 查),与旧路 --continue 找不到档不报错同门。
+            impl.launch_resume_error_code = resumed.error_code;
+            impl.launch_resume_error_message = resumed.message;
+            } else {
+                impl.launch_resume_error_code = "resume.soul_snapshot_corrupt";
+                impl.launch_resume_error_message = impl.launch_resume_soul_error;
             }
         }
     }
@@ -861,6 +872,18 @@ std::string TrajectorySessionLedger::UpdateApprovalMode(ApprovalMode mode) {
 
 bool TrajectorySessionLedger::resumed_at_launch() const {
     return impl_ != nullptr && impl_->launch_resumed;
+}
+
+bool TrajectorySessionLedger::launch_resumed_forked_from_locked() const {
+    return impl_ != nullptr && impl_->launch_resumed_forked_from_locked;
+}
+
+std::string TrajectorySessionLedger::launch_resume_reject_code() const {
+    return impl_ != nullptr ? impl_->launch_resume_error_code : std::string();
+}
+
+std::string TrajectorySessionLedger::launch_resume_reject_message() const {
+    return impl_ != nullptr ? impl_->launch_resume_error_message : std::string();
 }
 
 std::string TrajectorySessionLedger::launch_resume_source_session_id() const {

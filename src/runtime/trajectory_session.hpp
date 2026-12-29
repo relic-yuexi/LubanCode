@@ -164,6 +164,7 @@ public:
         // (quiet_if_none 语义,与旧路 --continue 一致)。
         bool resume_at_launch = false;
         bool require_v3_resume = false;
+        bool resume_fork_if_locked = false;
         std::string resume_source_session_id;
         // 单发轨迹断档单:one_shot 一场置 true——main run 写 run_kind=
         // one_shot(manifest/信封/run.started 三处同源),resume 候选排除。
@@ -343,6 +344,9 @@ public:
     // --continue 启动路开出来的场是不是 resume(装配层据此把折叠投影灌进
     // loop 的 history 并打"已恢复 N 条"一行)。
     bool resumed_at_launch() const;
+    bool launch_resumed_forked_from_locked() const;
+    std::string launch_resume_reject_code() const;
+    std::string launch_resume_reject_message() const;
     // 启动路 resume 的直接来源场 id(manifest.previous_session_id;没
     // resume 给空)。AppServer 接 v3 第一棒:SessionService 用它把来源场
     // 的操作台账种进新场——新 sessionId 不洗掉旧意图(§4.2 沿来源链识

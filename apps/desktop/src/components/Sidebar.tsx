@@ -353,6 +353,11 @@ export function Sidebar(props: SidebarProps) {
                                 </span>
                               )}
                               <span className="thread-title">{label}</span>
+                              {t.externalActive && (
+                                <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
+                                  CLI
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -390,6 +395,11 @@ export function Sidebar(props: SidebarProps) {
                             </span>
                           )}
                           <span className="thread-title">{label}</span>
+                          {t.externalActive && (
+                            <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
+                              CLI
+                            </span>
+                          )}
                         </button>
                       );
                     })}

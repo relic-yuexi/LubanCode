@@ -64,6 +64,16 @@ public:
     nlohmann::json HandleWorkspaceInspect(const nlohmann::json& params, int& err_code,
                                           std::string& err_msg);
 
+    // workspace/files: lists non-ignored files in a workspace (git ls-files or
+    // bounded directory walk) with optional query filtering for @-file picker.
+    nlohmann::json HandleWorkspaceFiles(const nlohmann::json& params, int& err_code,
+                                        std::string& err_msg);
+
+    // workspace/file/read: bounded UTF-8 text preview read for a file inside
+    // a workspace root (rejects path traversal, symlinks/reparse points, and NUL).
+    nlohmann::json HandleWorkspaceFileRead(const nlohmann::json& params, int& err_code,
+                                           std::string& err_msg);
+
 private:
     struct PinnedEntry {
         std::string workspace_key;
@@ -92,6 +102,9 @@ private:
     std::filesystem::path RegistryPath() const;
     bool LoadRegistryLocked(std::vector<PinnedEntry>& out, std::string& err_msg) const;
     bool SaveRegistryLocked(const std::vector<PinnedEntry>& entries, std::string& err_msg) const;
+    bool ResolveWorkspaceRoot(const nlohmann::json& params, const char* method_name,
+                              std::string& out_workspace_key, std::string& out_root_path,
+                              int& err_code, std::string& err_msg) const;
 
     EventSink CopyEventSink() const;
     ActiveThreadsProvider CopyActiveThreadsProvider() const;
@@ -105,8 +118,8 @@ private:
     mutable std::mutex registry_mutex_;
 };
 
-// Registers workspace/list, workspace/add, workspace/remove, workspace/inspect
-// on dispatcher (assistant/studio mode).
+// Registers workspace/list, workspace/add, workspace/remove, workspace/inspect,
+// workspace/files, workspace/file/read on dispatcher (assistant/studio mode).
 void RegisterAssistantWorkspaceMethods(app_server::Dispatcher& dispatcher,
                                        const std::shared_ptr<AssistantWorkspaceFace>& face);
 

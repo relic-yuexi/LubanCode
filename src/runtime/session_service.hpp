@@ -79,6 +79,7 @@ struct SessionLaunchRequest {
     // Explicit embedded recovery: refuse absent/bad/non-v3 sources, never create
     // a replacement session. Existing CLI quiet-continue behavior stays default.
     bool require_v3_resume = false;
+    bool resume_fork_if_locked = false;
     std::string resume_source_session_id;
 
     // 单发场(单发轨迹断档单):main run 记 run_kind=one_shot,resume
