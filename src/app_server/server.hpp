@@ -226,6 +226,13 @@ struct ServerOptions {
     // v3 请求账 identity.provider 的真值(cli_app 折 BoundProviderName)。
     // 空 = 老测试注入路,identity.provider 照旧空串,账面行为不变。
     std::string session_provider;
+    // 可选回合前后钩子(伴侣模式用于低频刷新 system prompt、注入每轮动态
+    // 上下文及回合后非阻塞记忆蒸馏)。缺省空 = 行为零变化。
+    std::function<void(const std::string& thread_id, const std::string& cwd_utf8,
+                       const std::string& user_text, agent::Agent& agent)> before_turn_hook;
+    std::function<void(const std::string& thread_id, const std::string& cwd_utf8,
+                       const std::string& turn_id, const std::string& user_text,
+                       const std::string& assistant_text, bool succeeded)> after_turn_hook;
 };
 
 // 一台 app-server。一个进程一台;装配好后 Run() 进主循环(stdio 或 WS

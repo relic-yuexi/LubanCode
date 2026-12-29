@@ -216,6 +216,61 @@ pub async fn pick_lubancode_binary(app: AppHandle) -> Result<Option<String>, Str
 }
 
 #[tauri::command]
+pub async fn pick_study_file(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .file()
+            .set_title("选择要学习的文本资料")
+            .add_filter(
+                "可读文档",
+                &[
+                    "md", "txt", "rst", "adoc", "html", "htm", "json", "yaml", "yml", "csv",
+                    "cpp", "hpp", "c", "h", "py", "ts", "tsx", "js", "jsx", "rs", "go",
+                ],
+            )
+            .pick_file(move |file| {
+                let selected = file
+                    .and_then(|fp| fp.into_path().ok())
+                    .map(|p| p.to_string_lossy().into_owned());
+                let _ = tx.send(selected);
+            });
+        rx.await
+            .map_err(|_| "file picker dialog closed unexpectedly".to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn send_companion_notification(
+    app: AppHandle,
+    title: String,
+    body: String,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        app.notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show()
+            .map_err(|err| format!("failed to show notification: {err}"))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, title, body);
+        Ok(())
+    }
+}
+
+#[tauri::command]
 pub fn open_in_external(target: String, path: String) -> Result<(), String> {
     let launch = resolve_external_command(&target, Path::new(&path))?;
     let mut cmd = Command::new(&launch.program);

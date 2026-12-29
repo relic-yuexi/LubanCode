@@ -127,6 +127,14 @@ export class TauriIpcTransport implements StudioTransport {
     return invoke<string | null>('pick_lubancode_binary');
   }
 
+  async pickStudyFile(): Promise<string | null> {
+    return invoke<string | null>('pick_study_file');
+  }
+
+  async notifyCompanion(title: string, body: string): Promise<void> {
+    await invoke('send_companion_notification', { title, body });
+  }
+
   async openInExternal(target: ExternalTarget, path: string): Promise<void> {
     await invoke('open_in_external', { target, path });
   }

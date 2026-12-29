@@ -20,6 +20,8 @@ export interface StudioTransport {
   connectRemote?(opts: RemoteConnectOptions): Promise<DaemonStatus>;
   pickProjectFolder?(): Promise<string | null>;
   pickLubancodeBinary?(): Promise<string | null>;
+  pickStudyFile?(): Promise<string | null>;
+  notifyCompanion?(title: string, body: string): Promise<void>;
   openInExternal?(target: ExternalTarget, path: string): Promise<void>;
   openSecondaryWindow?(opts: { workspaceKey?: string; threadId?: string; title?: string }): Promise<void>;
 }

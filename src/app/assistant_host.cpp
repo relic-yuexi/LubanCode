@@ -45,6 +45,7 @@
 #include "app/assistant_remote_facade.hpp"
 #include "app/assistant_tasks.hpp"
 #include "app/assistant_proactive.hpp"
+#include "app/assistant_companion.hpp"
 #include "app/assistant_workspaces.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
@@ -528,6 +529,12 @@ nlohmann::json BuildConfigStatus(const config::ConfigResult& config_result) {
         presets.push_back(
             nlohmann::json{{"id", preset.id}, {"name", preset.name}, {"value", preset.value}});
     }
+    nlohmann::json providers = nlohmann::json::array();
+    for (const auto& entry : config.providers) {
+        providers.push_back(nlohmann::json{{"name", entry.name},
+                                           {"model", entry.model},
+                                           {"wire", config::ProviderWireName(entry.wire)}});
+    }
     return nlohmann::json{{"configured", configured},
                           {"provider", config.active_provider},
                           {"model", config.model},
@@ -536,7 +543,8 @@ nlohmann::json BuildConfigStatus(const config::ConfigResult& config_result) {
                           {"apiKeyConfigured", key_configured},
                           {"apiKeySource", key_source},
                           {"userAgent", config::ResolveUserAgentValue(config.user_agent)},
-                          {"userAgentPresets", std::move(presets)}};
+                          {"userAgentPresets", std::move(presets)},
+                          {"availableProviders", std::move(providers)}};
 }
 
 void RegisterAssistantMethods(app_server::Dispatcher& dispatcher,
@@ -810,6 +818,9 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodWorkspaceInspect);
     capabilities["methods"].push_back(kMethodThreadActive);
     capabilities["methods"].push_back(kMethodPermissionRespond);
+    for (const char* method : AssistantCompanionMethodNames()) {
+        capabilities["methods"].push_back(method);
+    }
     return result;
 }
 
@@ -1048,24 +1059,8 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     // W0 断线合同:Detached——关标签/刷新/断 WS 只撤订阅,不取消已受理
     // 工作;停止任务是 turn/interrupt,停止助理是 shutdown。
     server_options.work_lifetime = app_server::ServerOptions::WorkLifetime::Detached;
-    // 活配置装配:一场 thread 一次,吃当时的快照(首配后新场用新账)。
-    // 无部署档 = 显式零工具默认档(与 RunAppServerMode 同规矩;助理的
-    // 工具面扩编是后续批次,不冒充)。
-    server_options.assembly_factory = [config_state](const std::string& cwd_utf8) {
-        auto snapshot = std::make_shared<config::Config>(config_state->Snapshot().config);
-        app_server::SessionAssemblyRequest request;
-        request.cwd_utf8 = cwd_utf8;
-        request.config = snapshot.get();
-        request.backend_factory = [snapshot]() { return BuildBackend(*snapshot); };
-        request.registry_factory = [cwd_utf8]() {
-            return BuildSessionCwdToolRegistry(cwd_utf8);
-        };
-        request.system_prompt =
-            agent::DefaultPersona() +
-            "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
-        request.max_steps_per_turn = app_server::ResolveMaxStepsPerTurn(config_state->Snapshot());
-        return app_server::AssembleSession(std::move(request));
-    };
+    // assembly_factory、before_turn_hook 与 after_turn_hook 在 §7f
+    // (companion_face 构造后)统一装配,以便按 cwd 隔离伴侣专属工作区。
     const AssistantIdentity identity{boot_id, profile, web_server.actual_port(),
                                      platform::CurrentDirUtf8(), started_at_ms};
 
@@ -1231,9 +1226,55 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     };
     auto proactive_face = std::make_shared<AssistantProactiveFace>(std::move(proactive_options));
 
+    // ---- 7f. Digital-life companion face (isolated workspace, empty tools) ----
+    AssistantCompanionFace::Options companion_options;
+    companion_options.state_root = tools::Utf8ToPath(*state_root);
+    companion_options.workspaces_dir = tools::Utf8ToPath(*state_root) / "workspaces";
+    companion_options.companion_id = "default";
+    companion_options.config_provider = [config_state]() { return config_state->Snapshot(); };
+    companion_options.event_sink = [event_hub](const std::string& method,
+                                               const nlohmann::json& params) {
+        event_hub->Push(method, params);
+    };
+    auto companion_face = std::make_shared<AssistantCompanionFace>(std::move(companion_options));
+
+    server_options.assembly_factory = [config_state, companion_face](const std::string& cwd_utf8) {
+        auto snapshot = std::make_shared<config::Config>(config_state->Snapshot().config);
+        app_server::SessionAssemblyRequest request;
+        request.cwd_utf8 = cwd_utf8;
+        request.config = snapshot.get();
+        request.backend_factory = [snapshot]() { return BuildBackend(*snapshot); };
+        if (companion_face->IsCompanionWorkspace(cwd_utf8)) {
+            request.registry_factory = []() { return std::make_unique<tools::ToolRegistry>(); };
+            request.system_prompt = companion_face->BuildBaseSystemPrompt();
+            request.max_steps_per_turn = 4;
+        } else {
+            request.registry_factory = [cwd_utf8]() {
+                return BuildSessionCwdToolRegistry(cwd_utf8);
+            };
+            request.system_prompt =
+                agent::DefaultPersona() +
+                "\n# Runtime Environment\n\n- Session working directory: " + cwd_utf8 + "\n";
+            request.max_steps_per_turn = app_server::ResolveMaxStepsPerTurn(config_state->Snapshot());
+        }
+        return app_server::AssembleSession(std::move(request));
+    };
+    server_options.before_turn_hook =
+        [companion_face](const std::string& thread_id, const std::string& cwd_utf8,
+                         const std::string& user_text, agent::Agent& agent) {
+            companion_face->OnBeforeTurn(thread_id, cwd_utf8, user_text, agent);
+        };
+    server_options.after_turn_hook =
+        [companion_face](const std::string& thread_id, const std::string& cwd_utf8,
+                         const std::string& turn_id, const std::string& user_text,
+                         const std::string& assistant_text, bool succeeded) {
+            companion_face->OnAfterTurn(thread_id, cwd_utf8, turn_id, user_text, assistant_text,
+                                        succeeded);
+        };
+
     server_options.extra_method_registrar =
         [config_state, identity, task_face, automation_backend,
-         channel_face, remote_facade, workspace_face, proactive_face,
+         channel_face, remote_facade, workspace_face, proactive_face, companion_face,
          server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
                                      automation_backend, remote_facade);
@@ -1242,6 +1283,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             RegisterAssistantRemoteMethods(dispatcher, remote_facade);
             RegisterAssistantWorkspaceMethods(dispatcher, workspace_face);
             RegisterAssistantProactiveMethods(dispatcher, proactive_face);
+            RegisterAssistantCompanionMethods(dispatcher, companion_face);
             dispatcher.RegisterMethod(
                 kMethodThreadActive,
                 [server_holder](const app_server::IncomingRequest& request,

@@ -422,6 +422,14 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
     }
 
     if (!options_.workspaces_root.empty()) {
+        std::string companions_prefix;
+        if (!options_.state_root.empty()) {
+            companions_prefix =
+                platform::PathComparisonKey(options_.state_root / "companions");
+            if (!companions_prefix.empty() && companions_prefix.back() != '/') {
+                companions_prefix.push_back('/');
+            }
+        }
         const auto rooms = workspace::index::ScanRooms(options_.workspaces_root);
         for (const auto& room : rooms) {
             const auto& manifest = room.manifest;
@@ -430,6 +438,14 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
             }
             const std::string room_root = PickRoomRootPath(manifest);
             auto it = combined.find(manifest.workspace_key);
+            if (it == combined.end() && !companions_prefix.empty() && !room_root.empty()) {
+                const std::string room_key =
+                    platform::PathComparisonKey(platform::Utf8ToPath(room_root));
+                if (room_key.rfind(companions_prefix, 0) == 0 ||
+                    room_key + "/" == companions_prefix) {
+                    continue;
+                }
+            }
             if (it == combined.end()) {
                 CombinedEntry entry;
                 entry.workspace_key = manifest.workspace_key;

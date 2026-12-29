@@ -11,7 +11,13 @@ export interface SwitcherItem {
   workspaceKey?: string;
   threadId?: string;
   nodeId?: string;
-  actionId?: 'new_session' | 'add_project' | 'toggle_split' | 'toggle_theme' | 'toggle_inspector';
+  actionId?:
+    | 'new_session'
+    | 'add_project'
+    | 'toggle_split'
+    | 'toggle_theme'
+    | 'toggle_inspector'
+    | 'toggle_mode';
 }
 
 export function buildSwitcherItems(opts: {
@@ -20,8 +26,17 @@ export function buildSwitcherItems(opts: {
   nodes: NodeSummary[];
   splitMode: 'single' | 'split';
   theme: 'dark' | 'light';
+  appMode?: 'dev' | 'companion';
 }): SwitcherItem[] {
   const items: SwitcherItem[] = [
+    {
+      id: 'act:toggle_mode',
+      kind: 'action',
+      title: opts.appMode === 'companion' ? '切换到开发模式' : '切换到伴侣模式',
+      subtitle: '开发工作台与专一数字伴侣空间切换',
+      keywords: 'companion dev mode 伴侣 模式 开发 切换',
+      actionId: 'toggle_mode',
+    },
     {
       id: 'act:new_session',
       kind: 'action',

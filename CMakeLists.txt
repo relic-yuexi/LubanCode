@@ -996,6 +996,8 @@ add_library(lubancode_engine STATIC
   # 重试/退避/partial success 分型、§8.4 consent 与回环/公网分界、
   # §15.4 凭证 seam(装配层适配 runtime::SecretResolver)。
   src/telemetry/exporter.cpp
+  # 数字生命伴侣领域存储(人设/三观/记忆/日记/研读书架/生活节律)
+  src/companion/companion_store.cpp
 )
 target_include_directories(lubancode_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -1652,6 +1654,7 @@ add_library(lubancode_app STATIC
   src/app/assistant_remote_facade.cpp
   src/app/assistant_workspaces.cpp
   src/app/assistant_proactive.cpp
+  src/app/assistant_companion.cpp
   src/app/commands/prompt_commands.cpp
   src/app/commands/session_commands.cpp
   src/app/commands/settings_commands.cpp

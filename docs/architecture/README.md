@@ -2,7 +2,7 @@
 
 会话持久化以 [Session v3 当前实现](session-v3.md)和[字段合同](trajectory-v3-schema.md)为准。旧接口、消费方与待接线项见[清理清单](../development/v3-legacy-audit.md)。
 
-[文档首页](../README.md) · [会话编排](session-orchestration.md) · [Query 数据流](query-data-flow.md) · [Workflow 运行时](workflow-runtime.md) · [Gateway 总装](gateway/README.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [远端 Agent 部署](remote-agent-deployment.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md) · [工具手册](../reference/tools.md) · [配置手册](../reference/configuration.md)
+[文档首页](../README.md) · [会话编排](session-orchestration.md) · [Query 数据流](query-data-flow.md) · [Workflow 运行时](workflow-runtime.md) · [Gateway 总装](gateway/README.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [数字生命伴侣](companion-digital-life.md) · [远端 Agent 部署](remote-agent-deployment.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md) · [工具手册](../reference/tools.md) · [配置手册](../reference/configuration.md)
 
 LubanCode 是一支 C++23 命令行程序。入口收参数，组合根装部件，会话层排活，Agent 推模型 step，工具层办本机差事，协议层翻各家 JSON。这里看全局；会话怎样拆，另见[会话编排](session-orchestration.md)。版本号只认 `src/app/version.hpp`，测试口径看[测试指南](../development/testing.md)。
 
@@ -78,6 +78,7 @@ lubancode
 | `src/worker_host/` · `src/job_runner/` | 独立 `luban-worker` 宿主与跨 Agent 重启存活的 `luban-runner` 实验托管器 | 控制端网页界面 |
 | `src/gateway/` · `src/channel/` | 常驻 Gateway 锁/调度/心跳/`ContextSignalStore`/`IdeaInboxStore` 与渠道 Bridge | 单个外部平台的私有 UI |
 | `src/evolution/` | 观察聚类、Skill/Workflow/Plugin 候选起草、评测与晋升状态机 | 自动无审上线 |
+| `src/companion/` | 数字生命伴侣存储、记忆/日记/里程碑、研读书架、生活节律与提示词拼装 | 终端界面与编码工具执行 |
 | `apps/desktop/` | React 19 双模 Studio 工作台与 Tauri v2 跨平台原生桌面壳（`src-tauri/`） | Agent 核心运行时（复用 C++ 宿主） |
 
 测试沿同一职责落在 `tests/`。会话拆分另有 `tests/unit/app/test_command_registry.cpp` 与 `test_session_wirings.cpp` 钉注册表和接线器。
