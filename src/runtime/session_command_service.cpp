@@ -10,6 +10,7 @@
 
 #include "tools/path_utils.hpp"
 #include "trajectory/session_index.hpp"
+#include "trajectory/session_lock.hpp"
 #include "trajectory/session_manager.hpp"
 #include "workspace/index.hpp"  // 账本制:key 反查房门
 
@@ -113,11 +114,36 @@ SessionCommandOutcome SessionCommandService::ListThreads(const nlohmann::json& q
     const auto page = trajectory::QueryWorkspaceSessions(options_.workspaces_root, query);
     nlohmann::json threads = nlohmann::json::array();
     for (const auto& entry : page.entries) {
-        threads.push_back(SessionSummaryToJson(
+        nlohmann::json item = SessionSummaryToJson(
             entry.session_id, entry.title, entry.first_user_text, entry.cwd, entry.model,
             trajectory::FormatMillisAsLocalTimestamp(entry.created_at_ms),
             trajectory::FormatMillisAsLocalTimestamp(entry.updated_at_ms), entry.message_count,
-            entry.archived ? "archived" : "active", entry.damaged ? "damaged" : "ok"));
+            entry.archived ? "archived" : "active", entry.damaged ? "damaged" : "ok");
+        if (!entry.workspace_key.empty()) {
+            item["workspaceKey"] = entry.workspace_key;
+        }
+        if (entry.created_at_ms > 0) {
+            item["createdAtMs"] = entry.created_at_ms;
+        }
+        if (entry.updated_at_ms > 0) {
+            item["updatedAtMs"] = entry.updated_at_ms;
+        }
+        if (!entry.run_kind.empty()) {
+            item["runKind"] = entry.run_kind;
+        }
+        bool locked_alive = false;
+        if (!entry.session_dir.empty()) {
+            if (const auto holder =
+                    trajectory::SessionLock::Inspect(tools::Utf8ToPath(entry.session_dir));
+                holder.has_value()) {
+                locked_alive =
+                    trajectory::ProbeLockHolder(*holder) == trajectory::LockHolderState::Alive;
+            }
+        }
+        if (locked_alive) {
+            item["locked"] = true;
+        }
+        threads.push_back(std::move(item));
     }
     outcome.payload = {{"threads", std::move(threads)}, {"total", page.total}};
     if (!page.diagnostic.empty()) {

@@ -45,6 +45,7 @@
 #include "trajectory/event.hpp"      // PlantV2Session:EventScope/RunKind/Visibility
 #include "trajectory/journal.hpp"  // Durability(V3-GAP-04 来源链夹具)
 #include "trajectory/recorder.hpp"   // PlantV2Session:TrajectoryRecorder/RecorderClock
+#include "trajectory/session_lock.hpp"
 #include "trajectory/session_manager.hpp"  // PlantV2Session:SessionStatusName
 #include "trajectory/v3/envelope.hpp"
 #include "trajectory/v3/reader.hpp"
@@ -805,3 +806,110 @@ TEST_CASE("thread/read|resume: startExecution 的拒面——read 不认,坏源�
     std::error_code cleanup_ec;
     std::filesystem::remove_all(U8(dir), cleanup_ec);
 }
+
+TEST_CASE("thread/resume: startExecution——源场被 CLI 持活锁时自动分叉续聊且 thread/list 标 externalActive") {
+    const std::string dir = MakeTempDir("lubancode-as-thr-resume-clilock");
+    {
+        HistoryHarness harness(dir);
+        harness.StartThread();
+        PlantV3Session(dir + "/workspaces", "compact_full.jsonl", kV3Id);
+        const std::filesystem::path source_session_dir = FindSessionsDir(dir + "/workspaces") / U8(kV3Id);
+
+        trajectory::SessionLockOwner owner = trajectory::SessionManagerClock{}.LockOwner();
+        owner.acquired_at_ms = 1760000000000LL;
+        auto cli_lock = trajectory::SessionLock::Acquire(source_session_dir, owner);
+        REQUIRE(cli_lock.has_value());
+
+        // thread/list 应识别该会话正被外部进程(CLI)持活锁
+        const nlohmann::json listed = harness.Call("thread/list", {{"scope", "all"}, {"limit", 50}});
+        REQUIRE(listed.contains("result"));
+        bool found_external = false;
+        for (const auto& t : listed["result"]["threads"]) {
+            if (t.value("threadId", std::string()) == kV3Id) {
+                found_external = t.value("externalActive", false);
+                CHECK_FALSE(t.value("workspaceKey", std::string()).empty());
+            }
+        }
+        CHECK(found_external);
+
+        // 显式禁分叉(forkIfLocked=false)时如实报 resume_source_rejected + reasonCode
+        const std::size_t before = harness.server->active_thread_count();
+        const nlohmann::json rejected = harness.Call(
+            "thread/resume", {{"threadId", kV3Id}, {"startExecution", true}, {"forkIfLocked", false}});
+        CHECK(rejected.contains("error"));
+        CHECK(rejected["error"]["data"]["code"] == "resume_source_rejected");
+        CHECK(rejected["error"]["data"]["reasonCode"] == "resume.source_locked");
+        CHECK(harness.server->active_thread_count() == before);
+
+        // 默认(forkIfLocked=true):自动基于当前上下文链派生新会话续接,不碰 CLI 源场锁
+        const nlohmann::json forked = harness.Call(
+            "thread/resume", {{"threadId", kV3Id}, {"startExecution", true}});
+        REQUIRE(forked.contains("result"));
+        const nlohmann::json& result = forked["result"];
+        CHECK(result["resumed"] == true);
+        CHECK(result["forkedFromLocked"] == true);
+        const std::string forked_id = result.value("resumedThreadId", std::string());
+        CHECK_FALSE(forked_id.empty());
+        CHECK(forked_id != std::string(kV3Id));
+        CHECK(harness.server->active_thread_count() == before + 1);
+        CHECK_FALSE(result["items"].empty());
+    }
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(U8(dir), cleanup_ec);
+}
+
+TEST_CASE("thread/resume: startExecution——服务进程 cwd 在别处且源场缺 launchCwd 时仍按源 workspace 恢复") {
+    const std::string project_dir = MakeTempDir("lubancode-as-thr-resume-proj");
+    const std::string daemon_home = MakeTempDir("lubancode-as-thr-resume-home");
+    {
+        // 先在 project_dir 创建 workspace 房并种入无 launchCwd 的 v3 冷场
+        {
+            HistoryHarness proj_harness(project_dir);
+            const std::string first_id = proj_harness.StartThread();
+            proj_harness.StopThread(first_id);
+            PlantV3Session(project_dir + "/workspaces", "compact_full.jsonl", kV3Id);
+        }
+        // Studio 场景:assistant 服务进程 cwd 是 $HOME(daemon_home),不等于 project_dir
+        app_server::ServerOptions options;
+        options.workspaces_dir = project_dir + "/workspaces";
+        options.cwd = daemon_home;
+        options.session_wire = "anthropic";
+        options.session_model = "test-model";
+        app_server::Server daemon_server(
+            std::move(options), [] { return std::make_unique<NullBackend>(); }, nullptr);
+        std::vector<std::string> written;
+        daemon_server.AttachForTest(std::make_unique<app_server::StdioConnection>(
+            daemon_server.dispatcher_handle(),
+            [&written](const std::string& line) { written.push_back(line); },
+            []() { return std::string(); }, 256));
+
+        app_server::DispatchContext init_ctx;
+        app_server::EnvelopeError parse_error;
+        auto init = app_server::ParseIncoming(R"({"id":0,"method":"initialize","params":{}})", parse_error);
+        REQUIRE(init.has_value());
+        daemon_server.dispatcher().HandleRequest(init->request, init_ctx);
+        daemon_server.dispatcher().HandleNotification(
+            app_server::IncomingNotification{"initialized", nlohmann::json::object()}, init_ctx);
+
+        nlohmann::json req = {
+            {"id", 2},
+            {"method", "thread/resume"},
+            {"params", {{"threadId", kV3Id}, {"startExecution", true}}}};
+        auto msg = app_server::ParseIncoming(req.dump(), parse_error);
+        REQUIRE(msg.has_value());
+        app_server::DispatchContext ctx;
+        ctx.emit_event = [&daemon_server](std::string_view m, const nlohmann::json& p, bool) {
+            daemon_server.connection().EmitEvent(m, p);
+        };
+        const auto outcome = daemon_server.dispatcher().HandleRequest(msg->request, ctx);
+        REQUIRE(outcome.outbound.size() == 1);
+        const nlohmann::json resp = nlohmann::json::parse(outcome.outbound[0]);
+        REQUIRE(resp.contains("result"));
+        CHECK(resp["result"]["resumed"] == true);
+        CHECK(resp["result"]["resumedThreadId"] == kV3Id);
+    }
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(U8(project_dir), cleanup_ec);
+    std::filesystem::remove_all(U8(daemon_home), cleanup_ec);
+}
+

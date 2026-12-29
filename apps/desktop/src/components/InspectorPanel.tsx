@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   Ban,
@@ -16,6 +16,7 @@ import {
   Radio,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
   Trash2,
   Wifi,
   X,
@@ -51,6 +52,9 @@ interface InspectorPanelProps {
   channelsError?: string;
   serviceStatus: GatewayServiceStatus | null;
   isTauri: boolean;
+  showContextRing: boolean;
+  onToggleShowContextRing: (show: boolean) => void;
+  onSwitchProvider?: (providerName: string, model?: string) => Promise<void>;
   onTabChange: (tab: InspectorTab) => void;
   onClose?: () => void;
   onRefreshInspect: () => void;
@@ -72,6 +76,7 @@ interface InspectorPanelProps {
   ) => Promise<void>;
   onCancelExperiment: (jobId: string) => Promise<void>;
   onSaveConfig: (payload: {
+    name?: string;
     baseUrl: string;
     model: string;
     wire: string;
@@ -99,13 +104,28 @@ export function InspectorPanel(props: InspectorPanelProps) {
   const [showTaskForm, setShowTaskForm] = useState(false);
 
   // Model config form
+  const [providerName, setProviderName] = useState(configStatus?.provider || '');
   const [baseUrl, setBaseUrl] = useState(configStatus?.baseUrl || '');
   const [model, setModel] = useState(configStatus?.model || '');
   const [wire, setWire] = useState(configStatus?.wire || 'openai-chat');
   const [apiKey, setApiKey] = useState('');
   const [keyEnv, setKeyEnv] = useState('');
+  const [selectedPresetId, setSelectedPresetId] = useState('');
   const [saveMsg, setSaveMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [testMsg, setTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!configStatus) return;
+    if (configStatus.provider) setProviderName(configStatus.provider);
+    if (configStatus.baseUrl) setBaseUrl(configStatus.baseUrl);
+    if (configStatus.model) setModel(configStatus.model);
+    if (configStatus.wire) setWire(configStatus.wire);
+  }, [
+    configStatus?.provider,
+    configStatus?.baseUrl,
+    configStatus?.model,
+    configStatus?.wire,
+  ]);
 
   // Node enrollment token
   const [enrollResult, setEnrollResult] = useState<{
@@ -129,10 +149,22 @@ export function InspectorPanel(props: InspectorPanelProps) {
     setShowTaskForm(false);
   };
 
+  const handleApplyPreset = (presetId: string) => {
+    setSelectedPresetId(presetId);
+    const preset = configStatus?.providerPresets?.find((p) => p.id === presetId);
+    if (!preset) return;
+    setProviderName(preset.id);
+    setBaseUrl(preset.baseUrl);
+    setWire(preset.wire);
+    if (preset.defaultModel) setModel(preset.defaultModel);
+    if (preset.keyEnv) setKeyEnv(preset.keyEnv);
+  };
+
   const handleSaveModel = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaveMsg(null);
     const res = await props.onSaveConfig({
+      name: providerName.trim() || undefined,
       baseUrl: (baseUrl || configStatus?.baseUrl || '').trim(),
       model: (model || configStatus?.model || '').trim(),
       wire: wire || configStatus?.wire || 'openai-chat',
@@ -462,6 +494,30 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
         {tab === 'settings' && (
           <div className="insp-section-stack">
+            {/* UI & Composer Display Preferences */}
+            <div className="insp-card">
+              <div className="insp-card-head">
+                <span className="insp-card-title">
+                  <SlidersHorizontal size={13} />
+                  <span>界面与对话框显示</span>
+                </span>
+              </div>
+              <label className="settings-toggle-row">
+                <div className="settings-toggle-copy">
+                  <span className="settings-toggle-title">显示上下文长度圆环</span>
+                  <span className="settings-toggle-desc">
+                    在输入框右下角以小圆环实时展示当前会话上下文 Token 占用比例
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  className="settings-switch-input"
+                  checked={props.showContextRing}
+                  onChange={(e) => props.onToggleShowContextRing(e.target.checked)}
+                />
+              </label>
+            </div>
+
             {/* Model Config */}
             <div className="insp-card">
               <div className="insp-card-head">
@@ -476,10 +532,67 @@ export function InspectorPanel(props: InspectorPanelProps) {
 
               <div className="config-meta mono">
                 <div>Provider: {configStatus?.provider || '—'}</div>
-                <div>Key 来源: {configStatus?.keySource || 'none'}</div>
+                <div>Key 来源: {configStatus?.keySource || configStatus?.apiKeySource || 'none'}</div>
               </div>
 
+              {(configStatus?.providers ?? []).length > 0 && (
+                <div className="settings-provider-pills">
+                  {(configStatus?.providers ?? []).map((p) => {
+                    const isActive =
+                      p.active || (configStatus?.provider && configStatus.provider === p.name);
+                    return (
+                      <button
+                        key={p.name}
+                        type="button"
+                        className={`provider-chip mono ${isActive ? 'provider-chip-active' : ''}`}
+                        onClick={() => {
+                          setProviderName(p.name);
+                          if (p.baseUrl) setBaseUrl(p.baseUrl);
+                          if (p.model) setModel(p.model);
+                          if (p.wire) setWire(p.wire);
+                          if (p.keyEnv) setKeyEnv(p.keyEnv);
+                          void props.onSwitchProvider?.(p.name, p.model);
+                        }}
+                        title={`切换到 Provider: ${p.name}${p.model ? ` (${p.model})` : ''}`}
+                      >
+                        <span>{p.name}</span>
+                        {isActive && <Check size={11} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               <form className="settings-form" onSubmit={handleSaveModel}>
+                {(configStatus?.providerPresets ?? []).length > 0 && (
+                  <label className="field">
+                    <span className="field-label">快速填入网关预设</span>
+                    <select
+                      className="select select-xs"
+                      value={selectedPresetId}
+                      onChange={(e) => handleApplyPreset(e.target.value)}
+                    >
+                      <option value="">选择预设自动填充…</option>
+                      {(configStatus?.providerPresets ?? []).map((pr) => (
+                        <option key={pr.id} value={pr.id}>
+                          {pr.name} ({pr.wire})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <label className="field">
+                  <span className="field-label">Provider 名称</span>
+                  <input
+                    className="input input-xs mono"
+                    type="text"
+                    value={providerName}
+                    placeholder={configStatus?.provider || 'default'}
+                    onChange={(e) => setProviderName(e.target.value)}
+                  />
+                </label>
+
                 <label className="field">
                   <span className="field-label">Base URL</span>
                   <input

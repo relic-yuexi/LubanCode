@@ -137,6 +137,14 @@ struct ThreadRecord {
     // shutdown and destruction. Only the active turn worker uses its Agent.
     std::unique_ptr<runtime::SessionService> session_service;
 
+    // Live Studio / app-server per-thread policy overrides (model, think effort,
+    // approval/YOLO mode). Guarded by policy_mutex so read-thread RPCs and the
+    // turn worker thread can inspect/update safely.
+    mutable std::mutex policy_mutex;
+    std::string model_override;
+    std::optional<std::string> reasoning_effort_override;
+    std::optional<lubancode::ApprovalMode> approval_mode_override;
+
     explicit ThreadRecord(std::string id)
         : thread_id(std::move(id)) {}
 };
@@ -226,6 +234,24 @@ struct ServerOptions {
     // v3 请求账 identity.provider 的真值(cli_app 折 BoundProviderName)。
     // 空 = 老测试注入路,identity.provider 照旧空串,账面行为不变。
     std::string session_provider;
+
+    // Live turn policy supplier for Assistant/Studio mode so provider/model,
+    // think reasoning effort, catalog reasoning dialect, context window limit,
+    // and approval mode updates take effect on subsequent turns without
+    // recreating existing threads.
+    struct LiveTurnPolicy {
+        std::string provider;
+        std::string wire;
+        std::string model;
+        std::string reasoning_effort;
+        std::size_t context_window_tokens = 0;
+        api::ReasoningConfig reasoning;
+        std::string model_instructions;
+        lubancode::ApprovalMode approval_mode = lubancode::ApprovalMode::Default;
+    };
+    std::function<LiveTurnPolicy(const std::string& model_override,
+                                 const std::optional<std::string>& effort_override)>
+        live_turn_policy;
 };
 
 // 一台 app-server。一个进程一台;装配好后 Run() 进主循环(stdio 或 WS
@@ -358,6 +384,15 @@ public:
     // Direct approval/question response entry point for host RPC methods.
     InteractionResolution RespondToInteraction(const nlohmann::json& result_payload);
 
+    struct TurnPolicyOverrides {
+        std::optional<std::string> model;
+        std::optional<std::string> reasoning_effort;
+        std::optional<lubancode::ApprovalMode> approval_mode;
+    };
+    nlohmann::json ApplyThreadPolicyOverrides(const std::string& thread_id,
+                                              const TurnPolicyOverrides& overrides,
+                                              std::string& out_error_code);
+
     // goal/loop/plan 的 typed 命令执行体(goal 单合流批):折成
     // ClientCommand 交 CommandService,回执折协议响应。线程模型:goal/
     // loop 的内存状态机自带锁(scheduler)/只归读线程碰(coordinator 与
@@ -376,6 +411,11 @@ public:
     // 调用方负责把恢复视图字段一并拼进响应。
     nlohmann::json HandleThreadResumeExecution(const std::string& source_thread_id,
                                                const std::string& source_cwd, std::string& out_error_code);
+    nlohmann::json HandleThreadResumeExecution(
+        const std::string& source_thread_id, const std::string& source_cwd,
+        const std::optional<workspace::WorkspaceIdentity>& source_identity, bool fork_if_locked,
+        std::string& out_error_code, std::string& out_reject_reason, std::string& out_reject_detail,
+        bool& out_forked_from_locked);
 
     // 当前活着的 thread 数(测试断言用)。
     std::size_t active_thread_count();

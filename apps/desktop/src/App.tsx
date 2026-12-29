@@ -4,7 +4,9 @@ import {
   createInitialStudioState,
   ensureThreadResumedBeforeTurn,
   extractAssistantApprovals,
+  extractContextFromSummary,
   extractRemoteApprovals,
+  formatPromptWithFileAttachments,
   groupWorkspacesAndThreads,
   makeClientOperationId,
   mapHistoryItemsToStream,
@@ -22,9 +24,11 @@ import type { SwitcherItem } from './lib/switcher';
 import { createStudioTransport, type StudioTransport } from './transport';
 import type {
   ActiveThreadEntry,
+  ApprovalModeValue,
   ChannelAccount,
   ConfigStatus,
   DiffTable,
+  DraftFileAttachment,
   ExperimentJob,
   ExternalTarget,
   GatewayServiceStatus,
@@ -44,6 +48,7 @@ import type {
   ThemeMode,
   ThreadSummary,
   WorkspaceInspectResult,
+  WorkspaceListedFile,
   WorkspaceSummary,
 } from './types';
 import { Sidebar } from './components/Sidebar';
@@ -57,10 +62,13 @@ const LEGACY_PREFS_KEY = 'lubancode.studio.prefs.v1';
 
 interface StoredPrefs {
   theme?: ThemeMode;
+  showContextRing?: boolean;
   sidebarCollapsed?: boolean;
   inspectorOpen?: boolean;
   inspectorTab?: InspectorTab;
   splitMode?: SplitMode;
+  approvalMode?: ApprovalModeValue;
+  reasoningEffort?: string;
   binaryPath?: string;
 }
 
@@ -156,19 +164,25 @@ export function App() {
     document.documentElement.setAttribute('data-theme', state.theme);
     savePrefs({
       theme: state.theme,
+      showContextRing: state.showContextRing,
       sidebarCollapsed: state.sidebarCollapsed,
       inspectorOpen: state.inspectorOpen,
       inspectorTab: state.inspectorTab,
       splitMode: state.splitMode,
+      approvalMode: state.composerApprovalMode.primary,
+      reasoningEffort: state.composerReasoningEffort.primary || undefined,
       binaryPath: binaryPath || undefined,
     });
   }, [
     binaryPath,
     state.theme,
+    state.showContextRing,
     state.sidebarCollapsed,
     state.inspectorOpen,
     state.inspectorTab,
     state.splitMode,
+    state.composerApprovalMode.primary,
+    state.composerReasoningEffort.primary,
   ]);
 
   // Global Cmd/Ctrl+K shortcut
@@ -202,25 +216,43 @@ export function App() {
     [transport],
   );
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
   const hydrateThread = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, opts?: { background?: boolean; externalActiveOverride?: boolean }) => {
       if (!threadId) return;
+      if (opts?.background) {
+        const cur = stateRef.current;
+        if (cur.threadData[threadId]?.running || cur.activeThreads[threadId]?.turnRunning) {
+          return;
+        }
+      }
       try {
         const res = await transport.rpc<{
           threadId?: string;
           sourceFormat?: string;
           lastSeq?: number;
           items?: unknown[];
+          contextSummary?: unknown;
         }>('thread/read', { threadId, lastSeq: 0 });
+        const cur = stateRef.current;
+        const threadMeta = cur.threads.find((t) => t.threadId === threadId);
+        const externalActive =
+          opts?.externalActiveOverride ??
+          Boolean((threadMeta?.externalActive || threadMeta?.locked) && !cur.activeThreads[threadId]);
         const items = Array.isArray(res.items)
-          ? mapHistoryItemsToStream(threadId, res.items)
+          ? mapHistoryItemsToStream(threadId, res.items, { externalActive })
           : [];
+        const context = extractContextFromSummary(res.contextSummary);
         dispatch({
           type: 'HYDRATE_THREAD_HISTORY',
           threadId,
           lastSeq: typeof res.lastSeq === 'number' ? res.lastSeq : 0,
           sourceFormat: res.sourceFormat,
           items,
+          context,
+          background: opts?.background,
         });
       } catch {
         // ignore if thread is brand new or unavailable
@@ -246,11 +278,89 @@ export function App() {
     [transport],
   );
 
+  const liveSyncInFlightRef = useRef(false);
+  const syncLiveThreadsAndPanes = useCallback(async () => {
+    if (liveSyncInFlightRef.current) return;
+    if (!stateRef.current.daemonStatus.connected) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+    liveSyncInFlightRef.current = true;
+    try {
+      const settled = await Promise.allSettled([
+        transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all', limit: 200 }),
+        transport.rpc<{ threads?: ActiveThreadEntry[] }>('thread/active', {}),
+        transport.rpc<{ workspaces?: WorkspaceSummary[] }>('workspace/list', {}),
+      ]);
+
+      const threadListSnap =
+        settled[0].status === 'fulfilled' ? settled[0].value : null;
+      const activeSnap =
+        settled[1].status === 'fulfilled' ? settled[1].value : null;
+      const wsSnap =
+        settled[2].status === 'fulfilled' ? settled[2].value : null;
+
+      if (wsSnap?.workspaces) {
+        const prevWs = stateRef.current.workspaces;
+        const nextWs = wsSnap.workspaces;
+        const wsChanged =
+          prevWs.length !== nextWs.length ||
+          prevWs.some(
+            (w, idx) =>
+              w.workspaceKey !== nextWs[idx]?.workspaceKey ||
+              w.displayName !== nextWs[idx]?.displayName ||
+              w.branch !== nextWs[idx]?.branch ||
+              w.dirtyCount !== nextWs[idx]?.dirtyCount,
+          );
+        if (wsChanged) {
+          dispatch({ type: 'SET_WORKSPACES', workspaces: nextWs });
+        }
+      }
+      if (activeSnap?.threads) {
+        dispatch({ type: 'SET_ACTIVE_THREADS', active: activeSnap.threads });
+      }
+      if (threadListSnap?.threads) {
+        dispatch({ type: 'SET_THREADS', threads: threadListSnap.threads });
+      }
+
+      const latestThreads = threadListSnap?.threads ?? stateRef.current.threads;
+      const activeMap = new Set(
+        (activeSnap?.threads ?? Object.values(stateRef.current.activeThreads)).map(
+          (a) => a.threadId,
+        ),
+      );
+      const cur = stateRef.current;
+      const openThreadIds = new Set<string>();
+      if (cur.panes.primary.targetType === 'local' && cur.panes.primary.threadId) {
+        openThreadIds.add(cur.panes.primary.threadId);
+      }
+      if (
+        cur.splitMode === 'split' &&
+        cur.panes.secondary.targetType === 'local' &&
+        cur.panes.secondary.threadId
+      ) {
+        openThreadIds.add(cur.panes.secondary.threadId);
+      }
+
+      await Promise.all(
+        Array.from(openThreadIds).map((tid) => {
+          const tMeta = latestThreads.find((t) => t.threadId === tid);
+          const extActive = Boolean((tMeta?.externalActive || tMeta?.locked) && !activeMap.has(tid));
+          return hydrateThread(tid, {
+            background: true,
+            externalActiveOverride: extActive,
+          });
+        }),
+      );
+    } finally {
+      liveSyncInFlightRef.current = false;
+    }
+  }, [hydrateThread, transport]);
+
   const syncAllSnapshots = useCallback(async () => {
     const settled = await Promise.allSettled([
       transport.rpc<Record<string, unknown>>('assistant/status', {}),
       transport.rpc<{ workspaces?: WorkspaceSummary[] }>('workspace/list', {}),
-      transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all' }),
+      transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all', limit: 200 }),
       transport.rpc<{ threads?: ActiveThreadEntry[] }>('thread/active', {}),
       transport.rpc<{ pending?: unknown[] }>('approval/list', {}),
       transport.rpc<{ approvals?: unknown[] }>('remote/approval/list', {}),
@@ -386,6 +496,8 @@ export function App() {
   runConnectRef.current = runConnect;
   const syncAllSnapshotsRef = useRef(syncAllSnapshots);
   syncAllSnapshotsRef.current = syncAllSnapshots;
+  const syncLiveThreadsRef = useRef(syncLiveThreadsAndPanes);
+  syncLiveThreadsRef.current = syncLiveThreadsAndPanes;
   const syncIdeasRef = useRef(syncIdeas);
   syncIdeasRef.current = syncIdeas;
 
@@ -414,6 +526,9 @@ export function App() {
           params: ev.params ?? {},
           rpcId: ev.kind === 'rpc_request' ? ev.id : undefined,
         });
+        if (ev.method === 'turn/completed' || ev.method === 'thread/updated') {
+          void syncLiveThreadsRef.current();
+        }
       }
     });
 
@@ -425,6 +540,50 @@ export function App() {
       unsub();
     };
   }, [transport]);
+
+  // Auto-refresh thread list and open panes so CLI sessions update live in Studio
+  const viewingExternalCliThread = useMemo(() => {
+    const checkPane = (tid?: string) => {
+      if (!tid || state.activeThreads[tid]) return false;
+      const t = state.threads.find((item) => item.threadId === tid);
+      return Boolean(t?.externalActive || t?.locked);
+    };
+    const p1 = state.panes.primary.targetType === 'local' ? state.panes.primary.threadId : undefined;
+    const p2 =
+      state.splitMode === 'split' && state.panes.secondary.targetType === 'local'
+        ? state.panes.secondary.threadId
+        : undefined;
+    return checkPane(p1) || checkPane(p2);
+  }, [
+    state.activeThreads,
+    state.panes.primary.targetType,
+    state.panes.primary.threadId,
+    state.panes.secondary.targetType,
+    state.panes.secondary.threadId,
+    state.splitMode,
+    state.threads,
+  ]);
+
+  useEffect(() => {
+    if (!state.daemonStatus.connected) return;
+    const intervalMs = viewingExternalCliThread ? 1500 : 2500;
+    const timer = window.setInterval(() => {
+      void syncLiveThreadsRef.current();
+    }, intervalMs);
+
+    const onFocusOrVisible = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void syncLiveThreadsRef.current();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [state.daemonStatus.connected, viewingExternalCliThread]);
 
   const handleReconnect = useCallback(
     (overrideBinary?: string) => {
@@ -669,6 +828,231 @@ export function App() {
     [showToast, state.draftImages],
   );
 
+  const resolvePaneWorkspaceContext = useCallback(
+    (paneId: PaneId): { workspaceKey?: string; rootPath?: string } => {
+      const cur = stateRef.current;
+      const sel = cur.panes[paneId];
+      const thread =
+        sel.targetType === 'local' && sel.threadId
+          ? cur.threads.find((t) => t.threadId === sel.threadId)
+          : undefined;
+      const ws =
+        cur.workspaces.find(
+          (w) =>
+            w.workspaceKey === sel.workspaceKey ||
+            (thread?.cwd && w.rootPath === thread.cwd),
+        ) ||
+        cur.workspaces.find((w) => w.workspaceKey === cur.selectedWorkspaceKey) ||
+        cur.workspaces[0];
+      return {
+        workspaceKey: ws?.workspaceKey,
+        rootPath: thread?.cwd || ws?.rootPath,
+      };
+    },
+    [],
+  );
+
+  const handleAddLocalFiles = useCallback(
+    async (draftKey: string, files: File[]) => {
+      if (files.length === 0) return;
+      const existing = stateRef.current.draftFiles[draftKey] || [];
+      if (existing.length + files.length > 12) {
+        showToast('单条消息最多附加 12 个文件');
+        return;
+      }
+      const MAX_BYTES = 64 * 1024;
+      const added: DraftFileAttachment[] = [];
+      for (const file of files) {
+        try {
+          const slice = file.size > MAX_BYTES ? file.slice(0, MAX_BYTES) : file;
+          const buf = await slice.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let hasNull = false;
+          const checkLen = Math.min(bytes.length, 4096);
+          for (let i = 0; i < checkLen; i++) {
+            if (bytes[i] === 0) {
+              hasNull = true;
+              break;
+            }
+          }
+          if (hasNull) {
+            showToast(`跳过二进制文件: ${file.name}`);
+            continue;
+          }
+          const content = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+          added.push({
+            id: `lfile-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            path: file.name,
+            source: 'local',
+            sizeBytes: file.size,
+            content,
+            truncated: file.size > MAX_BYTES,
+          });
+        } catch (err) {
+          showToast(`读取文件失败 (${file.name}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (added.length > 0) {
+        dispatch({ type: 'ADD_DRAFT_FILES', key: draftKey, files: added });
+      }
+    },
+    [showToast],
+  );
+
+  const handleSearchWorkspaceFiles = useCallback(
+    async (paneId: PaneId, query: string): Promise<WorkspaceListedFile[]> => {
+      const { workspaceKey, rootPath } = resolvePaneWorkspaceContext(paneId);
+      if (!workspaceKey && !rootPath) return [];
+      try {
+        const res = await transport.rpc<{ files?: WorkspaceListedFile[] }>('workspace/files', {
+          ...(workspaceKey ? { workspaceKey } : {}),
+          ...(rootPath ? { path: rootPath } : {}),
+          query,
+          limit: 40,
+        });
+        return Array.isArray(res.files) ? res.files : [];
+      } catch {
+        return [];
+      }
+    },
+    [resolvePaneWorkspaceContext, transport],
+  );
+
+  const handleAttachWorkspaceFile = useCallback(
+    async (paneId: PaneId, draftKey: string, filePath: string): Promise<void> => {
+      const { workspaceKey, rootPath } = resolvePaneWorkspaceContext(paneId);
+      try {
+        const res = await transport.rpc<{
+          path?: string;
+          content?: string;
+          sizeBytes?: number;
+          truncated?: boolean;
+        }>('workspace/file/read', {
+          ...(workspaceKey ? { workspaceKey } : {}),
+          ...(rootPath ? { rootPath } : {}),
+          filePath,
+          maxBytes: 65536,
+        });
+        const attachment: DraftFileAttachment = {
+          id: `wfile-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          path: res.path || filePath,
+          source: 'workspace',
+          sizeBytes: typeof res.sizeBytes === 'number' ? res.sizeBytes : (res.content?.length ?? 0),
+          content: res.content,
+          truncated: Boolean(res.truncated),
+        };
+        dispatch({ type: 'ADD_DRAFT_FILES', key: draftKey, files: [attachment] });
+      } catch (err) {
+        showToast(`读取工作区文件失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [resolvePaneWorkspaceContext, showToast, transport],
+  );
+
+  const handleSwitchModel = useCallback(
+    async (paneId: PaneId, payload: { provider?: string; model: string }) => {
+      try {
+        const nextStatus = await transport.rpc<ConfigStatus>('config/provider/switch', {
+          ...(payload.provider ? { provider: payload.provider } : {}),
+          model: payload.model,
+        });
+        if (nextStatus && typeof nextStatus === 'object') {
+          dispatch({ type: 'SET_CONFIG_STATUS', status: nextStatus });
+        }
+        const sel = stateRef.current.panes[paneId];
+        if (sel.targetType === 'local' && sel.threadId && stateRef.current.activeThreads[sel.threadId]) {
+          await transport
+            .rpc('thread/policy/set', {
+              threadId: sel.threadId,
+              model: payload.model,
+            })
+            .catch(() => undefined);
+        }
+        showToast(`已切换模型: ${payload.model}`);
+      } catch (err) {
+        showToast(`切换模型失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleReasoningEffortChange = useCallback(
+    (paneId: PaneId, effort: string) => {
+      const applyBoth = stateRef.current.splitMode === 'single';
+      dispatch({
+        type: 'SET_COMPOSER_REASONING_EFFORT',
+        paneId: applyBoth ? undefined : paneId,
+        effort,
+      });
+      const wireEffort = effort || 'default';
+      void transport
+        .rpc<ConfigStatus>('config/provider/switch', { reasoningEffort: wireEffort })
+        .then((st) => {
+          if (st && typeof st === 'object') {
+            dispatch({ type: 'SET_CONFIG_STATUS', status: st });
+          }
+        })
+        .catch(() => undefined);
+
+      const sel = stateRef.current.panes[paneId];
+      if (sel.targetType === 'local' && sel.threadId && stateRef.current.activeThreads[sel.threadId]) {
+        void transport
+          .rpc('thread/policy/set', {
+            threadId: sel.threadId,
+            reasoningEffort: wireEffort,
+          })
+          .catch(() => undefined);
+      }
+    },
+    [transport],
+  );
+
+  const handleApprovalModeChange = useCallback(
+    (paneId: PaneId, mode: ApprovalModeValue) => {
+      const applyBoth = stateRef.current.splitMode === 'single';
+      dispatch({
+        type: 'SET_COMPOSER_APPROVAL_MODE',
+        paneId: applyBoth ? undefined : paneId,
+        mode,
+      });
+      void transport
+        .rpc<ConfigStatus>('config/provider/switch', { approvalMode: mode })
+        .then((st) => {
+          if (st && typeof st === 'object') {
+            dispatch({ type: 'SET_CONFIG_STATUS', status: st });
+          }
+        })
+        .catch(() => undefined);
+
+      const sel = stateRef.current.panes[paneId];
+      if (sel.targetType === 'local' && sel.threadId) {
+        const tid = sel.threadId;
+        if (stateRef.current.activeThreads[tid]) {
+          void transport
+            .rpc('thread/policy/set', {
+              threadId: tid,
+              approvalMode: mode,
+            })
+            .catch(() => undefined);
+        }
+        if (mode === 'yolo') {
+          const pendingForThread = stateRef.current.localPermissions.filter(
+            (p) => p.threadId === tid,
+          );
+          for (const perm of pendingForThread) {
+            dispatch({ type: 'REMOVE_LOCAL_PERMISSION', requestId: perm.requestId });
+            const resp = { requestId: perm.requestId, decision: 'accept' as const };
+            if (typeof perm.rpcId === 'number') {
+              void transport.respondReverse(perm.rpcId, resp).catch(() => undefined);
+            }
+            void transport.rpc('permission/respond', resp).catch(() => undefined);
+          }
+        }
+      }
+    },
+    [transport],
+  );
+
   const handleSendInPane = useCallback(
     async (paneId: PaneId) => {
       const sel = state.panes[paneId];
@@ -680,7 +1064,8 @@ export function App() {
             : `empty:${paneId}`;
       const text = (state.drafts[draftKey] || '').trim();
       const images = state.draftImages[draftKey] || [];
-      if (!text && images.length === 0) return;
+      const files = state.draftFiles[draftKey] || [];
+      if (!text && images.length === 0 && files.length === 0) return;
 
       const targetNode = state.composerTargetNode[paneId] || 'local';
       if (targetNode !== 'local' && images.length > 0) {
@@ -688,9 +1073,17 @@ export function App() {
         return;
       }
 
+      const promptWithFiles = formatPromptWithFileAttachments(text, files);
+      const activeApproval = state.composerApprovalMode[paneId] || 'default';
+      const activeEffort = state.composerReasoningEffort[paneId] || '';
+      const activeModel = state.configStatus?.model;
+
       dispatch({ type: 'SET_DRAFT', key: draftKey, value: '' });
       if (images.length > 0) {
         dispatch({ type: 'CLEAR_DRAFT_IMAGES', key: draftKey });
+      }
+      if (files.length > 0) {
+        dispatch({ type: 'CLEAR_DRAFT_FILES', key: draftKey });
       }
 
       try {
@@ -702,7 +1095,7 @@ export function App() {
             !sel.sessionId.endsWith('-new');
           const req = buildRemoteTurnStartRequest({
             nodeId: targetNode,
-            prompt: text,
+            prompt: promptWithFiles,
             sessionId: isExistingRemote ? sel.sessionId : undefined,
             projectId: sel.projectId || 'default',
             autoOpen: true,
@@ -753,12 +1146,36 @@ export function App() {
             params: { threadId, cwd: started.cwd || activeWorkspace?.rootPath || '' },
           });
         } else {
+          const prevThreadId = threadId;
           const isActive = Boolean(state.activeThreads[threadId]);
-          await ensureThreadResumedBeforeTurn({
+          const resumeOut = await ensureThreadResumedBeforeTurn({
             threadId,
             isActive,
             rpc: (method, params) => transport.rpc(method, params),
           });
+          threadId = resumeOut.threadId;
+          if (threadId !== prevThreadId) {
+            if (resumeOut.items) {
+              dispatch({
+                type: 'HYDRATE_THREAD_HISTORY',
+                threadId,
+                lastSeq: resumeOut.lastSeq ?? 0,
+                sourceFormat: resumeOut.sourceFormat,
+                items: resumeOut.items,
+                context: resumeOut.context,
+              });
+            }
+            dispatch({
+              type: 'SELECT_THREAD_IN_PANE',
+              paneId,
+              threadId,
+              workspaceKey: wsKey,
+            });
+            void syncLiveThreadsRef.current();
+            if (resumeOut.forkedFromLocked) {
+              showToast('原会话正在 CLI 终端中占用，已基于当前上下文自动分叉续聊');
+            }
+          }
         }
 
         dispatch({
@@ -766,17 +1183,24 @@ export function App() {
           threadId,
           text,
           ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
         });
         await transport.rpc('turn/start', {
           threadId,
-          text: resolveTurnTextWithImages(text, images.length),
+          text: resolveTurnTextWithImages(promptWithFiles, images.length),
           ...(images.length > 0 ? { images: images.map(buildTurnImagePayload) } : {}),
+          ...(activeModel ? { model: activeModel } : {}),
+          ...(activeEffort ? { reasoningEffort: activeEffort } : {}),
+          approvalMode: activeApproval,
           clientOperationId: makeClientOperationId('turn'),
         });
       } catch (err) {
         dispatch({ type: 'SET_DRAFT', key: draftKey, value: text });
         if (images.length > 0) {
           dispatch({ type: 'ADD_DRAFT_IMAGES', key: draftKey, images });
+        }
+        if (files.length > 0) {
+          dispatch({ type: 'ADD_DRAFT_FILES', key: draftKey, files });
         }
         showToast(`发送失败: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -786,8 +1210,12 @@ export function App() {
       hydrateRemoteStream,
       showToast,
       state.activeThreads,
+      state.composerApprovalMode,
       state.composerFullResult,
+      state.composerReasoningEffort,
       state.composerTargetNode,
+      state.configStatus?.model,
+      state.draftFiles,
       state.draftImages,
       state.drafts,
       state.panes,
@@ -997,6 +1425,7 @@ export function App() {
         splitMode={state.splitMode}
         sidebarCollapsed={state.sidebarCollapsed}
         inspectorOpen={state.inspectorOpen}
+        showContextRing={state.showContextRing}
         pendingIdeaCount={ideaCounts.pending}
         isTauri={isTauri}
         daemonStatus={state.daemonStatus}
@@ -1029,8 +1458,11 @@ export function App() {
         }
         draft={state.drafts[draftKey] || ''}
         draftImages={state.draftImages[draftKey] || []}
+        draftFiles={state.draftFiles[draftKey] || []}
         composerTarget={state.composerTargetNode[paneId] || 'local'}
         composerFullResult={Boolean(state.composerFullResult[paneId])}
+        approvalMode={state.composerApprovalMode[paneId] || 'default'}
+        reasoningEffort={state.composerReasoningEffort[paneId] || ''}
         onFocus={() => dispatch({ type: 'FOCUS_PANE', paneId })}
         onToggleSidebar={() => dispatch({ type: 'TOGGLE_SIDEBAR' })}
         onSetSplitMode={(mode) => dispatch({ type: 'SET_SPLIT_MODE', mode })}
@@ -1040,12 +1472,22 @@ export function App() {
         onRemoveImage={(imageId) =>
           dispatch({ type: 'REMOVE_DRAFT_IMAGE', key: draftKey, imageId })
         }
+        onAddLocalFiles={(files) => void handleAddLocalFiles(draftKey, files)}
+        onRemoveDraftFile={(fileId) =>
+          dispatch({ type: 'REMOVE_DRAFT_FILE', key: draftKey, fileId })
+        }
+        onSearchWorkspaceFiles={(query) => handleSearchWorkspaceFiles(paneId, query)}
+        onAttachWorkspaceFile={(path) => handleAttachWorkspaceFile(paneId, draftKey, path)}
         onComposerTargetChange={(target) =>
           dispatch({ type: 'SET_COMPOSER_TARGET', paneId, target })
         }
         onComposerFullResultChange={(enabled) =>
           dispatch({ type: 'SET_COMPOSER_FULL_RESULT', paneId, enabled })
         }
+        onSwitchModel={(payload) => handleSwitchModel(paneId, payload)}
+        onReasoningEffortChange={(effort) => handleReasoningEffortChange(paneId, effort)}
+        onApprovalModeChange={(mode) => handleApprovalModeChange(paneId, mode)}
+        onShowToast={(msg) => showToast(msg)}
         onSend={() => void handleSendInPane(paneId)}
         onInterrupt={() => void handleInterruptPane(paneId)}
         onQuickNewSession={handleNewChat}
@@ -1172,6 +1614,16 @@ export function App() {
           channelsError={state.channelsError}
           serviceStatus={state.serviceStatus}
           isTauri={isTauri}
+          showContextRing={state.showContextRing}
+          onToggleShowContextRing={(show) =>
+            dispatch({ type: 'SET_SHOW_CONTEXT_RING', show })
+          }
+          onSwitchProvider={async (providerName, model) => {
+            await handleSwitchModel(state.focusedPaneId, {
+              provider: providerName,
+              model: model || state.configStatus?.model || '',
+            });
+          }}
           onTabChange={(tab) => dispatch({ type: 'SET_INSPECTOR_TAB', tab })}
           onClose={() => dispatch({ type: 'SET_INSPECTOR_OPEN', open: false })}
           onRefreshInspect={() => {
@@ -1272,6 +1724,7 @@ export function App() {
           onSaveConfig={async (payload) => {
             try {
               await transport.rpc('config/model/set', {
+                ...(payload.name ? { name: payload.name } : {}),
                 baseUrl: payload.baseUrl,
                 model: payload.model,
                 wire: payload.wire,
