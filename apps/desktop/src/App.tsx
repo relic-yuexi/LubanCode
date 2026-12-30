@@ -28,10 +28,18 @@ import type {
   AppMode,
   ApprovalModeValue,
   ChannelAccount,
+  CompanionCardSearchHit,
   CompanionDiarySummary,
   CompanionDrawerTab,
   CompanionEpisode,
+  CompanionExpandedQuery,
+  CompanionGrepMiss,
+  CompanionLexiconEntry,
+  CompanionLexiconReport,
+  CompanionLexiconStore,
+  CompanionMemoryCard,
   CompanionMilestone,
+  CompanionRelationshipState,
   CompanionSnapshot,
   CompanionStudyDetail,
   CompanionStudyDoc,
@@ -155,6 +163,18 @@ export function App() {
   const [companionSnapshot, setCompanionSnapshot] = useState<CompanionSnapshot | null>(null);
   const [companionThreadId, setCompanionThreadId] = useState<string>('');
   const [companionEpisodes, setCompanionEpisodes] = useState<CompanionEpisode[]>([]);
+  const [companionCards, setCompanionCards] = useState<CompanionMemoryCard[]>([]);
+  const [companionCardSearchHits, setCompanionCardSearchHits] = useState<
+    CompanionCardSearchHit[] | null
+  >(null);
+  const [companionExpandedQuery, setCompanionExpandedQuery] =
+    useState<CompanionExpandedQuery | null>(null);
+  const [selectedCompanionCard, setSelectedCompanionCard] = useState<CompanionMemoryCard | null>(
+    null,
+  );
+  const [companionLexicon, setCompanionLexicon] = useState<CompanionLexiconStore | null>(null);
+  const [companionGrepMisses, setCompanionGrepMisses] = useState<CompanionGrepMiss[]>([]);
+  const [companionLexiconDue, setCompanionLexiconDue] = useState<boolean>(false);
   const [companionMilestones, setCompanionMilestones] = useState<CompanionMilestone[]>([]);
   const [companionProfileMd, setCompanionProfileMd] = useState<string>('');
   const [companionDiaries, setCompanionDiaries] = useState<CompanionDiarySummary[]>([]);
@@ -526,6 +546,32 @@ export function App() {
     [transport],
   );
 
+  const syncCompanionCards = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{ cards?: CompanionMemoryCard[] }>('companion/card/list', {
+        limit: 150,
+      });
+      setCompanionCards(res.cards ?? []);
+    } catch {
+      // daemon may predate companion/card/*
+    }
+  }, [transport]);
+
+  const syncCompanionLexicon = useCallback(async () => {
+    try {
+      const res = await transport.rpc<{
+        lexicon?: CompanionLexiconStore;
+        misses?: CompanionGrepMiss[];
+        maintenanceDue?: boolean;
+      }>('companion/lexicon/list', { missLimit: 60 });
+      if (res.lexicon) setCompanionLexicon(res.lexicon);
+      setCompanionGrepMisses(res.misses ?? []);
+      setCompanionLexiconDue(Boolean(res.maintenanceDue));
+    } catch {
+      // daemon may predate companion/lexicon/*
+    }
+  }, [transport]);
+
   const syncCompanionDiaries = useCallback(async () => {
     try {
       const res = await transport.rpc<{ diaries?: CompanionDiarySummary[] }>(
@@ -581,6 +627,8 @@ export function App() {
       }
       await Promise.allSettled([
         syncCompanionMemories(''),
+        syncCompanionCards(),
+        syncCompanionLexicon(),
         syncCompanionDiaries(),
         syncCompanionStudies(),
         syncCompanionTimeline(),
@@ -590,7 +638,9 @@ export function App() {
     }
   }, [
     hydrateThread,
+    syncCompanionCards,
     syncCompanionDiaries,
+    syncCompanionLexicon,
     syncCompanionMemories,
     syncCompanionStudies,
     syncCompanionTimeline,
@@ -642,6 +692,10 @@ export function App() {
   syncCompanionAllRef.current = syncCompanionAll;
   const syncCompanionMemoriesRef = useRef(syncCompanionMemories);
   syncCompanionMemoriesRef.current = syncCompanionMemories;
+  const syncCompanionCardsRef = useRef(syncCompanionCards);
+  syncCompanionCardsRef.current = syncCompanionCards;
+  const syncCompanionLexiconRef = useRef(syncCompanionLexicon);
+  syncCompanionLexiconRef.current = syncCompanionLexicon;
   const syncCompanionDiariesRef = useRef(syncCompanionDiaries);
   syncCompanionDiariesRef.current = syncCompanionDiaries;
   const syncCompanionStudiesRef = useRef(syncCompanionStudies);
@@ -676,6 +730,8 @@ export function App() {
           void syncCompanionTimelineRef.current();
         } else if (ev.method === 'companion/memory/updated') {
           void syncCompanionMemoriesRef.current('');
+          void syncCompanionCardsRef.current();
+          void syncCompanionLexiconRef.current();
           void syncCompanionTimelineRef.current();
         } else if (ev.method === 'companion/diary/updated') {
           void syncCompanionDiariesRef.current();
@@ -1841,6 +1897,13 @@ export function App() {
           snapshot={companionSnapshot}
           threadData={companionThreadId ? state.threadData[companionThreadId] : undefined}
           episodes={companionEpisodes}
+          cards={companionCards}
+          cardSearchHits={companionCardSearchHits}
+          expandedQuery={companionExpandedQuery}
+          selectedCard={selectedCompanionCard}
+          lexicon={companionLexicon}
+          grepMisses={companionGrepMisses}
+          lexiconMaintenanceDue={companionLexiconDue}
           milestones={companionMilestones}
           userProfileMd={companionProfileMd}
           diaries={companionDiaries}
@@ -2035,6 +2098,7 @@ export function App() {
                 syncCompanionDiaries(),
                 syncCompanionTimeline(),
               ]);
+              await Promise.allSettled([syncCompanionCards(), syncCompanionLexicon()]);
               showToast(
                 res.wroteDiary
                   ? '已推进生活并写下今日日记'
@@ -2044,6 +2108,141 @@ export function App() {
               );
             } catch (err) {
               showToast(`推进失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onSearchCards={async (query) => {
+            const q = query.trim();
+            if (!q) {
+              setCompanionCardSearchHits(null);
+              setCompanionExpandedQuery(null);
+              await syncCompanionCards();
+              return;
+            }
+            setCompanionBusy('search_cards');
+            try {
+              const res = await transport.rpc<{
+                hits?: CompanionCardSearchHit[];
+                expanded?: CompanionExpandedQuery;
+              }>('companion/card/search', { query: q, scope: 'all', limit: 20 });
+              setCompanionCardSearchHits(res.hits ?? []);
+              setCompanionExpandedQuery(res.expanded ?? null);
+            } catch (err) {
+              showToast(`检索卡片失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onReadCard={async (id) => {
+            try {
+              const res = await transport.rpc<{ card: CompanionMemoryCard }>(
+                'companion/card/read',
+                { id },
+              );
+              setSelectedCompanionCard(res.card);
+            } catch (err) {
+              showToast(`读取卡片失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onUpsertCard={async (card) => {
+            setCompanionBusy('save_card');
+            try {
+              const res = await transport.rpc<{ card: CompanionMemoryCard }>(
+                'companion/card/upsert',
+                card as unknown as Record<string, unknown>,
+              );
+              setSelectedCompanionCard(res.card);
+              await syncCompanionCards();
+              showToast('已保存记忆卡片');
+            } catch (err) {
+              showToast(`保存卡片失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onDeleteCard={async (id) => {
+            try {
+              await transport.rpc('companion/card/delete', { id });
+              if (selectedCompanionCard?.id === id) setSelectedCompanionCard(null);
+              setCompanionCardSearchHits((cur) =>
+                cur ? cur.filter((h) => h.card.id !== id) : cur,
+              );
+              await syncCompanionCards();
+            } catch (err) {
+              showToast(`删除卡片失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onUpsertLexicon={async (entry) => {
+            setCompanionBusy('save_lexicon');
+            try {
+              await transport.rpc<CompanionLexiconEntry>(
+                'companion/lexicon/upsert',
+                entry as unknown as Record<string, unknown>,
+              );
+              await syncCompanionLexicon();
+              showToast('已保存词条');
+            } catch (err) {
+              showToast(`保存词条失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onDeleteLexicon={async (id) => {
+            try {
+              await transport.rpc('companion/lexicon/delete', { id });
+              await syncCompanionLexicon();
+            } catch (err) {
+              showToast(`删除词条失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onMaintainLexicon={async () => {
+            setCompanionBusy('maintain_lexicon');
+            try {
+              const res = await transport.rpc<{
+                report: CompanionLexiconReport;
+                lexicon?: CompanionLexiconStore;
+              }>('companion/lexicon/maintain', {});
+              if (res.lexicon) setCompanionLexicon(res.lexicon);
+              await syncCompanionLexicon();
+              showToast(
+                `词表已维护：合并 ${res.report.mergedClusters} / 新增 ${res.report.addedFromMisses + res.report.addedFromSuggestions} / 修剪 ${res.report.prunedEntries}`,
+              );
+            } catch (err) {
+              showToast(`词表维护失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onRollbackLexicon={async () => {
+            setCompanionBusy('rollback_lexicon');
+            try {
+              const res = await transport.rpc<{ lexicon: CompanionLexiconStore }>(
+                'companion/lexicon/rollback',
+                {},
+              );
+              setCompanionLexicon(res.lexicon);
+              await syncCompanionLexicon();
+              showToast('已回滚至上一版词表');
+            } catch (err) {
+              showToast(`回滚失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onUpdateRelationship={async (patch) => {
+            setCompanionBusy('save_rel');
+            try {
+              const res = await transport.rpc<{ relationship: CompanionRelationshipState }>(
+                'companion/relationship/update',
+                patch,
+              );
+              setCompanionSnapshot((cur) =>
+                cur ? { ...cur, relationship: res.relationship } : cur,
+              );
+              showToast('已更新关系与约定');
+            } catch (err) {
+              showToast(`更新失败: ${err instanceof Error ? err.message : String(err)}`);
             } finally {
               setCompanionBusy(null);
             }

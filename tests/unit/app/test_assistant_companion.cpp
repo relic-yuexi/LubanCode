@@ -325,3 +325,153 @@ TEST_CASE("assistant_workspaces: hides unpinned companion workspace rooms from D
     CHECK(saw_dev);
     CHECK_FALSE(saw_comp);
 }
+
+TEST_CASE("assistant_companion: Phase 2.5-2.7 RPCs, rich distillation, tools toggle, and backoff") {
+    TempDir tmp("v2");
+    std::int64_t now = 1798545600000LL;
+    while (lubancode::companion::LocalHour(now) != 14) {
+        now += 3600LL * 1000LL;
+    }
+
+    auto responses = std::make_shared<std::vector<std::string>>(std::vector<std::string>{
+        R"json({"cards":[{"kind":"insight","title":"西西弗斯与倦怠","summary":"聊到反复返工像推石头","rawMaterial":"最近反复改需求，感觉一直在推石头","thoughtAtTime":"听得出他被耗得很累，我想先接住情绪","importance":4,"tags":["倦怠"],"keywordsZh":["内耗","推石头"],"keywordsEn":["burnout"],"links":[]}],"profileBullets":["反感无意义返工"],"padImpulse":{"dp":-0.2,"da":0.1,"dd":0.0},"userState":{"factualState":"本周项目反复改需求","personalAffectState":"感到倦怠想喘口气","ecpe":{"emotion":"疲惫","cause":"反复改需求","confidence":0.85}},"support":{"distressDetected":true,"wantsAdvice":false,"feelingSettled":false,"deepDisclosure":true,"repairEvent":false},"sharedSymbol":{"phrase":"推石头时刻","meaning":"指代无休止返工带来的倦怠","origin":"co_created","status":"proposed"},"innerThought":"先安静接住这份累，别急着给建议"})json",
+        R"({"mood":"warm","expressionTag":"gentle","currentActivity":"整理卡片笔记","innerThought":"午后安静翻看卡片"})",
+        "下午好，刚刚翻到之前的卡片，想轻轻问候一声。",
+    });
+    auto call_idx = std::make_shared<std::size_t>(0);
+
+    AssistantCompanionFace::Options opts;
+    opts.state_root = tmp.path;
+    opts.workspaces_dir = tmp.path / "workspaces";
+    opts.start_background_worker = false;
+    opts.now_ms = [&]() { return now; };
+    opts.config_provider = []() { return MakePrimaryConfig(); };
+    opts.backend_factory = [&](const lubancode::config::Config&) {
+        std::string next = "{}";
+        if (*call_idx < responses->size()) {
+            next = (*responses)[(*call_idx)++];
+        }
+        return std::make_unique<FakeTextBackend>(std::vector<std::string>{next});
+    };
+
+    auto face = std::make_shared<AssistantCompanionFace>(std::move(opts));
+    lubancode::app_server::Dispatcher dispatcher;
+    RegisterAssistantCompanionMethods(dispatcher, face);
+
+    // 1. memoryToolsEnabled toggles BuildCompanionToolRegistry().
+    CHECK(face->BuildCompanionToolRegistry()->Find("memory_grep") == nullptr);
+    const auto upd = CallRpc(dispatcher, 1, "companion/update", {
+        {"memoryToolsEnabled", true},
+        {"traits", {{"openness", 0.8}, {"stability", 0.75}}},
+    });
+    REQUIRE(upd.contains("result"));
+    CHECK(upd["result"]["persona"]["memoryToolsEnabled"] == true);
+    CHECK(face->BuildCompanionToolRegistry()->Find("memory_grep") != nullptr);
+    CHECK(face->BuildCompanionToolRegistry()->Find("memory_open") != nullptr);
+
+    // 2. Rich turn distillation saves card, PAD mood, dual-track state, ESConv mode, and shared symbol.
+    face->OnAfterTurn("t-v2", face->WorkspaceDirUtf8(), "turn-v2-1",
+                      "最近反复改需求，感觉一直在推石头", "确实很磨人，先歇口气吧。", true);
+    const auto card_list = CallRpc(dispatcher, 2, "companion/card/list", {{"limit", 20}});
+    REQUIRE(card_list.contains("result"));
+    REQUIRE_FALSE(card_list["result"]["cards"].empty());
+    const std::string distilled_id = card_list["result"]["cards"][0]["id"];
+
+    const auto card_read = CallRpc(dispatcher, 3, "companion/card/read", {{"id", distilled_id}});
+    REQUIRE(card_read.contains("result"));
+    CHECK(card_read["result"]["card"]["rawMaterial"].get<std::string>().find("推石头") !=
+          std::string::npos);
+    CHECK(card_read["result"]["card"]["thoughtAtTime"].get<std::string>().find("接住情绪") !=
+          std::string::npos);
+
+    // 3. Card upsert/search/delete RPCs.
+    const auto upserted = CallRpc(dispatcher, 4, "companion/card/upsert", {
+        {"id", "card-manual-1"},
+        {"kind", "promise"},
+        {"title", "晚间泡茶"},
+        {"rawMaterial", "约定十一点后喝热茶"},
+        {"thoughtAtTime", "很好的停顿仪式"},
+        {"links", nlohmann::json::array({{{"to", distilled_id}, {"rel", "resolves"}, {"reason", "缓解倦怠"}}})},
+    });
+    REQUIRE(upserted.contains("result"));
+    CHECK(upserted["result"]["card"]["id"] == "card-manual-1");
+
+    const auto searched = CallRpc(dispatcher, 5, "companion/card/search", {
+        {"query", "burnout"},
+        {"scope", "cards"},
+        {"limit", 10},
+    });
+    REQUIRE(searched.contains("result"));
+    CHECK_FALSE(searched["result"]["hits"].empty());
+    CHECK(searched["result"]["expanded"]["expandedTerms"].is_array());
+
+    const auto deleted_card = CallRpc(dispatcher, 6, "companion/card/delete", {{"id", "card-manual-1"}});
+    REQUIRE(deleted_card.contains("result"));
+    CHECK(deleted_card["result"]["deleted"] == true);
+
+    // 4. Lexicon list/upsert/maintain/rollback/delete RPCs.
+    const auto lex_list = CallRpc(dispatcher, 7, "companion/lexicon/list", {{"missLimit", 10}});
+    REQUIRE(lex_list.contains("result"));
+    CHECK(lex_list["result"]["lexicon"]["entries"].size() >= 80);
+
+    const auto lex_up = CallRpc(dispatcher, 8, "companion/lexicon/upsert", {
+        {"id", "topic-custom-test"},
+        {"layer", "topic"},
+        {"canonical", "custom_test_concept"},
+        {"zh", nlohmann::json::array({"自定义词"})},
+        {"en", nlohmann::json::array({"custom-term"})},
+        {"pinned", false},
+    });
+    REQUIRE(lex_up.contains("result"));
+
+    const auto lex_maint = CallRpc(dispatcher, 9, "companion/lexicon/maintain", {
+        {"suggestions", nlohmann::json::array({{
+            {"canonical", "sugg_concept"},
+            {"layer", "topic"},
+            {"zh", nlohmann::json::array({"建议词"})},
+            {"en", nlohmann::json::array({"suggested"})},
+        }})},
+    });
+    REQUIRE(lex_maint.contains("result"));
+    CHECK(lex_maint["result"]["report"]["addedFromSuggestions"].get<int>() >= 1);
+
+    const auto lex_roll = CallRpc(dispatcher, 10, "companion/lexicon/rollback", nlohmann::json::object());
+    REQUIRE(lex_roll.contains("result"));
+    const auto lex_del = CallRpc(dispatcher, 11, "companion/lexicon/delete", {{"id", "topic-custom-test"}});
+    REQUIRE(lex_del.contains("result"));
+    CHECK(lex_del["result"]["deleted"] == true);
+
+    // 5. Relationship get/update RPCs & shared symbol confirmation.
+    const auto rel_get = CallRpc(dispatcher, 12, "companion/relationship/get", nlohmann::json::object());
+    REQUIRE(rel_get.contains("result"));
+    CHECK(rel_get["result"]["relationship"]["userState"]["factualState"] == "本周项目反复改需求");
+    CHECK((rel_get["result"]["relationship"]["supportMode"] == "validation" ||
+           rel_get["result"]["relationship"]["supportMode"] == "exploration"));
+    REQUIRE_FALSE(rel_get["result"]["relationship"]["sharedSymbols"].empty());
+    const std::string sym_id = rel_get["result"]["relationship"]["sharedSymbols"][0]["id"];
+
+    const auto rel_upd = CallRpc(dispatcher, 13, "companion/relationship/update", {
+        {"maxStageCap", "affective"},
+        {"boundariesNote", "深夜少说教"},
+        {"symbolAction", {{"id", sym_id}, {"status", "confirmed"}}},
+    });
+    REQUIRE(rel_upd.contains("result"));
+    CHECK(rel_upd["result"]["relationship"]["maxStageCap"] == "affective");
+    CHECK(rel_upd["result"]["relationship"]["sharedSymbols"][0]["status"] == "confirmed");
+
+    // 6. RunLifeTick updates PAD/drives, pushes innerThoughts, increments ignore backoff,
+    //    and OnAfterTurn resets consecutiveIgnoredProactives to 0.
+    const auto tick = CallRpc(dispatcher, 14, "companion/life/tick", {
+        {"digestStudy", false},
+        {"allowProactive", true},
+    });
+    REQUIRE(tick.contains("result"));
+    CHECK(tick["result"].contains("proactiveDecision"));
+    CHECK(tick["result"]["lifeState"]["consecutiveIgnoredProactives"].get<int>() == 1);
+    CHECK_FALSE(tick["result"]["lifeState"]["innerThoughts"].empty());
+
+    face->OnAfterTurn("t-v2", face->WorkspaceDirUtf8(), "turn-v2-2", "好", "晚安", true);
+    const auto life_after = CallRpc(dispatcher, 15, "companion/life/state", nlohmann::json::object());
+    REQUIRE(life_after.contains("result"));
+    CHECK(life_after["result"]["lifeState"]["consecutiveIgnoredProactives"].get<int>() == 0);
+}

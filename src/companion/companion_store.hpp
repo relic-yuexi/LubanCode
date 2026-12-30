@@ -21,6 +21,10 @@
 
 #include <nlohmann/json.hpp>
 
+#include "companion/companion_cards.hpp"
+#include "companion/companion_cognition.hpp"
+#include "companion/companion_lexicon.hpp"
+
 namespace lubancode::companion {
 
 // 单段伴侣标识校验:[A-Za-z0-9_-]{1,64}。
@@ -84,6 +88,8 @@ struct CompanionPersona {
     int daily_background_call_limit = 20;
     BackgroundModelConfig background_model;
     AvatarPlaceholderConfig avatar;
+    BigFiveTraits traits;
+    bool memory_tools_enabled = false;
     std::int64_t created_at_ms = 0;
     std::int64_t updated_at_ms = 0;
 
@@ -173,6 +179,11 @@ struct LifeState {
     std::string last_diary_date;
     std::string latest_proactive_message;
     std::int64_t latest_proactive_at_ms = 0;
+    PadMood pad;
+    DriveState drives;
+    std::vector<InnerThought> inner_thoughts;
+    double proactive_threshold = 0.45;
+    int consecutive_ignored_proactives = 0;
 
     nlohmann::json ToJson() const;
     static LifeState FromJson(const nlohmann::json& j);
@@ -197,10 +208,14 @@ struct CompanionSnapshot {
     std::string user_profile_md;
     std::string workspace_dir;
     LifeState life_state;
+    RelationshipState relationship;
     std::size_t episode_count = 0;
     std::size_t milestone_count = 0;
     std::size_t study_doc_count = 0;
     std::size_t diary_count = 0;
+    std::size_t card_count = 0;
+    std::size_t lexicon_count = 0;
+    std::size_t grep_miss_count = 0;
 
     nlohmann::json ToJson() const;
 };
@@ -287,12 +302,40 @@ public:
     std::expected<void, std::string> AppendTimeline(TimelineEvent event, std::int64_t now_ms);
     std::expected<std::vector<TimelineEvent>, std::string> ListTimeline(std::size_t limit = 60);
 
+    // 卡片盒记忆(原文 + 当时思考 + 显式关联 + rg 扩散检索)
+    std::expected<std::vector<MemoryCard>, std::string> ListCards(std::size_t limit = 100);
+    std::expected<std::pair<MemoryCard, std::vector<CardBacklink>>, std::string> ReadCard(
+        std::string_view id);
+    std::expected<MemoryCard, std::string> UpsertCard(MemoryCard card, std::int64_t now_ms);
+    std::expected<bool, std::string> DeleteCard(std::string_view id);
+    std::expected<std::vector<CardSearchHit>, std::string> SearchCards(
+        std::string_view query, std::int64_t now_ms, std::size_t limit = 6,
+        tools::IRipgrepRunner* runner_override = nullptr);
+    std::expected<CardArchiveResult, std::string> GrepArchive(
+        std::string_view query, std::string_view scope, std::int64_t now_ms,
+        std::size_t max_hits = 20, tools::IRipgrepRunner* runner_override = nullptr);
+
+    // 中英双语受控词表与定期维护
+    std::expected<LexiconStoreData, std::string> GetLexicon(std::int64_t now_ms);
+    std::expected<LexiconEntry, std::string> UpsertLexicon(LexiconEntry entry,
+                                                           std::int64_t now_ms);
+    std::expected<bool, std::string> DeleteLexicon(std::string_view id);
+    std::expected<LexiconMaintenanceReport, std::string> MaintainLexiconStore(
+        const std::vector<LexiconSuggestion>& suggestions, std::int64_t now_ms);
+    std::expected<LexiconStoreData, std::string> RollbackLexiconStore();
+    std::vector<GrepMissRecord> ListGrepMisses(std::size_t limit = 50);
+
+    // 社会学关系状态机、私密词源与双轨用户状态
+    std::expected<RelationshipState, std::string> GetRelationship(std::int64_t now_ms);
+    std::expected<void, std::string> SaveRelationship(const RelationshipState& rel,
+                                                      std::int64_t now_ms);
+
     // 提示词构建:BaseSystemPrompt 仅在 persona.revision 变动时更新以保住前缀缓存;
     // TurnContext 每轮随 user 消息追加,有界 <= max_bytes 且 UTF-8 安全。
     std::expected<std::string, std::string> BuildBaseSystemPrompt(std::int64_t now_ms);
-    std::expected<std::string, std::string> BuildTurnContext(std::string_view user_query,
-                                                             std::int64_t now_ms,
-                                                             std::size_t max_bytes = 6144);
+    std::expected<std::string, std::string> BuildTurnContext(
+        std::string_view user_query, std::int64_t now_ms, std::size_t max_bytes = 6144,
+        tools::IRipgrepRunner* runner_override = nullptr);
 
 private:
     std::expected<void, std::string> EnsureSeededLocked(std::int64_t now_ms);

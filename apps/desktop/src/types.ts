@@ -567,6 +567,178 @@ export interface CompanionAvatarConfig {
   voiceId: string;
 }
 
+export interface CompanionBigFiveTraits {
+  openness: number;
+  conscientiousness: number;
+  extraversion: number;
+  agreeableness: number;
+  stability: number;
+}
+
+export interface CompanionPadMood {
+  p: number;
+  a: number;
+  d: number;
+}
+
+export interface CompanionDriveState {
+  energy: number;
+  curiosity: number;
+  relatedness: number;
+  autonomy: number;
+  competence: number;
+}
+
+export interface CompanionInnerThought {
+  id: string;
+  content: string;
+  source: string;
+  urgency: number;
+  createdAtMs: number;
+  shared: boolean;
+}
+
+export interface CompanionCardLink {
+  to: string;
+  rel: 'echoes' | 'evolves' | 'supersedes' | 'contrasts' | 'resolves' | 'inspired_by' | string;
+  reason: string;
+}
+
+export interface CompanionCardBacklink {
+  fromId: string;
+  rel: string;
+  reason: string;
+}
+
+export interface CompanionMemoryCard {
+  id: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  kind: 'episode' | 'promise' | 'preference' | 'insight' | 'shared_symbol' | 'repair' | string;
+  title: string;
+  summary: string;
+  rawMaterial: string;
+  thoughtAtTime: string;
+  moodAtTime: string;
+  padAtTime: [number, number, number];
+  importance: number;
+  pinned: boolean;
+  tags: string[];
+  keywordsZh: string[];
+  keywordsEn: string[];
+  supersedes: string[];
+  links: CompanionCardLink[];
+  backlinks?: CompanionCardBacklink[];
+  accessTimestamps?: number[];
+  sourceTurnId?: string;
+}
+
+export interface CompanionArchiveGrepHit {
+  targetId: string;
+  scope: 'cards' | 'diary' | 'study' | string;
+  relPath: string;
+  lineNumber: number;
+  snippet: string;
+  exactMatch: boolean;
+  linkCount: number;
+}
+
+export interface CompanionCardSearchHit {
+  card: CompanionMemoryCard;
+  score: number;
+  matchKind: 'exact' | 'lexicon' | 'spread' | 'activation' | string;
+  viaCardId?: string;
+  viaReason?: string;
+}
+
+export interface CompanionExpandedQuery {
+  rawTokens: string[];
+  expandedTerms: string[];
+  regexAlternation: string;
+  matchedEntryIds: string[];
+}
+
+export interface CompanionLexiconEntry {
+  id: string;
+  layer: 'core' | 'topic' | 'personal' | string;
+  canonical: string;
+  zh: string[];
+  en: string[];
+  relatedTags: string[];
+  hitCount: number;
+  lastHitAtMs: number;
+  createdAtMs: number;
+  origin: string;
+  pinned: boolean;
+}
+
+export interface CompanionLexiconStore {
+  version: number;
+  lastMaintainedAtMs: number;
+  cardsSinceMaintenance: number;
+  entries: CompanionLexiconEntry[];
+}
+
+export interface CompanionGrepMiss {
+  timestampMs: number;
+  query: string;
+  tokens: string[];
+  scope: string;
+  hitCount: number;
+  expandedUsed: boolean;
+  modelTier?: string;
+}
+
+export interface CompanionLexiconReport {
+  mergedClusters: number;
+  addedFromMisses: number;
+  addedFromSuggestions: number;
+  prunedEntries: number;
+  totalEntries: number;
+  rolledBackAvailable: boolean;
+}
+
+export interface CompanionSharedSymbol {
+  id: string;
+  phrase: string;
+  meaning: string;
+  origin: 'user' | 'companion' | 'co_created' | string;
+  status: 'proposed' | 'confirmed' | 'deprecated' | string;
+  sourceCardId?: string;
+  repairNote?: string;
+  confirmCount: number;
+  lastUsedAtMs: number;
+  createdAtMs: number;
+}
+
+export interface CompanionEmotionCausePair {
+  emotion: string;
+  cause: string;
+  confidence: number;
+}
+
+export interface CompanionDualTrackUserState {
+  factualState: string;
+  factualUpdatedMs: number;
+  personalAffectState: string;
+  affectUpdatedMs: number;
+  latestEcpe: CompanionEmotionCausePair;
+}
+
+export interface CompanionRelationshipState {
+  stage: 'orientation' | 'exploratory' | 'affective' | 'stable_companion' | string;
+  maxStageCap: 'orientation' | 'exploratory' | 'affective' | 'stable_companion' | string;
+  trustScore: number;
+  turnCount: number;
+  activeDays: number;
+  lastActiveDate: string;
+  supportMode: 'casual' | 'exploration' | 'validation' | 'insight' | 'action' | string;
+  sharedSymbols: CompanionSharedSymbol[];
+  userState: CompanionDualTrackUserState;
+  repairCount: number;
+  boundariesNote: string;
+}
+
 export interface CompanionPersona {
   id: string;
   name: string;
@@ -585,6 +757,8 @@ export interface CompanionPersona {
   dailyBackgroundCallLimit: number;
   backgroundModel: CompanionBackgroundModel;
   avatar: CompanionAvatarConfig;
+  traits?: CompanionBigFiveTraits;
+  memoryToolsEnabled?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -605,6 +779,11 @@ export interface CompanionLifeState {
   lastDiaryDate: string;
   latestProactiveMessage: string;
   latestProactiveAtMs: number;
+  pad?: CompanionPadMood;
+  drives?: CompanionDriveState;
+  innerThoughts?: CompanionInnerThought[];
+  proactiveThreshold?: number;
+  consecutiveIgnoredProactives?: number;
 }
 
 export interface CompanionSnapshot {
@@ -614,11 +793,15 @@ export interface CompanionSnapshot {
   userProfileMd: string;
   workspaceDir: string;
   lifeState: CompanionLifeState;
+  relationship?: CompanionRelationshipState;
   counts: {
     episodes: number;
     milestones: number;
     studyDocs: number;
     diaries: number;
+    cards?: number;
+    lexicon?: number;
+    grepMisses?: number;
   };
 }
 

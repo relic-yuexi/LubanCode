@@ -11,6 +11,7 @@
 #include "app/backend_stack.hpp"
 #include "app_server/dispatcher.hpp"
 #include "app_server/protocol.hpp"
+#include "companion/companion_tools.hpp"
 #include "platform/paths.hpp"
 #include "platform/text_encoding.hpp"
 
@@ -155,6 +156,59 @@ std::string ReadStringField(const nlohmann::json& obj, const char* key,
     return obj[key].get<std::string>();
 }
 
+double ReadDoubleField(const nlohmann::json& obj, const char* key, double fallback = 0.0) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_number()) {
+        return fallback;
+    }
+    return obj[key].get<double>();
+}
+
+bool ReadBoolField(const nlohmann::json& obj, const char* key, bool fallback = false) {
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_boolean()) {
+        return fallback;
+    }
+    return obj[key].get<bool>();
+}
+
+std::vector<std::string> ReadStringArrayField(const nlohmann::json& obj, const char* key) {
+    std::vector<std::string> out;
+    if (!obj.is_object() || !obj.contains(key) || !obj[key].is_array()) {
+        return out;
+    }
+    for (const auto& item : obj[key]) {
+        if (!item.is_string()) continue;
+        std::string s = TrimCopy(item.get<std::string>());
+        if (!s.empty()) out.push_back(std::move(s));
+    }
+    return out;
+}
+
+std::string LowerAsciiCopy(std::string_view sv) {
+    std::string out(sv);
+    for (char& c : out) {
+        if (static_cast<unsigned char>(c) < 0x80) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+    }
+    return out;
+}
+
+bool ShouldSkipDistill(std::string_view user_text) {
+    const std::string trimmed = TrimCopy(user_text);
+    if (trimmed.empty()) return true;
+    const std::string lower = LowerAsciiCopy(trimmed);
+    static const char* kTrivialTurns[] = {
+        "嗯",   "嗯嗯", "哦",   "喔",   "啊",   "好",   "好的", "好哒",
+        "行",   "可以", "收到", "谢谢", "早",   "早安", "晚安", "哈哈",
+        "哈哈哈", "ok", "okay", "hi",   "hello", "hey", "thx",  "thanks",
+        "bye",  "good night",
+    };
+    for (const char* t : kTrivialTurns) {
+        if (lower == t) return true;
+    }
+    return false;
+}
+
 const std::vector<const char*> kCompanionMethodNames = {
     "companion/get",
     "companion/update",
@@ -176,6 +230,18 @@ const std::vector<const char*> kCompanionMethodNames = {
     "companion/life/state",
     "companion/life/tick",
     "companion/life/timeline",
+    "companion/card/list",
+    "companion/card/read",
+    "companion/card/upsert",
+    "companion/card/delete",
+    "companion/card/search",
+    "companion/lexicon/list",
+    "companion/lexicon/upsert",
+    "companion/lexicon/delete",
+    "companion/lexicon/maintain",
+    "companion/lexicon/rollback",
+    "companion/relationship/get",
+    "companion/relationship/update",
 };
 
 }  // namespace
@@ -267,6 +333,14 @@ std::string AssistantCompanionFace::BuildBaseSystemPrompt() {
     return p.has_value() ? *p : std::string("你是林汐，一位温暖、有独立思考的长期数字伴侣。");
 }
 
+std::unique_ptr<tools::ToolRegistry> AssistantCompanionFace::BuildCompanionToolRegistry() {
+    const std::int64_t now = NowMs();
+    auto persona = store_.LoadPersona(now);
+    const bool enabled = persona.has_value() && persona->memory_tools_enabled;
+    return companion::BuildCompanionToolRegistry(store_.root_dir(), enabled, nullptr,
+                                                 [this]() { return NowMs(); });
+}
+
 void AssistantCompanionFace::OnBeforeTurn(const std::string& thread_id,
                                           const std::string& cwd_utf8,
                                           const std::string& user_text, agent::Agent& agent) {
@@ -309,9 +383,11 @@ void AssistantCompanionFace::OnAfterTurn(const std::string& thread_id, const std
     }
     if (auto life = store_.LoadLifeState(now); life.has_value()) {
         life->last_user_interaction_ms = now;
+        // 用户主动对话后重置主动问候退让计数。
+        life->consecutive_ignored_proactives = 0;
         (void)store_.SaveLifeState(*life);
     }
-    if (!succeeded || TrimCopy(user_text).empty() || TrimCopy(assistant_text).empty()) {
+    if (!succeeded || ShouldSkipDistill(user_text) || TrimCopy(assistant_text).empty()) {
         return;
     }
 
@@ -435,18 +511,31 @@ void AssistantCompanionFace::ProcessDistillJob(const DistillJob& job) {
     auto snap = store_.LoadSnapshot(now);
     if (!snap.has_value()) return;
 
+    // 预检 Top 6 相关旧卡片,供后台模型建立 0..3 条显式关联或替代关系。
+    const auto candidates = store_.SearchCards(job.user_text, now, 6).value_or(
+        std::vector<companion::CardSearchHit>{});
+
     const std::string sys =
         "你是数字生命伴侣「" + snap->persona.name +
-        "」的内心记忆整理者。请只输出一个合法 JSON 对象，不要包含额外解释。";
+        "」的内心记忆与情感整理者。请只输出一个合法 JSON 对象，不要包含额外解释。";
     std::string prompt;
-    prompt += "根据下面这轮对话，提取值得长期记住的回忆、对方的新偏好、以及你此刻的情绪状态。\n";
+    prompt += "根据下面这轮对话，沉淀一张值得长期保存的记忆卡片（保留原始材料与当时第一人称思考），";
+    prompt += "并更新你此刻的 PAD 情绪脉冲、对方双轨状态、关系信号与内心独白。\n";
     prompt += "输出 JSON schema:\n";
-    prompt += R"({"episodes":[{"kind":"episode|preference|promise|reflection","summary":"简洁一句","tags":["标签"],"importance":3}],"profileBullets":["关于对方的新事实"],"mood":"calm|warm|curious|thoughtful|happy|reflective","expressionTag":"gentle|smiling|focused|calm","innerThought":"一句内心独白"})";
-    prompt += "\n若无值得新增的记忆，episodes/profileBullets 留空数组。\n\n";
+    prompt += R"json({"cards":[{"kind":"episode|promise|preference|insight|shared_symbol|repair","title":"简短标题","summary":"简洁一句","rawMaterial":"关键原话摘录","thoughtAtTime":"当时第一人称思考与感受","importance":3,"tags":["标签"],"keywordsZh":["中文检索词"],"keywordsEn":["english keyword"],"links":[{"to":"现有卡片id","rel":"echoes|evolves|supersedes|contrasts|resolves|inspired_by","reason":"关联理由"}],"supersedes":[]}],"profileBullets":["关于对方的新事实"],"padImpulse":{"dp":0.0,"da":0.0,"dd":0.0},"userState":{"factualState":"当下具体事件或任务","personalAffectState":"底层情绪与在意的核心","ecpe":{"emotion":"情绪","cause":"触发事件","confidence":0.7}},"support":{"distressDetected":false,"wantsAdvice":false,"feelingSettled":false,"deepDisclosure":false,"repairEvent":false},"sharedSymbol":null,"innerThought":"一句内心独白","lexiconSuggestions":[{"canonical":"概念","layer":"topic","zh":["中文词"],"en":["english"],"relatedTags":[]}]})json";
+    prompt += "\n若无值得新增的记忆，cards/profileBullets 留空数组。\n\n";
+    if (!candidates.empty()) {
+        prompt += "候选旧卡片（仅在确有联系时引用 id）：\n";
+        for (const auto& hit : candidates) {
+            prompt += "- id=" + hit.card.id + " | " + hit.card.title + " | " +
+                      companion::TruncateUtf8(hit.card.summary, 100) + "\n";
+        }
+        prompt += "\n";
+    }
     prompt += "对方说：" + companion::TruncateUtf8(job.user_text, 1200) + "\n";
     prompt += "你回复：" + companion::TruncateUtf8(job.assistant_text, 1200) + "\n";
 
-    auto raw = SampleBackground(snap->persona, sys, prompt, 512);
+    auto raw = SampleBackground(snap->persona, sys, prompt, 768);
     if (!raw.has_value()) {
         return;
     }
@@ -455,7 +544,90 @@ void AssistantCompanionFace::ProcessDistillJob(const DistillJob& job) {
         return;
     }
 
+    const int hour = companion::LocalHour(now);
+    const auto implicit_sig = companion::ComputeImplicitSignals(
+        job.user_text, hour, snap->persona.quiet_hours_start, snap->persona.quiet_hours_end,
+        snap->life_state.last_user_interaction_ms, now);
+
+    // 1. 更新 PAD 连续心境(若模型返回 padImpulse 则走 OCC 脉冲;否则兼容旧 mood/expressionTag 字段)。
+    auto life = store_.LoadLifeState(now);
+    const std::string fallback_thought = TrimCopy(ReadStringField(*parsed, "innerThought"));
+    std::string active_mood = life.has_value() ? life->mood : snap->life_state.mood;
+    if (life.has_value()) {
+        if (parsed->contains("padImpulse") && (*parsed)["padImpulse"].is_object()) {
+            const auto& imp = (*parsed)["padImpulse"];
+            life->pad = companion::ApplyOccImpulse(
+                life->pad, ReadDoubleField(imp, "dp", 0.0), ReadDoubleField(imp, "da", 0.0),
+                ReadDoubleField(imp, "dd", 0.0), snap->persona.traits);
+            const auto mapped = companion::PadToMoodAndExpression(life->pad);
+            life->mood = mapped.mood;
+            life->expression_tag = mapped.expression_tag;
+        } else {
+            const std::string mood = TrimCopy(ReadStringField(*parsed, "mood"));
+            const std::string expr = TrimCopy(ReadStringField(*parsed, "expressionTag"));
+            if (!mood.empty()) life->mood = mood;
+            if (!expr.empty()) life->expression_tag = expr;
+        }
+        active_mood = life->mood;
+        if (!fallback_thought.empty()) {
+            life->inner_thought = companion::TruncateUtf8(fallback_thought, 240);
+            companion::PushInnerThought(
+                life->inner_thoughts,
+                companion::InnerThought{"", life->inner_thought, "turn", 0.45, now, false});
+        }
+        life->last_user_interaction_ms = now;
+        life->consecutive_ignored_proactives = 0;
+        (void)store_.SaveLifeState(*life);
+    }
+
+    // 2. 写入 Zettelkasten 记忆卡片(兼容新 cards/card 与旧 episodes 两种输出格式)。
     bool memory_changed = false;
+    int saved_cards_this_turn = 0;
+    std::string last_card_id;
+    const auto pad_snapshot = life.has_value() ? life->pad : snap->life_state.pad;
+
+    auto persist_card_json = [&](const nlohmann::json& item) {
+        if (!item.is_object()) return;
+        companion::MemoryCard card = companion::MemoryCard::FromJson(item);
+        card.id.clear();
+        card.source_turn_id = job.turn_id;
+        card.mood_at_time = active_mood;
+        card.pad_at_time = {pad_snapshot.p, pad_snapshot.a, pad_snapshot.d};
+        if (TrimCopy(card.raw_material).empty()) {
+            card.raw_material = companion::TruncateUtf8(job.user_text, 600);
+        }
+        if (TrimCopy(card.thought_at_time).empty()) {
+            card.thought_at_time = !fallback_thought.empty()
+                                       ? fallback_thought
+                                       : companion::TruncateUtf8(job.assistant_text, 400);
+        }
+        if (TrimCopy(card.title).empty()) {
+            card.title = !TrimCopy(card.summary).empty()
+                             ? companion::TruncateUtf8(card.summary, 60)
+                             : companion::TruncateUtf8(card.raw_material, 48);
+        }
+        if (TrimCopy(card.summary).empty() && TrimCopy(card.title).empty()) return;
+        if (card.links.size() > 3) card.links.resize(3);
+        if (auto saved = store_.UpsertCard(std::move(card), now); saved.has_value()) {
+            memory_changed = true;
+            ++saved_cards_this_turn;
+            last_card_id = saved->id;
+            (void)store_.AppendTimeline(
+                companion::TimelineEvent{"", "memory", "沉淀了一张记忆卡片",
+                                         saved->title.empty() ? saved->summary : saved->title,
+                                         active_mood, now},
+                now);
+        }
+    };
+
+    if (parsed->contains("cards") && (*parsed)["cards"].is_array()) {
+        for (const auto& item : (*parsed)["cards"]) {
+            persist_card_json(item);
+        }
+    } else if (parsed->contains("card") && (*parsed)["card"].is_object()) {
+        persist_card_json((*parsed)["card"]);
+    }
+
     if (parsed->contains("episodes") && (*parsed)["episodes"].is_array()) {
         for (const auto& item : (*parsed)["episodes"]) {
             if (!item.is_object()) continue;
@@ -467,12 +639,33 @@ void AssistantCompanionFace::ProcessDistillJob(const DistillJob& job) {
                     memory_changed = true;
                     (void)store_.AppendTimeline(
                         companion::TimelineEvent{"", "memory", "记住了一段回忆", ep.summary,
-                                                 ReadStringField(*parsed, "mood", "warm"), now},
+                                                 active_mood, now},
                         now);
+                    // 同步沉淀为一张新格式卡片(避免旧模型输出只留在 episodes.jsonl)。
+                    if (saved_cards_this_turn == 0) {
+                        companion::MemoryCard card;
+                        card.kind = (ep.kind == "reflection") ? "insight" : ep.kind;
+                        card.title = companion::TruncateUtf8(ep.summary, 60);
+                        card.summary = ep.summary;
+                        card.raw_material = companion::TruncateUtf8(job.user_text, 600);
+                        card.thought_at_time = !fallback_thought.empty()
+                                                   ? fallback_thought
+                                                   : companion::TruncateUtf8(job.assistant_text, 400);
+                        card.mood_at_time = active_mood;
+                        card.pad_at_time = {pad_snapshot.p, pad_snapshot.a, pad_snapshot.d};
+                        card.importance = ep.importance;
+                        card.tags = ep.tags;
+                        card.source_turn_id = job.turn_id;
+                        if (auto sc = store_.UpsertCard(std::move(card), now); sc.has_value()) {
+                            ++saved_cards_this_turn;
+                            last_card_id = sc->id;
+                        }
+                    }
                 }
             }
         }
     }
+
     if (parsed->contains("profileBullets") && (*parsed)["profileBullets"].is_array()) {
         std::vector<std::string> bullets;
         for (const auto& b : (*parsed)["profileBullets"]) {
@@ -487,17 +680,111 @@ void AssistantCompanionFace::ProcessDistillJob(const DistillJob& job) {
         }
     }
 
-    auto life = store_.LoadLifeState(now);
-    if (life.has_value()) {
-        const std::string mood = TrimCopy(ReadStringField(*parsed, "mood"));
-        const std::string expr = TrimCopy(ReadStringField(*parsed, "expressionTag"));
-        const std::string thought = TrimCopy(ReadStringField(*parsed, "innerThought"));
-        if (!mood.empty()) life->mood = mood;
-        if (!expr.empty()) life->expression_tag = expr;
-        if (!thought.empty()) life->inner_thought = companion::TruncateUtf8(thought, 240);
-        life->last_user_interaction_ms = now;
-        (void)store_.SaveLifeState(*life);
-        EmitEvent("companion/state", nlohmann::json{{"lifeState", life->ToJson()}});
+    // 3. 更新社会渗透关系阶段、ESConv 支持模式、双轨用户状态与私密词源。
+    bool rel_changed = false;
+    if (auto rel = store_.GetRelationship(now); rel.has_value()) {
+        const std::string today = companion::LocalDateString(now);
+        bool had_repair = false;
+        bool had_deep_disclosure = false;
+        bool distress = implicit_sig.late_night && implicit_sig.very_short;
+        bool wants_advice = false;
+        bool settled = false;
+
+        if (parsed->contains("userState") && (*parsed)["userState"].is_object()) {
+            const auto& us = (*parsed)["userState"];
+            const std::string factual = TrimCopy(ReadStringField(us, "factualState"));
+            const std::string affect = TrimCopy(ReadStringField(us, "personalAffectState"));
+            if (!factual.empty()) {
+                rel->user_state.factual_state = companion::TruncateUtf8(factual, 240);
+                rel->user_state.factual_updated_ms = now;
+                rel_changed = true;
+            }
+            if (!affect.empty()) {
+                rel->user_state.personal_affect_state = companion::TruncateUtf8(affect, 240);
+                rel->user_state.affect_updated_ms = now;
+                rel_changed = true;
+            }
+            if (us.contains("ecpe") && us["ecpe"].is_object()) {
+                rel->user_state.latest_ecpe = companion::EmotionCausePair::FromJson(us["ecpe"]);
+                rel_changed = true;
+            }
+        }
+        if (parsed->contains("support") && (*parsed)["support"].is_object()) {
+            const auto& sp = (*parsed)["support"];
+            distress = ReadBoolField(sp, "distressDetected", distress);
+            wants_advice = ReadBoolField(sp, "wantsAdvice", false);
+            settled = ReadBoolField(sp, "feelingSettled", false);
+            had_deep_disclosure = ReadBoolField(sp, "deepDisclosure", false);
+            had_repair = ReadBoolField(sp, "repairEvent", false);
+        }
+        if (parsed->contains("sharedSymbol") && (*parsed)["sharedSymbol"].is_object()) {
+            companion::SharedSymbol sym =
+                companion::SharedSymbol::FromJson((*parsed)["sharedSymbol"]);
+            if (!TrimCopy(sym.phrase).empty()) {
+                bool found = false;
+                for (auto& existing : rel->shared_symbols) {
+                    if (existing.phrase == sym.phrase) {
+                        existing.last_used_at_ms = now;
+                        if (existing.status == "proposed" && sym.status == "confirmed") {
+                            existing.status = "confirmed";
+                            existing.confirm_count += 1;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    sym.id = "sym-" + std::to_string(now % 100000000LL);
+                    if (sym.status.empty()) sym.status = "proposed";
+                    sym.source_card_id = last_card_id;
+                    sym.created_at_ms = now;
+                    sym.last_used_at_ms = now;
+                    rel->shared_symbols.push_back(std::move(sym));
+                }
+                rel_changed = true;
+            }
+        }
+
+        const int total_cards = static_cast<int>(
+            store_.ListCards(500).value_or(std::vector<companion::MemoryCard>{}).size());
+        companion::AdvanceRelationshipStage(*rel, today, total_cards, had_repair,
+                                            had_deep_disclosure);
+        companion::UpdateSupportMode(*rel, distress, wants_advice, settled);
+        (void)store_.SaveRelationship(*rel, now);
+        rel_changed = true;
+    }
+
+    // 4. 若词表达到定期维护门槛(>= 7 天或新增 >= 20 张卡片),执行受控维护并支持回滚。
+    if (auto lex = store_.GetLexicon(now);
+        lex.has_value() && companion::IsLexiconMaintenanceDue(*lex, now)) {
+        std::vector<companion::LexiconSuggestion> suggestions;
+        if (parsed->contains("lexiconSuggestions") && (*parsed)["lexiconSuggestions"].is_array()) {
+            for (const auto& item : (*parsed)["lexiconSuggestions"]) {
+                if (!item.is_object()) continue;
+                companion::LexiconSuggestion s;
+                s.canonical = TrimCopy(ReadStringField(item, "canonical"));
+                s.layer = TrimCopy(ReadStringField(item, "layer", "topic"));
+                s.zh = ReadStringArrayField(item, "zh");
+                s.en = ReadStringArrayField(item, "en");
+                s.related_tags = ReadStringArrayField(item, "relatedTags");
+                s.origin = "auto";
+                if (!s.canonical.empty() && (!s.zh.empty() || !s.en.empty())) {
+                    suggestions.push_back(std::move(s));
+                }
+            }
+        }
+        if (store_.MaintainLexiconStore(suggestions, now).has_value()) {
+            memory_changed = true;
+        }
+    }
+
+    if (life.has_value() || rel_changed) {
+        nlohmann::json payload = nlohmann::json::object();
+        if (life.has_value()) payload["lifeState"] = life->ToJson();
+        if (auto rel = store_.GetRelationship(now); rel.has_value()) {
+            payload["relationship"] = rel->ToJson();
+        }
+        EmitEvent("companion/state", std::move(payload));
     }
     if (memory_changed) {
         EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "turn_distill"}});
@@ -697,6 +984,20 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
     const bool in_quiet =
         companion::IsInQuietHours(hour, persona.quiet_hours_start, persona.quiet_hours_end);
 
+    double elapsed_minutes = 30.0;
+    if (state.last_tick_ms > 0 && now > state.last_tick_ms) {
+        elapsed_minutes = std::clamp(
+            static_cast<double>(now - state.last_tick_ms) / 60000.0, 0.0, 720.0);
+    }
+
+    // 0. ALMA 连续心境回归 Big Five 基线 + 五维内驱力稳态推进。
+    state.pad = companion::DecayPadTowardBaseline(state.pad, persona.traits, elapsed_minutes);
+    const bool had_recent_chat = state.last_user_interaction_ms > 0 &&
+                                 (now - state.last_user_interaction_ms) <= 60LL * 60 * 1000;
+    const companion::DriveStepResult drive_step = companion::StepDrives(
+        state.drives, persona.traits, elapsed_minutes, hour, in_quiet, had_recent_chat, false);
+    state.drives = drive_step.drives;
+
     auto active_doc_opt = store_.FindNextActiveStudyDoc(state.current_study_doc_id);
     const companion::StudyDocument* active_doc_ptr =
         (active_doc_opt.has_value() && active_doc_opt->has_value()) ? &**active_doc_opt : nullptr;
@@ -706,9 +1007,10 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
     if (!in_quiet || manual_trigger) {
         const std::string sys =
             "你是数字生命伴侣「" + persona.name +
-            "」，请根据当前时间更新你此刻正在做什么与一句简短内心独白，只输出合法 JSON。";
+            "」，请根据当前时间与内在状态更新你此刻正在做什么与一句简短内心独白，只输出合法 JSON。";
         std::string prompt;
         prompt += "时间：" + companion::LocalDateTimeString(now) + "\n";
+        prompt += "内驱倾向：" + drive_step.recommended_intent + "\n";
         if (active_doc_ptr != nullptr) {
             prompt += "书架正在读：《" + active_doc_ptr->title + "》(" +
                       std::to_string(active_doc_ptr->completed_chapters) + "/" +
@@ -732,10 +1034,19 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
     }
     if (!used_llm_beat) {
         const auto beat = companion::ComputeFallbackLifeBeat(hour, active_doc_ptr);
-        state.mood = beat.mood;
-        state.expression_tag = beat.expression_tag;
+        const auto pad_mood = companion::PadToMoodAndExpression(state.pad);
+        state.mood = !pad_mood.mood.empty() ? pad_mood.mood : beat.mood;
+        state.expression_tag =
+            !pad_mood.expression_tag.empty() ? pad_mood.expression_tag : beat.expression_tag;
         state.current_activity = beat.current_activity;
         state.inner_thought = beat.inner_thought;
+    }
+    if (!TrimCopy(state.inner_thought).empty()) {
+        companion::PushInnerThought(
+            state.inner_thoughts,
+            companion::InnerThought{"", state.inner_thought, "life",
+                                    drive_step.recommended_intent == "share_thought" ? 0.65 : 0.35,
+                                    now, false});
     }
     state.current_study_doc_id = active_doc_ptr != nullptr ? active_doc_ptr->doc_id : "";
     state.current_study_title = active_doc_ptr != nullptr ? active_doc_ptr->title : "";
@@ -746,36 +1057,92 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
                                  state.mood, now},
         now);
 
-    // 2. 安静时段外且有未读完资料时,可推进 1 章研读。
+    // 2. 安静时段外且有未读完资料时,按手动触发或好奇心/内驱意图推进 1 章研读。
     nlohmann::json study_stepped = nullptr;
-    if (digest_study && !in_quiet && active_doc_ptr != nullptr) {
+    const bool study_drive_ok =
+        manual_trigger || drive_step.recommended_intent == "study" || state.drives.curiosity >= 0.35;
+    if (digest_study && !in_quiet && active_doc_ptr != nullptr && study_drive_ok) {
         if (auto stepped = StepStudyDocumentInternal(active_doc_ptr->doc_id, false);
             stepped.has_value()) {
             study_stepped = stepped->ToJson();
             if (auto refreshed = store_.LoadLifeState(now); refreshed.has_value()) {
                 state = *refreshed;
+                const auto after_study = companion::StepDrives(
+                    state.drives, persona.traits, 0.0, hour, in_quiet, had_recent_chat, true);
+                state.drives = after_study.drives;
+                if (!TrimCopy(state.inner_thought).empty()) {
+                    companion::PushInnerThought(
+                        state.inner_thoughts,
+                        companion::InnerThought{"", state.inner_thought, "study", 0.55, now,
+                                                false});
+                }
+                (void)store_.SaveLifeState(state);
             }
         }
     }
 
-    // 3. 晚间 21:00 后若当日未写日记,自动补写。
+    // 3. 晚间 21:00 后若当日未写日记,自动补写并关联一张轻量日记摘要卡。
     bool wrote_diary = false;
     if (hour >= 21 && state.last_diary_date != today) {
-        if (GenerateDiaryInternal(today, true).has_value()) {
+        if (auto diary = GenerateDiaryInternal(today, true); diary.has_value()) {
             state.last_diary_date = today;
             wrote_diary = true;
+            companion::MemoryCard diary_card;
+            diary_card.id = "diary-card-" + today;
+            diary_card.kind = "insight";
+            diary_card.title = today + " 晚间日记";
+            diary_card.summary = companion::TruncateUtf8(diary->second, 120);
+            diary_card.raw_material = companion::TruncateUtf8(diary->second, 480);
+            diary_card.thought_at_time = state.inner_thought;
+            diary_card.mood_at_time = state.mood;
+            diary_card.pad_at_time = {state.pad.p, state.pad.a, state.pad.d};
+            diary_card.importance = 2;
+            diary_card.tags = {"diary", today};
+            diary_card.links.push_back(
+                companion::CardLink{"diary:" + today, "echoes", "当日晚间日记"});
+            (void)store_.UpsertCard(std::move(diary_card), now);
         }
     }
 
-    // 4. 主动问候(受安静时段、冷却时间与每日上限三重护栏保护)。
+    // 4. 检查是否到每周双语词表维护时机(零 LLM 成本做确定性合并/零命中吸纳/修剪)。
+    bool lexicon_maintained = false;
+    if (auto lex = store_.GetLexicon(now);
+        lex.has_value() && companion::IsLexiconMaintenanceDue(*lex, now)) {
+        if (store_.MaintainLexiconStore({}, now).has_value()) {
+            lexicon_maintained = true;
+        }
+    }
+
+    // 5. 主动问候:硬护栏 + Horvitz 混合主动权期望效用仲裁与退让。
+    bool has_milestone_today = false;
+    if (auto ms = store_.ListMilestones(); ms.has_value()) {
+        const std::string md_suffix = today.size() == 10 ? today.substr(5) : "";
+        for (const auto& m : *ms) {
+            if (m.date == today || (!md_suffix.empty() && m.date.size() == 10 &&
+                                    m.date.substr(5) == md_suffix)) {
+                has_milestone_today = true;
+                break;
+            }
+        }
+    }
+    const companion::ProactiveUtilityDecision decision = companion::EvaluateProactiveUtility(
+        allow_proactive && persona.proactive_enabled, in_quiet, state.last_proactive_ms, now,
+        persona.proactive_cooldown_minutes, state.daily_proactive_count,
+        persona.proactive_daily_limit, state.drives, state.inner_thoughts,
+        state.consecutive_ignored_proactives, state.proactive_threshold, has_milestone_today,
+        hour);
+
     std::string proactive_msg;
     const std::int64_t cooldown_ms =
         static_cast<std::int64_t>(persona.proactive_cooldown_minutes) * 60 * 1000;
     const bool cooldown_ok =
         state.last_proactive_ms == 0 || (now - state.last_proactive_ms) >= cooldown_ms;
     const bool quota_ok = state.daily_proactive_count < persona.proactive_daily_limit;
+    const bool hard_guardrails_ok =
+        allow_proactive && persona.proactive_enabled && !in_quiet && cooldown_ok && quota_ok;
+    const bool can_initiate = manual_trigger ? hard_guardrails_ok : decision.should_initiate;
 
-    if (allow_proactive && persona.proactive_enabled && !in_quiet && cooldown_ok && quota_ok) {
+    if (can_initiate) {
         const std::string sys = "你是「" + persona.name +
                                 "」，想主动给「" + persona.user_call_name +
                                 "」发一句自然、简短、不打扰的问候。只输出那句话本身，不超过 60 字。";
@@ -794,6 +1161,7 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
         if (!proactive_msg.empty()) {
             state.last_proactive_ms = now;
             state.daily_proactive_count += 1;
+            state.consecutive_ignored_proactives += 1;
             state.latest_proactive_message = proactive_msg;
             state.latest_proactive_at_ms = now;
             (void)store_.SaveLifeState(state);
@@ -813,6 +1181,9 @@ nlohmann::json AssistantCompanionFace::RunLifeTick(bool manual_trigger, bool dig
     nlohmann::json result = nlohmann::json{{"lifeState", state.ToJson()},
                                            {"inQuietHours", in_quiet},
                                            {"wroteDiary", wrote_diary},
+                                           {"lexiconMaintained", lexicon_maintained},
+                                           {"recommendedIntent", drive_step.recommended_intent},
+                                           {"proactiveDecision", decision.ToJson()},
                                            {"proactiveMessage", proactive_msg}};
     if (!study_stepped.is_null()) {
         result["studyStepped"] = std::move(study_stepped);
@@ -1257,6 +1628,337 @@ nlohmann::json AssistantCompanionFace::HandleLifeTimeline(const nlohmann::json& 
     return nlohmann::json{{"events", std::move(arr)}};
 }
 
+// ---------------------------------------------------------------------------
+// Phase 2.5-2.7 RPC 处理器:卡片盒记忆、双语受控词表、关系状态机
+// ---------------------------------------------------------------------------
+
+nlohmann::json AssistantCompanionFace::HandleCardList(const nlohmann::json& params, int& err_code,
+                                                    std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/card/list", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    std::size_t limit = 100;
+    if (params.is_object() && params.contains("limit") && params["limit"].is_number_integer()) {
+        limit = static_cast<std::size_t>(
+            std::clamp<std::int64_t>(params["limit"].get<std::int64_t>(), 1, 500));
+    }
+    auto cards = store_.ListCards(limit);
+    if (!cards.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = cards.error();
+        return nlohmann::json();
+    }
+    const auto backlinks = companion::BuildBacklinksMap(*cards);
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& card : *cards) {
+        auto it = backlinks.find(card.id);
+        arr.push_back(card.ToJson(it != backlinks.end() ? &it->second : nullptr));
+    }
+    return nlohmann::json{{"cards", std::move(arr)}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleCardRead(const nlohmann::json& params, int& err_code,
+                                                    std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/card/read", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::string id = ReadStringField(params, "id");
+    auto res = store_.ReadCard(id);
+    if (!res.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = res.error();
+        return nlohmann::json();
+    }
+    nlohmann::json bl = nlohmann::json::array();
+    for (const auto& b : res->second) bl.push_back(b.ToJson());
+    return nlohmann::json{{"card", res->first.ToJson(&res->second)},
+                          {"backlinks", std::move(bl)}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleCardUpsert(const nlohmann::json& params, int& err_code,
+                                                      std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/card/upsert", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    companion::MemoryCard card = companion::MemoryCard::FromJson(params);
+    auto saved = store_.UpsertCard(std::move(card), NowMs());
+    if (!saved.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = saved.error();
+        return nlohmann::json();
+    }
+    EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "card_upsert"}});
+    if (auto full = store_.ReadCard(saved->id); full.has_value()) {
+        return nlohmann::json{{"card", full->first.ToJson(&full->second)}};
+    }
+    return nlohmann::json{{"card", saved->ToJson()}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleCardDelete(const nlohmann::json& params, int& err_code,
+                                                      std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/card/delete", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::string id = ReadStringField(params, "id");
+    auto deleted = store_.DeleteCard(id);
+    if (!deleted.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = deleted.error();
+        return nlohmann::json();
+    }
+    if (*deleted) {
+        EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "card_delete"}});
+    }
+    return nlohmann::json{{"deleted", *deleted}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleCardSearch(const nlohmann::json& params, int& err_code,
+                                                      std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/card/search", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::string query = ReadStringField(params, "query");
+    const std::string scope = ReadStringField(params, "scope", "all");
+    std::size_t limit = 12;
+    if (params.is_object() && params.contains("limit") && params["limit"].is_number_integer()) {
+        limit = static_cast<std::size_t>(
+            std::clamp<std::int64_t>(params["limit"].get<std::int64_t>(), 1, 100));
+    }
+    const std::int64_t now = NowMs();
+    auto card_hits = store_.SearchCards(query, now, limit);
+    if (!card_hits.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = card_hits.error();
+        return nlohmann::json();
+    }
+    auto archive = store_.GrepArchive(query, scope, now, 20);
+    if (!archive.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = archive.error();
+        return nlohmann::json();
+    }
+
+    nlohmann::json hits_arr = nlohmann::json::array();
+    for (const auto& h : *card_hits) hits_arr.push_back(h.ToJson());
+
+    nlohmann::json archive_arr = nlohmann::json::array();
+    for (const auto& h : archive->hits) archive_arr.push_back(h.ToJson());
+
+    nlohmann::json expanded_json{
+        {"rawTokens", archive->expanded.raw_tokens},
+        {"expandedTerms", archive->expanded.expanded_terms},
+        {"regexAlternation", archive->expanded.regex_alternation},
+        {"matchedEntryIds", archive->expanded.matched_entry_ids},
+    };
+    return nlohmann::json{{"hits", std::move(hits_arr)},
+                          {"archiveHits", std::move(archive_arr)},
+                          {"expanded", std::move(expanded_json)},
+                          {"usedRipgrep", archive->used_ripgrep}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleLexiconList(const nlohmann::json& params,
+                                                       int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/lexicon/list", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::int64_t now = NowMs();
+    auto lex = store_.GetLexicon(now);
+    if (!lex.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = lex.error();
+        return nlohmann::json();
+    }
+    std::size_t miss_limit = 50;
+    if (params.is_object() && params.contains("missLimit") &&
+        params["missLimit"].is_number_integer()) {
+        miss_limit = static_cast<std::size_t>(
+            std::clamp<std::int64_t>(params["missLimit"].get<std::int64_t>(), 1, 200));
+    }
+    const auto misses = store_.ListGrepMisses(miss_limit);
+    nlohmann::json miss_arr = nlohmann::json::array();
+    for (const auto& m : misses) miss_arr.push_back(m.ToJson());
+    return nlohmann::json{{"lexicon", lex->ToJson()},
+                          {"misses", std::move(miss_arr)},
+                          {"maintenanceDue", companion::IsLexiconMaintenanceDue(*lex, now)}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleLexiconUpsert(const nlohmann::json& params,
+                                                         int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/lexicon/upsert", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    companion::LexiconEntry entry = companion::LexiconEntry::FromJson(params);
+    auto saved = store_.UpsertLexicon(std::move(entry), NowMs());
+    if (!saved.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = saved.error();
+        return nlohmann::json();
+    }
+    EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "lexicon_upsert"}});
+    return nlohmann::json{{"entry", saved->ToJson()}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleLexiconDelete(const nlohmann::json& params,
+                                                         int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/lexicon/delete", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    auto deleted = store_.DeleteLexicon(ReadStringField(params, "id"));
+    if (!deleted.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = deleted.error();
+        return nlohmann::json();
+    }
+    if (*deleted) {
+        EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "lexicon_delete"}});
+    }
+    return nlohmann::json{{"deleted", *deleted}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleLexiconMaintain(const nlohmann::json& params,
+                                                           int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/lexicon/maintain", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    std::vector<companion::LexiconSuggestion> suggestions;
+    if (params.is_object() && params.contains("suggestions") &&
+        params["suggestions"].is_array()) {
+        for (const auto& item : params["suggestions"]) {
+            if (!item.is_object()) continue;
+            companion::LexiconSuggestion s;
+            s.canonical = TrimCopy(ReadStringField(item, "canonical"));
+            s.layer = TrimCopy(ReadStringField(item, "layer", "topic"));
+            s.zh = ReadStringArrayField(item, "zh");
+            s.en = ReadStringArrayField(item, "en");
+            s.related_tags = ReadStringArrayField(item, "relatedTags");
+            s.origin = TrimCopy(ReadStringField(item, "origin", "user"));
+            if (!s.canonical.empty() && (!s.zh.empty() || !s.en.empty())) {
+                suggestions.push_back(std::move(s));
+            }
+        }
+    }
+    const std::int64_t now = NowMs();
+    auto report = store_.MaintainLexiconStore(suggestions, now);
+    if (!report.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = report.error();
+        return nlohmann::json();
+    }
+    auto lex = store_.GetLexicon(now);
+    EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "lexicon_maintain"}});
+    return nlohmann::json{{"report", report->ToJson()},
+                          {"lexicon", lex.has_value() ? lex->ToJson() : nlohmann::json::object()}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleLexiconRollback(const nlohmann::json& params,
+                                                           int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/lexicon/rollback", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    auto lex = store_.RollbackLexiconStore();
+    if (!lex.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = lex.error();
+        return nlohmann::json();
+    }
+    EmitEvent("companion/memory/updated", nlohmann::json{{"reason", "lexicon_rollback"}});
+    return nlohmann::json{{"lexicon", lex->ToJson()}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleRelationshipGet(const nlohmann::json& params,
+                                                           int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/relationship/get", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    auto rel = store_.GetRelationship(NowMs());
+    if (!rel.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = rel.error();
+        return nlohmann::json();
+    }
+    return nlohmann::json{{"relationship", rel->ToJson()}};
+}
+
+nlohmann::json AssistantCompanionFace::HandleRelationshipUpdate(const nlohmann::json& params,
+                                                              int& err_code,
+                                                              std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/relationship/update", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::int64_t now = NowMs();
+    auto rel = store_.GetRelationship(now);
+    if (!rel.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = rel.error();
+        return nlohmann::json();
+    }
+
+    if (params.is_object()) {
+        if (params.contains("maxStageCap") && params["maxStageCap"].is_string()) {
+            const std::string cap = params["maxStageCap"].get<std::string>();
+            if (companion::StageRank(cap) >= 0) {
+                rel->max_stage_cap = cap;
+                if (companion::StageRank(rel->stage) > companion::StageRank(cap)) {
+                    rel->stage = cap;
+                }
+            }
+        }
+        if (params.contains("stage") && params["stage"].is_string()) {
+            const std::string st = params["stage"].get<std::string>();
+            if (companion::StageRank(st) >= 0 &&
+                companion::StageRank(st) <= companion::StageRank(rel->max_stage_cap)) {
+                rel->stage = st;
+            }
+        }
+        if (params.contains("boundariesNote") && params["boundariesNote"].is_string()) {
+            rel->boundaries_note =
+                companion::TruncateUtf8(params["boundariesNote"].get<std::string>(), 800);
+        }
+        if (params.contains("supportMode") && params["supportMode"].is_string()) {
+            const std::string mode = params["supportMode"].get<std::string>();
+            if (mode == "casual" || mode == "exploration" || mode == "validation" ||
+                mode == "insight" || mode == "action") {
+                rel->support_mode = mode;
+            }
+        }
+        if (params.contains("sharedSymbols") && params["sharedSymbols"].is_array()) {
+            std::vector<companion::SharedSymbol> syms;
+            for (const auto& s : params["sharedSymbols"]) {
+                if (s.is_object()) {
+                    syms.push_back(companion::SharedSymbol::FromJson(s));
+                }
+            }
+            rel->shared_symbols = std::move(syms);
+        }
+        if (params.contains("symbolAction") && params["symbolAction"].is_object()) {
+            const auto& act = params["symbolAction"];
+            const std::string id = ReadStringField(act, "id");
+            const std::string status = ReadStringField(act, "status");
+            const std::string repair_note = ReadStringField(act, "repairNote");
+            for (auto& sym : rel->shared_symbols) {
+                if (sym.id != id) continue;
+                if (status == "confirmed" || status == "deprecated" || status == "proposed") {
+                    sym.status = status;
+                    if (status == "confirmed") sym.confirm_count += 1;
+                }
+                if (!repair_note.empty()) {
+                    sym.repair_note = companion::TruncateUtf8(repair_note, 240);
+                }
+                sym.last_used_at_ms = now;
+                break;
+            }
+        }
+    }
+
+    if (auto saved = store_.SaveRelationship(*rel, now); !saved) {
+        err_code = app_server::kErrInternalError;
+        err_msg = saved.error();
+        return nlohmann::json();
+    }
+    EmitEvent("companion/state", nlohmann::json{{"relationship", rel->ToJson()}});
+    return nlohmann::json{{"relationship", rel->ToJson()}};
+}
+
 void RegisterAssistantCompanionMethods(app_server::Dispatcher& dispatcher,
                                        const std::shared_ptr<AssistantCompanionFace>& face) {
     if (face == nullptr) return;
@@ -1295,6 +1997,18 @@ void RegisterAssistantCompanionMethods(app_server::Dispatcher& dispatcher,
     dispatcher.RegisterMethod("companion/life/state", bind_method(&AssistantCompanionFace::HandleLifeState));
     dispatcher.RegisterMethod("companion/life/tick", bind_method(&AssistantCompanionFace::HandleLifeTick));
     dispatcher.RegisterMethod("companion/life/timeline", bind_method(&AssistantCompanionFace::HandleLifeTimeline));
+    dispatcher.RegisterMethod("companion/card/list", bind_method(&AssistantCompanionFace::HandleCardList));
+    dispatcher.RegisterMethod("companion/card/read", bind_method(&AssistantCompanionFace::HandleCardRead));
+    dispatcher.RegisterMethod("companion/card/upsert", bind_method(&AssistantCompanionFace::HandleCardUpsert));
+    dispatcher.RegisterMethod("companion/card/delete", bind_method(&AssistantCompanionFace::HandleCardDelete));
+    dispatcher.RegisterMethod("companion/card/search", bind_method(&AssistantCompanionFace::HandleCardSearch));
+    dispatcher.RegisterMethod("companion/lexicon/list", bind_method(&AssistantCompanionFace::HandleLexiconList));
+    dispatcher.RegisterMethod("companion/lexicon/upsert", bind_method(&AssistantCompanionFace::HandleLexiconUpsert));
+    dispatcher.RegisterMethod("companion/lexicon/delete", bind_method(&AssistantCompanionFace::HandleLexiconDelete));
+    dispatcher.RegisterMethod("companion/lexicon/maintain", bind_method(&AssistantCompanionFace::HandleLexiconMaintain));
+    dispatcher.RegisterMethod("companion/lexicon/rollback", bind_method(&AssistantCompanionFace::HandleLexiconRollback));
+    dispatcher.RegisterMethod("companion/relationship/get", bind_method(&AssistantCompanionFace::HandleRelationshipGet));
+    dispatcher.RegisterMethod("companion/relationship/update", bind_method(&AssistantCompanionFace::HandleRelationshipUpdate));
 }
 
 }  // namespace lubancode::app

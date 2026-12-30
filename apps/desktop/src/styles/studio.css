@@ -3806,6 +3806,242 @@ body,
   word-break: break-word;
 }
 
+.companion-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.companion-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.companion-range-list,
+.companion-meter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.companion-range-row,
+.companion-meter-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) 40px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.companion-range-label,
+.companion-meter-label {
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.companion-range {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+.companion-range-val,
+.companion-meter-val {
+  text-align: right;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.companion-meter {
+  width: 100%;
+  height: 7px;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg-tertiary);
+  accent-color: var(--accent);
+}
+
+.companion-meter::-webkit-progress-bar {
+  background: var(--bg-tertiary);
+  border-radius: 999px;
+}
+
+.companion-meter::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.companion-meter::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 999px;
+}
+
+.companion-rel-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.companion-rel-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.companion-symbols-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.companion-card-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+}
+
+.companion-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.companion-chip-label {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.companion-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+}
+
+.companion-match-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+
+.companion-card-row.active {
+  border-color: var(--accent);
+}
+
+.companion-card-pick {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  flex: 1;
+  min-width: 0;
+}
+
+.companion-list-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.companion-card-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.companion-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.companion-detail-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.companion-links-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.companion-links-box .companion-section-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.companion-link-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-primary);
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.companion-link-chip:hover {
+  border-color: var(--accent);
+}
+
+.companion-link-chip.backlink {
+  color: var(--text-secondary);
+}
+
+.companion-lex-list {
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.companion-lex-item {
+  align-items: flex-start;
+}
+
+.companion-dual-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.companion-dual-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 @media (max-width: 900px) {
   .companion-shell {
     grid-template-columns: minmax(0, 1fr);

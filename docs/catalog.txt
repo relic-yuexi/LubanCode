@@ -76,6 +76,7 @@ DOC architecture/tools/file-commands.md
 DOC architecture/workflow-runtime.md
 DOC architecture/multi-project-studio-tauri.md
 DOC architecture/companion-digital-life.md
+DOC architecture/companion-cognitive-affective-design.md
 
 # 开发手册
 DOC development/README.md

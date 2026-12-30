@@ -1,6 +1,6 @@
 # 数字生命伴侣（Companion Mode）
 
-[文档首页](../README.md) · [架构总览](README.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md)
+[文档首页](../README.md) · [架构总览](README.md) · [认知、情感与记忆演进设计](companion-cognitive-affective-design.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md)
 
 Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之上，提供一个**专一、持久、可自主学习与拥有生活节律**的数字生命伴侣空间。开发模式（Dev Mode）与伴侣模式（Companion Mode）在工作区、工具面、人格提示词与记忆账本上严格隔离。
 
@@ -101,3 +101,7 @@ Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之�
 - `persona.avatar`：`{ kind: "none" | "2d" | "live2d", modelPath, voiceProvider, voiceId }`。
 - `lifeState.mood` 与 `lifeState.expressionTag`：可直接驱动 2D 立绘差分或 Live2D 表情/动作参数。
 - Studio `CompanionView` 右上角头像圆环、桌宠独立窗口（复用 Tauri 多窗口机制）以及 TTS/ASR 插件接入，均可在同一条 `companion/*` 事件流上叠加。
+
+## 后续演进
+
+Phase 2.5 – Phase 2.7 的跨学科理论依据（社会学关系动力学、ALMA 三层情感与 ESConv 策略、五维内驱力稳态）、纯文本卡片盒记忆（原始材料 + 当时的思考 + `rg` 搜索与显式关联）以及中英双语受控词表定期维护方案与 H1–H4 猜想，见[伴侣认知、情感、社会学与卡片盒记忆架构设计](companion-cognitive-affective-design.md)。

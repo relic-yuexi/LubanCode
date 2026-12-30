@@ -998,6 +998,10 @@ add_library(lubancode_engine STATIC
   src/telemetry/exporter.cpp
   # 数字生命伴侣领域存储(人设/三观/记忆/日记/研读书架/生活节律)
   src/companion/companion_store.cpp
+  src/companion/companion_lexicon.cpp
+  src/companion/companion_cards.cpp
+  src/companion/companion_cognition.cpp
+  src/companion/companion_tools.cpp
 )
 target_include_directories(lubancode_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src

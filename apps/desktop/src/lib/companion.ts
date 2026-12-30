@@ -122,3 +122,133 @@ export function filterDevThreads(
     return !isCompanionWorkspacePath(t.cwd, companionWorkspaceDir);
   });
 }
+
+export function padToMeterPercent(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 50;
+  return Math.max(0, Math.min(100, Math.round(((v + 1) / 2) * 100)));
+}
+
+export function unitToMeterPercent(v: number | undefined): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(100, Math.round(v * 100)));
+}
+
+export function bigFiveLabel(key: string): string {
+  switch (key) {
+    case 'openness':
+      return '开放性';
+    case 'conscientiousness':
+      return '尽责性';
+    case 'extraversion':
+      return '外向性';
+    case 'agreeableness':
+      return '宜人性';
+    case 'stability':
+      return '情绪稳定';
+    default:
+      return key;
+  }
+}
+
+export function driveLabel(key: string): string {
+  switch (key) {
+    case 'energy':
+      return '精力';
+    case 'curiosity':
+      return '好奇心';
+    case 'relatedness':
+      return '联结感';
+    case 'autonomy':
+      return '自主空间';
+    case 'competence':
+      return '胜任感';
+    default:
+      return key;
+  }
+}
+
+export function cardKindLabel(kind: string): string {
+  switch (kind) {
+    case 'promise':
+      return '约定';
+    case 'preference':
+      return '偏好';
+    case 'insight':
+      return '洞见';
+    case 'shared_symbol':
+      return '私密词';
+    case 'repair':
+      return '修复';
+    default:
+      return '经历';
+  }
+}
+
+export function cardLinkRelLabel(rel: string): string {
+  switch (rel) {
+    case 'evolves':
+      return '演化自';
+    case 'supersedes':
+      return '更新替代';
+    case 'contrasts':
+      return '对照';
+    case 'resolves':
+      return '化解';
+    case 'inspired_by':
+      return '启发自';
+    default:
+      return '呼应';
+  }
+}
+
+export function lexiconLayerLabel(layer: string): string {
+  switch (layer) {
+    case 'core':
+      return '核心';
+    case 'personal':
+      return '私密';
+    default:
+      return '主题';
+  }
+}
+
+export function relationshipStageLabel(stage: string): string {
+  switch (stage) {
+    case 'exploratory':
+      return '探索';
+    case 'affective':
+      return '亲近';
+    case 'stable_companion':
+      return '稳定陪伴';
+    default:
+      return '初识';
+  }
+}
+
+export function supportModeLabel(mode: string): string {
+  switch (mode) {
+    case 'exploration':
+      return '倾听探索';
+    case 'validation':
+      return '共情安抚';
+    case 'insight':
+      return '梳理视角';
+    case 'action':
+      return '温和建议';
+    default:
+      return '轻松闲聊';
+  }
+}
+
+export function matchKindLabel(matchKind: string): string {
+  switch (matchKind) {
+    case 'exact':
+      return '原词命中';
+    case 'lexicon':
+      return '词表扩展';
+    case 'spread':
+      return '关联扩散';
+    default:
+      return '激活度';
+  }
+}
