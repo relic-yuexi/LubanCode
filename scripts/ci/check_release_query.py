@@ -15,7 +15,7 @@ import xml.etree.ElementTree as ET
 REQUIRED = "unit.config.update_checker"
 SOURCE = "tests/unit/config/test_update_checker.cpp"
 SOURCE_FILTER = "--source-file=*test_update_checker.cpp"
-NATIVE_CASES = 10
+NATIVE_CASES = 11
 
 
 def validate_registration(tests):
@@ -60,7 +60,7 @@ def validate_results(results, native_log):
         raise RuntimeError("Native Release query source did not pass")
     counts = re.findall(r"\[doctest\] test cases:\s+(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed", section)
     if counts != [(str(NATIVE_CASES), str(NATIVE_CASES), "0")]:
-        raise RuntimeError("Release query native roster differs from ten passing cases")
+        raise RuntimeError(f"Release query native roster differs from {NATIVE_CASES} passing cases")
     assertions = re.findall(r"\[doctest\] assertions:\s+(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) failed", section)
     if len(assertions) != 1:
         raise RuntimeError("Release query native assertion summary is missing or duplicated")
