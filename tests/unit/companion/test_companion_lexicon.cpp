@@ -424,6 +424,7 @@ TEST_CASE("companion_lexicon: H1-H3 deterministic offline retrieval benchmark (4
     CHECK(mh_spr > mh_raw + 0.40);
 
     // Precision@5 sanity guard (controlled expansion avoids noise explosion).
+    // Note: 34 queries have 1 target and 8 have 2 targets, so spread P@5 ceiling is 10/42 ≈ 0.238.
     CHECK(all_pl >= 0.40);
-    CHECK(all_ps >= 0.25);
+    CHECK(all_ps >= 0.20);
 }

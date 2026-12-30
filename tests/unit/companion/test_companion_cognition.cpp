@@ -98,9 +98,15 @@ TEST_CASE("companion_cognition: Horvitz proactive utility and consecutive-ignore
 TEST_CASE("companion_cognition: relationship stages, maxStageCap, ESConv, and directive") {
     const auto sig = ComputeImplicitSignals("好累", 23, 23, 8, 1000, 1000 + 86400000LL * 3);
     CHECK(sig.very_short);
-    CHECK(sig.no_punctuation);
+    CHECK_FALSE(sig.no_punctuation);
     CHECK(sig.late_night);
     CHECK(sig.long_gap);
+
+    const auto long_sig = ComputeImplicitSignals("今天真的好累一直开会到晚上都没休息", 14, 23, 8, 1000, 2000);
+    CHECK_FALSE(long_sig.very_short);
+    CHECK(long_sig.no_punctuation);
+    CHECK_FALSE(long_sig.late_night);
+    CHECK_FALSE(long_sig.long_gap);
 
     RelationshipState rel;
     rel.max_stage_cap = "exploratory";
