@@ -81,8 +81,8 @@ TEST_CASE("companion_tools: memory_grep records hits/misses and memory_open enfo
     // Cross-lingual query finds card via lexicon and never exposes secret.txt.
     const auto hit_res = grep_tool->execute({{"pattern", "pour-over"}, {"scope", "all"}});
     CHECK_FALSE(hit_res.is_error);
-    CHECK(hit_res.output.find("card-alpha") != std::string::npos);
-    CHECK(hit_res.output.find("TOP_SECRET") == std::string::npos);
+    CHECK(hit_res.content.find("card-alpha") != std::string::npos);
+    CHECK(hit_res.content.find("TOP_SECRET") == std::string::npos);
 
     // Invalid scope rejected.
     const auto bad_scope = grep_tool->execute({{"pattern", "咖啡"}, {"scope", "../../etc"}});
@@ -96,16 +96,16 @@ TEST_CASE("companion_tools: memory_grep records hits/misses and memory_open enfo
     // Valid memory_open targets.
     const auto open_card = open_tool->execute({{"id", "card-alpha"}});
     CHECK_FALSE(open_card.is_error);
-    CHECK(open_card.output.find("耶加雪菲") != std::string::npos);
-    CHECK(open_card.output.find("香气让人一下子醒过来") != std::string::npos);
+    CHECK(open_card.content.find("耶加雪菲") != std::string::npos);
+    CHECK(open_card.content.find("香气让人一下子醒过来") != std::string::npos);
 
     const auto open_diary = open_tool->execute({{"id", "diary:2026-12-29"}});
     CHECK_FALSE(open_diary.is_error);
-    CHECK(open_diary.output.find("很好喝的咖啡") != std::string::npos);
+    CHECK(open_diary.content.find("很好喝的咖啡") != std::string::npos);
 
     const auto open_study = open_tool->execute({{"id", "study:doc-1"}});
     CHECK_FALSE(open_study.is_error);
-    CHECK(open_study.output.find("水温与耐心") != std::string::npos);
+    CHECK(open_study.content.find("水温与耐心") != std::string::npos);
 
     // Path traversal & invalid IDs strictly rejected.
     CHECK(open_tool->execute({{"id", "../secret"}}).is_error);
