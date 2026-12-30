@@ -123,6 +123,58 @@ inline int MainSessionOutputReserveCap(std::size_t window_tokens) {
 // model 不在这里(骨架拆解批四·病十一其一):请求整形归
 // api::RequestProfile(AGENT 皮上那份),运行档案只管预算,不再两处各存
 // 一份靠手工 if 同步。
+// 历史图片保留策略:
+//   Always   - 始终保留有效上下文中的全部历史图片
+//   Recent   - 仅保留最近 N 轮(默认 3 轮)的用户图片原始内容,超期降级为文本引用标记
+//   Current  - 仅当前轮携带原始图片
+//   Adaptive - 根据上下文窗口/载荷压力动态保留最近图片并在提及时按需恢复
+enum class HistoryImagePolicy {
+    Always,
+    Recent,
+    Current,
+    Adaptive,
+};
+
+inline constexpr int kDefaultHistoryImageRecentTurns = 3;
+inline constexpr int kMaxHistoryImageRecentTurns = 32;
+
+inline const char* HistoryImagePolicyName(HistoryImagePolicy policy) {
+    switch (policy) {
+        case HistoryImagePolicy::Always:
+            return "always";
+        case HistoryImagePolicy::Recent:
+            return "recent";
+        case HistoryImagePolicy::Current:
+            return "current";
+        case HistoryImagePolicy::Adaptive:
+            return "adaptive";
+    }
+    return "recent";
+}
+
+inline std::optional<HistoryImagePolicy> ParseHistoryImagePolicy(std::string_view raw) {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (char c : raw) {
+        if (c >= 'A' && c <= 'Z') {
+            lower.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+            lower.push_back(c);
+        }
+    }
+    if (lower == "always") return HistoryImagePolicy::Always;
+    if (lower == "recent") return HistoryImagePolicy::Recent;
+    if (lower == "current") return HistoryImagePolicy::Current;
+    if (lower == "adaptive") return HistoryImagePolicy::Adaptive;
+    return std::nullopt;
+}
+
+inline int ClampHistoryImageRecentTurns(int turns) {
+    if (turns < 1) return 1;
+    if (turns > kMaxHistoryImageRecentTurns) return kMaxHistoryImageRecentTurns;
+    return turns;
+}
+
 struct AgentRuntimeProfile {
     // 输出上限(nullopt = unset,语义见 OutputBudget)。请求构造时透传给
     // api::Request::max_tokens;anthropic 必填,由 client 兜底。
@@ -137,32 +189,23 @@ struct AgentRuntimeProfile {
     int length_continuations = kDefaultLengthContinuations;
 
     // ---- 成本刹车(真机实测 P2-1/P2-6)------------------------------------
-    // 三根硬线,AgentLoop::Run 在每个步顶查:任一断线就停循环,把到限为止
-    // 的部分结果连同"哪根线断的"交回(分型 budget_exhausted,不静默丢)。
-    // 0 = 不设。步数硬线就是上面的 max_steps_per_turn,不另立字段。
     int max_wall_secs = 0;            // 整轮墙钟硬线(秒)
     std::int64_t max_total_tokens = 0;  // 累计 token 硬线(完整输入 + 输出)
-    // 软线百分比(1~100;0 = 不催):任一硬线跨过 soft% 注入一次催办。
-    // 派发层可按任务收窄,main 默认 0(主回合不催,子代理才吃成本闸)。
     int budget_soft_percent = 0;
 
     // ---- 批次执行策略(只读工具并行与写入串行单 P2)------------------------
-    // 两档:Exclusive(默认,全串行,与拆链前行为一字不差)/ ParallelRead
-    //(连续只读段有界并行,只放行审定过的内置 read_file/search;写/状态
-    // 操作/未知/插件一律独占,Hook 在场或混入 job_handle/native_deferred
-    // 整批回退串行)。并发上限 1 = 调度器不接管,完整串行语义。
-    // 子代理经 InheritForSubagent 同值继承(同一场内的调度策略,不分子母)。
     ToolBatchStrategy tool_batch_strategy = ToolBatchStrategy::Exclusive;
     int parallel_read_concurrency = kDefaultParallelReadConcurrency;
+
+    // ---- 历史图片上下文保留策略 -----------------------------------------
+    HistoryImagePolicy history_image_policy = HistoryImagePolicy::Recent;
+    int history_image_recent_turns = kDefaultHistoryImageRecentTurns;
 
     // 便捷:是否设了任何一根成本硬线(步数/时间/token)。
     bool HasCostBudget() const {
         return max_steps_per_turn > 0 || max_wall_secs > 0 || max_total_tokens > 0;
     }
 
-    // 便捷:main 的 profile 派生子代理默认份——输出上限等 inherited 字段
-    // 原样照抄(默认同级,不暗自缩小);覆盖由调用方在拷贝上显式改并明写
-    // 来源(subagent 段的显式收窄/放宽)。
     AgentRuntimeProfile InheritForSubagent() const { return *this; }
 };
 

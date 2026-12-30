@@ -28,9 +28,23 @@ void AppendTextBlocks(const nlohmann::json& content, api::Message* out) {
         return;
     }
     for (const auto& part : content) {
-        if (part.is_object() && part.value("type", std::string()) == "text" &&
-            part.contains("text") && part["text"].is_string()) {
+        if (!part.is_object()) {
+            continue;
+        }
+        const std::string type = part.value("type", std::string());
+        if (type == "text" && part.contains("text") && part["text"].is_string()) {
             out->content.push_back(api::TextBlock{part["text"].get<std::string>()});
+        } else if (type == "image") {
+            api::ImageBlock img;
+            img.filename = part.value("filename", std::string("image"));
+            img.media_type = part.value("media_type", std::string("image/png"));
+            img.width = part.value("width", 0U);
+            img.height = part.value("height", 0U);
+            img.sha256 = part.value("sha256", std::string());
+            img.byte_size = part.value("bytes", static_cast<std::size_t>(0));
+            img.attachment_index = part.value("index", 0);
+            img.description = part.value("description", std::string());
+            out->content.push_back(std::move(img));
         }
     }
 }

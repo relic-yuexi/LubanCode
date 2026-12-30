@@ -25,7 +25,8 @@ bool SameBlock(const api::ContentBlock& left, const api::ContentBlock& right) {
                 return l.text == r.text;
             } else if constexpr (std::is_same_v<T, api::ImageBlock>) {
                 return l.media_type == r.media_type && l.data == r.data && l.filename == r.filename &&
-                       l.width == r.width && l.height == r.height;
+                       l.width == r.width && l.height == r.height &&
+                       l.provider_file_ref == r.provider_file_ref;
             } else if constexpr (std::is_same_v<T, api::ToolUseBlock>) {
                 return l.id == r.id && l.name == r.name && l.input == r.input &&
                        NormalizedToolCaller(l.caller) == NormalizedToolCaller(r.caller);
@@ -116,7 +117,7 @@ void HashMixBlock(std::uint64_t& hash, const api::ContentBlock& block) {
             } else if constexpr (std::is_same_v<T, api::ImageBlock>) {
                 HashMix(hash, "i:");
                 HashMix(hash, b.media_type);
-                HashMix(hash, b.data);
+                HashMix(hash, b.provider_file_ref.empty() ? b.data : ("ref:" + b.provider_file_ref));
                 HashMix(hash, b.filename);
                 hash ^= static_cast<std::uint64_t>(b.width) << 3;
                 hash ^= static_cast<std::uint64_t>(b.height) << 5;

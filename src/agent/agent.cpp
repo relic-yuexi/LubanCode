@@ -17,7 +17,13 @@ Agent::Agent(api::Backend& backend, tools::ToolRegistry& registry, AgentProfile 
     : backend_(backend),
       registry_(registry),
       profile_(std::move(profile)),
-      system_prompt_(profile_.system_prompt) {}
+      system_prompt_(profile_.system_prompt) {
+    HistoryImageOptions image_opts;
+    image_opts.policy = profile_.runtime.history_image_policy;
+    image_opts.recent_turns = ClampHistoryImageRecentTurns(profile_.runtime.history_image_recent_turns);
+    image_opts.provider_key = profile_.provider;
+    context_.set_history_image_options(std::move(image_opts));
+}
 
 std::vector<api::ToolDefinition> Agent::BuildToolDefinitions() const {
     std::vector<api::ToolDefinition> defs;

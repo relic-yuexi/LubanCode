@@ -521,3 +521,90 @@ TEST_CASE("v3 reasoning replay: persisted signature and native item survive hist
     CHECK(restored.responses_item == native);
     CHECK(receiver->CloseSession("exit").error_code.empty());
 }
+
+#include "agent/user_image_store.hpp"
+#include "cli/transcript.hpp"
+#include "runtime/trajectory_history_view.hpp"
+
+TEST_CASE("v3 image attachment persistence: JSONL zero Base64, /resume rehydrates full ImageBlock and clean transcript") {
+    EnvGuard guard("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
+    const auto root = FreshRoot("image-resume");
+
+    // 隔离本地图片缓存到测试目录,避免依赖宿主机 ~/.lubancode
+    auto& store = lubancode::agent::DefaultUserImageStore();
+    store.ClearForTest();
+    store.SetCacheDirOverride(root / "image-cache");
+
+    const std::vector<std::uint8_t> png_bytes{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x05, 0xa8, 0x00, 0x00, 0x03, 0x48,
+        0x7f,
+    };
+    const auto cached = store.IngestBytes(png_bytes, "PixPin_2026-12-30.png", "image/png");
+    REQUIRE(cached.has_value());
+    REQUIRE_FALSE(cached->base64_data.empty());
+
+    auto ledger = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(ledger.has_value());
+
+    api::Message user_msg;
+    user_msg.role = api::Role::User;
+    user_msg.content.push_back(lubancode::agent::UserImageStore::ToImageBlock(*cached, 1));
+    user_msg.content.push_back(api::TextBlock{"[Image #1] 帮我看看这个报错"});
+
+    {
+        auto bridge = ledger->NewTurnBridge({"test", "openai-responses", "terminal"});
+        bridge->BeginTurn("turn-img-1", "external_user");
+        bridge->RecordInput(user_msg);
+        const auto req_id = bridge->OnRequestPrepared(
+            MakeRequest("SYSTEM-STREAM", {user_msg}), agent::RequestPreparedContext{});
+        REQUIRE_FALSE(req_id.empty());
+        bridge->OnRequestSent(req_id);
+        REQUIRE(bridge->OnOutputCompleted(req_id, AssistantText("这是路径解析问题"), "end_turn", "resp-img-1"));
+        bridge->EndTurn(true, false, "");
+    }
+
+    const std::filesystem::path stream_path = V3StreamOf(*ledger);
+    // 1. JSONL 持久账中不落盘 Base64 载荷,只落 sha256 与尺寸元信息
+    {
+        std::ifstream in(stream_path, std::ios::binary);
+        const std::string raw_jsonl((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(raw_jsonl.find(cached->sha256) != std::string::npos);
+        CHECK(raw_jsonl.find(cached->base64_data) == std::string::npos);
+    }
+
+    // 2. 终端历史显示投影:展示 [Image #1] 与附件摘要,不含冗长路径或 Base64
+    const auto restored_view = lubancode::runtime::ProjectRestoredHistory(stream_path);
+    REQUIRE_FALSE(restored_view.items.empty());
+    const std::string formatted = lubancode::cli::FormatRestoredHistory(restored_view, lubancode::cli::Theme{}, 80);
+    CHECK(formatted.find("[Image #1] 帮我看看这个报错") != std::string::npos);
+    CHECK(formatted.find("PixPin_2026-12-30.png") != std::string::npos);
+    CHECK(formatted.find("1448") != std::string::npos);
+    CHECK(formatted.find(cached->base64_data) == std::string::npos);
+
+    // 3. 关闭原会话并通过 /resume(ResumeInteractive)跨实例恢复(清空内存缓存后仍从磁盘缓存重水化)
+    const std::string source_id = ledger->session_id();
+    CHECK(ledger->CloseSession("exit").error_code.empty());
+
+    store.ClearForTest();
+    store.SetCacheDirOverride(root / "image-cache");
+
+    auto receiver = TrajectorySessionLedger::Open(LedgerOptions(root));
+    REQUIRE(receiver.has_value());
+    const auto resumed = receiver->ResumeInteractive(source_id);
+    REQUIRE(resumed.outcome.error_code.empty());
+    REQUIRE(resumed.history.size() == 2);
+    REQUIRE(resumed.history[0].content.size() == 2);
+    const auto* restored_img = std::get_if<api::ImageBlock>(&resumed.history[0].content[0]);
+    REQUIRE(restored_img != nullptr);
+    CHECK(restored_img->sha256 == cached->sha256);
+    CHECK(restored_img->filename == "PixPin_2026-12-30.png");
+    CHECK(restored_img->width == 1448);
+    CHECK(restored_img->height == 840);
+    CHECK(restored_img->data == cached->base64_data);
+    CHECK(receiver->CloseSession("exit").error_code.empty());
+
+    store.SetCacheDirOverride(std::nullopt);
+}
+

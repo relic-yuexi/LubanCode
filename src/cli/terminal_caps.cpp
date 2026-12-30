@@ -55,6 +55,8 @@ CapabilityEnv CollectCapabilityEnv() {
     env.vscode = env.term_program == "vscode" ? "1" : "";
 #ifdef _WIN32
     env.ostype = "windows";
+#elif defined(__APPLE__)
+    env.ostype = "macos";
 #else
     env.ostype = "posix";
 #endif
@@ -141,6 +143,10 @@ TerminalCapabilities ProbeTerminalCapabilities(const CapabilityEnv& env) {
         !HasValue(env.screen) && !HasValue(env.ssh_connection)) {
         caps.osc52.state = CapState::No;
         caps.osc52.note = "Win32 剪贴板直写,不走 OSC 52";
+    } else if (env.ostype == "macos" && caps.osc52.state == CapState::Unknown &&
+               !HasValue(env.tmux) && !HasValue(env.screen) && !HasValue(env.ssh_connection)) {
+        caps.osc52.state = CapState::No;
+        caps.osc52.note = "macOS NSPasteboard 原生剪贴板直读写,不走 OSC 52";
     }
 
     // ---- 桌面通知:OSC 9/777 支持面参差,Windows 上另有系统通知。程序

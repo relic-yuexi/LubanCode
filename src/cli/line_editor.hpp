@@ -26,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "agent/user_image_store.hpp"
 #include "approval_mode.hpp"
+#include "cli/mention_menu.hpp"
 #include "text/display_width.hpp"
 
 namespace lubancode::cli {
@@ -266,6 +268,22 @@ struct EditLineWindow {
 };
 EditLineWindow ComputeEditLineWindow(const std::u32string& line, std::size_t cursor, int content_width);
 
+struct EditorImageAttachment {
+    int display_index = 1;  // 1-based: [Image #1]
+    std::string sha256;
+    std::string filename;
+    std::string media_type;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::size_t byte_size = 0;
+};
+
+struct AttachImageResult {
+    bool attached = false;
+    bool deduplicated = false;
+    int display_index = 0;
+};
+
 // 每次 HandleKey()/CurrentRenderState() 之后吐出来的"这一刻该怎么画"。
 // 终端层拿这个重画:定位到编辑区域起始行、清行、按 line 重写、把光标定位
 // 到 cursor_display_col 那一列、hint_lines 非空就在下面逐行展示(每个元素
@@ -308,6 +326,12 @@ struct RenderState {
     bool esc_pressed = false;            // M10:这一下是不是 Esc 触发的(空闲态清行;终端层若在"确认
                                           // 提示"模式下读,看到这个直接把整次 ReadLine 当拒绝处理)
     ConfirmMode mode = ConfirmMode::Confirm;
+    // 当前输入框中存活的待发送图片附件(按在正文中的引用顺序排列)。
+    std::vector<EditorImageAttachment> active_images;
+    // Enter 提交当帧携带的绑定图片附件。
+    std::vector<agent::BoundImageAttachment> submitted_images;
+    // 本次操作因相同图片(SHA-256 相同)触发去重时记录既有序号(如 1 表示 [Image #1])。
+    std::optional<int> deduplicated_image_index;
 };
 
 class LineEditorCore {
@@ -355,9 +379,28 @@ public:
     // cursor 越界按末尾算。
     void LoadTextWithCursor(const std::u32string& joined, std::size_t cursor);
 
+    // ---- 图片附件原子占位符([Image #N])操作口 ----
+    // 在当前光标处插入一枚图片附件占位符(相同 SHA-256 已在当前草稿中时自动去重)。
+    AttachImageResult InsertImageAttachment(const agent::CachedUserImage& image,
+                                            bool append_trailing_space = false);
+    // 找出当前光标在原始行缓冲上的 @ 词元(不破坏同行已有的图片/粘贴 token)。
+    std::optional<MentionToken> CurrentMentionToken() const;
+    // 把当前光标处的 @ 词元替换为普通文件提及文本(保留同行所有既有图片/粘贴 token)。
+    bool ReplaceActiveMentionWithText(const std::string& insertion);
+    // 把当前光标处的 @ 词元直接折叠替换为图片附件占位符 [Image #N]。
+    AttachImageResult ReplaceActiveMentionWithImage(const agent::CachedUserImage& image,
+                                                    bool append_trailing_space = true);
+    // 在当前光标处直接追加一段普通文本(不覆盖已有图片 token)。
+    void InsertPlainText(std::string_view utf8_text);
+    // 当前草稿中存活的全部待发送图片附件(按出现顺序)。
+    std::vector<EditorImageAttachment> ActiveImageAttachments() const;
+    std::vector<agent::BoundImageAttachment> ActiveBoundAttachments() const;
+
+    void set_auto_fold_inline_images(bool enabled) { auto_fold_inline_images_ = enabled; }
+    void set_image_store(agent::UserImageStore* store) { image_store_ = store; }
+
     // 忙闲切换与多页切换共用的无损草稿快照:保留全文、码点光标位,以及超千字
-    // 折叠粘贴("[已粘贴 N 字符]")的原始 token 行,避免流式期间粘贴大段文本后
-    // 回合收口切回空闲输入框时把折叠占位炸成百行明文。
+    // 折叠粘贴("[已粘贴 N 字符]")和图片占位("[Image #N]")的原始 token 行。
     struct DraftSnapshot {
         std::string text;
         int cursor_chars = -1;  // -1 = 默认落末尾;>=0 = 精确码点下标(含 0)
@@ -365,6 +408,7 @@ public:
         std::size_t raw_row = 0;
         std::size_t raw_col = 0;
         std::vector<std::u32string> pasted_contents;
+        std::vector<EditorImageAttachment> image_attachments;
 
         bool empty() const { return text.empty(); }
     };
@@ -394,97 +438,82 @@ public:
 
 private:
     struct TabCycleState {
-        std::vector<std::string> matches;  // 命中的候选全名(一级是完整命令词,二级是子命令词,不带前缀)
-        int index = -1;                    // -1: 还没真正开始轮转(刚补了公共前缀);>=0: 轮转到第几个
-        std::u32string suffix;             // 触发这次补全会话时,补全词后面剩下的内容(比如已经打的参数),
-                                            // 补全/轮转时原样接在候选名后面,不吞用户打的东西
-        std::u32string prefix;             // 补全词前面原样保留的部分:一级补全恒为空串;二级补全是
-                                            // "命令词 + 空格"(比如 "/provider "),补全时原样接在候选名前面
-        const SlashSubcommandGroup* group = nullptr;  // 这次补全用哪张二级词表渲染提示描述;一级补全恒 nullptr
-                                                        // (描述改查 slash_candidates_)。指向 subcommand_candidates_
-                                                        // 的元素,SetSlashSubcommandCandidates 会连带清空本状态,
-                                                        // 不会有悬空指针存活到下一轮补全会话。
+        std::vector<std::string> matches;
+        int index = -1;
+        std::u32string suffix;
+        std::u32string prefix;
+        const SlashSubcommandGroup* group = nullptr;
     };
 
-    // 0.16.0 slash 候选菜单直选:单行、以 / 开头、候选非空时按 ↓ 进入。
-    // ↓/↑ 循环移动,Enter 把整行换成"选中候选名 + 进入时存下的参数尾巴"并
-    // 提交,ESC 只退出选择态(不清行),打字/退格/Tab 等其余按键退出选择态
-    // 后按原语义继续处理。suffix 的存法跟 TabCycleState 一个道理:进入那一刻
-    // 存好,之后不再从行内容现算。
     struct MenuSelectionState {
         std::vector<std::string> matches;
         int index = 0;
         std::u32string suffix;
     };
 
-    // 大段 paste 已折成附件后，紧邻的 Paste 事件仍并进同一枚；中间只要
-    // 来了别的按键，这一趟就收口，下一次 Paste 另起一枚。
     struct PasteRunState {
         std::size_t token_index = 0;
         std::u32string content;
     };
 
+    struct HistoryEntry {
+        std::u32string raw_joined;
+        std::vector<std::u32string> pasted_contents;
+        std::vector<EditorImageAttachment> image_attachments;
+    };
+
     std::vector<CompletionCandidate> slash_candidates_;
     std::vector<SlashSubcommandGroup> subcommand_candidates_;
 
-    // UI-A:行缓冲从单 u32string 升级成 vector<u32string> + (row, col) 光标。
-    // 不变式:lines_ 永远至少一个元素(空 composer 就是一个空串)。
     std::vector<std::u32string> lines_{std::u32string()};
     std::size_t row_ = 0;
     std::size_t col_ = 0;
-    bool composer_ = false;  // 见 BeginLine() 注释
+    bool composer_ = false;
 
-    // 历史一条就是一次完整提交的 composer 内容(多行拼 '\n' 存);draft_ 同理。
-    // 只供输入框 ↑/↓ 翻阅,留最近 100 条足够;再多只会白占内存。
     static constexpr std::size_t kHistoryCapacity = 100;
-    std::vector<std::u32string> history_;
-    std::optional<std::size_t> history_index_;  // nullopt = 在"底部"(没有在翻历史)
-    std::u32string draft_;                      // 开始翻历史之前正在编辑的内容(拼 '\n'),翻回底部时恢复
+    std::vector<HistoryEntry> history_;
+    std::optional<std::size_t> history_index_;
+    HistoryEntry draft_;
 
     std::optional<TabCycleState> tab_cycle_;
     std::optional<MenuSelectionState> menu_selection_;
-    bool menu_select_enabled_ = true;  // 见 set_menu_selection_enabled 注释
-    // atomic:确认档是会话级状态,跨线程读写——流式期间监听线程
-    // (TurnInputListener)会切档,主线程的确认回调/peer 名册回调随时在读
-    // CurrentConfirmMode()。普通枚举在这条跨线程路径上没有可见性保证
-    // (真机驱动器在 transcript_expanded 上踩过同款坑),换成 atomic 的
-    // load/store 堵上。
+    bool menu_select_enabled_ = true;
     std::atomic<ConfirmMode> confirm_mode_{ConfirmMode::Confirm};
-    bool focus_mode_ = false;  // 0.17.0 焦点态,见 RenderState::focus_active 注释
+    bool focus_mode_ = false;
 
-    void ResetHistoryBrowsing();  // "翻到一半又编辑" -> 落回底部,但保留当前(已编辑的)内容
+    void ResetHistoryBrowsing();
     void InsertChar(char32_t ch);
     void InsertPaste(const std::string& text, std::size_t replace_before = 0);
-    void InsertNewLine();   // 光标处劈开当前行,插入新行,光标落到新行行首
-    void DeleteBackward();  // 行内退格删一个字符;行首退格把这一行并进上一行
-    void ClearBuffer();     // 整个 composer 清空回"单个空行"
-    void LoadJoined(const std::u32string& joined);  // 按 '\n' 拆开装进 lines_,光标落到末尾
+    void InsertNewLine();
+    void DeleteBackward();
+    void ClearBuffer();
+    void LoadJoined(const std::u32string& joined);
+    void LoadHistoryEntry(const HistoryEntry& entry);
     void MoveHistory(bool up);
     void HandleTab();
-    // prefix 是补全词前面原样保留的部分(一级补全传空串,二级补全传
-    // "命令词 + 空格");最终整行是 prefix + name + (suffix 或补的那个空格)。
     void CompleteToCandidate(const std::u32string& prefix, const std::string& name, const std::u32string& suffix);
     RenderState BuildRenderState(bool submitted, bool cleared, bool eof_requested, bool mode_changed) const;
     std::vector<std::string> MatchingCandidateNames(const std::u32string& word) const;
-    // 按一级命令词(大小写不敏感)查它的二级词表;查无返回 nullptr——命令
-    // 没登记二级词汇,调用方按"参数区不补全"的老规矩处理。
     const SlashSubcommandGroup* FindSubcommandGroup(const std::u32string& command_word) const;
-    // 二级版 MatchingCandidateNames:在给定的子命令词表里按前缀过滤。
     std::vector<std::string> MatchingSubcommandNames(const SlashSubcommandGroup& group,
                                                        const std::u32string& word) const;
-
-    // 把匹配到的候选名单排成 hint_lines:一行一个 `  /name  说明`,最多 6 行,
-    // 超出加一行 "  … 共 N 个命令";selected_index >= 0 时,那一行的前缀
-    // 换成 "> ",标出当前选中的是谁(Tab 轮转或菜单选择态共用;-1 表示还没
-    // 真正选中任何一个)。0.16.0 起:选中项落到第 6 行之外时,展示窗口往下
-    // 挪,保证 "> " 标记永远看得见(窗口起点 = 选中下标 - 5)。group 非空时,
-    // 描述改从该二级词表里查(而不是 slash_candidates_)——二级补全的候选名
-    // (比如 "switch")不在一级候选表里,查了也是空。
     std::vector<std::string> BuildHintLines(const std::vector<std::string>& matches, int selected_index,
                                              const SlashSubcommandGroup* group = nullptr) const;
 
+    agent::UserImageStore& EffectiveImageStore() const;
+    std::optional<std::size_t> FindActiveImageSlotBySha(std::string_view sha256) const;
+    int AllocateNextImageDisplayIndex() const;
+    void PruneUnreferencedImages();
+    void TryFoldInlineImagesInBuffer();
+    void TryFoldInlineImagesOnRow(std::size_t r);
+
     std::vector<std::u32string> pasted_contents_;
     std::optional<PasteRunState> paste_run_;
+    std::vector<EditorImageAttachment> image_attachments_;
+    mutable std::optional<int> pending_dedup_index_;
+    bool auto_fold_inline_images_ = true;
+    agent::UserImageStore* image_store_ = nullptr;
+
     std::u32string ExpandPasteTokens(const std::u32string& text) const;
     std::u32string DisplayPasteTokens(const std::u32string& text) const;
 };

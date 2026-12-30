@@ -14,6 +14,8 @@
 #include "accounting/purpose.hpp"   // PurposeName(Token 账本单 A1)
 #include "agent/context.hpp"        // EstimateUtf8Tokens:request_snapshot 的 token 估算
 #include "agent/context_events.hpp"  // Fingerprint64:prepared 行 inputView 的视图指纹(V3-REAL-06)
+#include "agent/model_image_store.hpp"
+#include "agent/user_image_store.hpp"
 #include "hooks/hash.hpp"           // Sha256Hex:request_snapshot 的 parameters_hash
 #include "platform/log_sink.hpp"
 #include "api/usage_json.hpp"
@@ -340,7 +342,31 @@ void TrajectoryTurnBridge::RecordInput(const api::Message& user_message) {
         if (const auto* text = std::get_if<api::TextBlock>(&block)) {
             content.push_back(nlohmann::json{{"type", "text"}, {"text", text->text}});
         } else if (const auto* image = std::get_if<api::ImageBlock>(&block)) {
-            content.push_back(nlohmann::json{{"type", "image"}, {"filename", image->filename}});
+            std::string sha = image->sha256;
+            std::size_t raw_bytes = image->byte_size;
+            if (sha.empty() && !image->data.empty()) {
+                if (const auto decoded =
+                        agent::DecodeBase64Strict(image->data, agent::kMaxUserImageBytes);
+                    decoded.has_value()) {
+                    const std::span<const std::uint8_t> span(
+                        reinterpret_cast<const std::uint8_t*>(decoded->data()), decoded->size());
+                    if (const auto cached = agent::DefaultUserImageStore().IngestBytes(
+                            span, image->filename, image->media_type);
+                        cached.has_value()) {
+                        sha = cached->sha256;
+                        raw_bytes = cached->byte_size;
+                    }
+                }
+            }
+            nlohmann::json part{{"type", "image"}, {"filename", image->filename}};
+            if (!image->media_type.empty()) part["media_type"] = image->media_type;
+            if (image->width > 0) part["width"] = image->width;
+            if (image->height > 0) part["height"] = image->height;
+            if (!sha.empty()) part["sha256"] = sha;
+            if (raw_bytes > 0) part["bytes"] = raw_bytes;
+            if (image->attachment_index > 0) part["index"] = image->attachment_index;
+            if (!image->description.empty()) part["description"] = image->description;
+            content.push_back(std::move(part));
         }
     }
     const auto receipt =
@@ -1283,8 +1309,32 @@ void TrajectoryTurnBridge::V3RecordInput(const api::Message& user_message) {
             if (const auto* text = std::get_if<api::TextBlock>(&block)) {
                 content.push_back(nlohmann::json{{"type", "text"}, {"text", text->text}});
             } else if (const auto* image = std::get_if<api::ImageBlock>(&block)) {
-                content.push_back(
-                    nlohmann::json{{"type", "image"}, {"filename", image->filename}});
+                std::string sha = image->sha256;
+                std::size_t raw_bytes = image->byte_size;
+                if (sha.empty() && !image->data.empty()) {
+                    if (const auto decoded =
+                            agent::DecodeBase64Strict(image->data, agent::kMaxUserImageBytes);
+                        decoded.has_value()) {
+                        const std::span<const std::uint8_t> span(
+                            reinterpret_cast<const std::uint8_t*>(decoded->data()),
+                            decoded->size());
+                        if (const auto cached = agent::DefaultUserImageStore().IngestBytes(
+                                span, image->filename, image->media_type);
+                            cached.has_value()) {
+                            sha = cached->sha256;
+                            raw_bytes = cached->byte_size;
+                        }
+                    }
+                }
+                nlohmann::json part{{"type", "image"}, {"filename", image->filename}};
+                if (!image->media_type.empty()) part["media_type"] = image->media_type;
+                if (image->width > 0) part["width"] = image->width;
+                if (image->height > 0) part["height"] = image->height;
+                if (!sha.empty()) part["sha256"] = sha;
+                if (raw_bytes > 0) part["bytes"] = raw_bytes;
+                if (image->attachment_index > 0) part["index"] = image->attachment_index;
+                if (!image->description.empty()) part["description"] = image->description;
+                content.push_back(std::move(part));
             }
         }
     }

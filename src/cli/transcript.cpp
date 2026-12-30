@@ -865,14 +865,19 @@ void AppendRestoredMessage(std::string& out, const api::Message& message, const 
         out += theme.frame_title + "● " + tr("cmd.resume.history.assistant") + theme.reset + "\n";
     } else {
         // 用户消息:不印 "> 你" 标头,正文直接铺成背景块——与 live 提交、
-        // Ctrl+L 重画同一颗 formatter。只含工具结果的 user 消息不会走到
-        // 这里(入口的 has_visible_content 已挡);真用户文本逐块铺。
+        // Ctrl+L 重画同一颗 formatter。图文混排时消息内有多段交错 TextBlock,
+        // 先合并成一段完整用户输入块,避免单条图文混排消息被劈成多个灰底块。
+        std::string combined_user_text;
         for (const auto& block : message.content) {
             if (const auto* text = std::get_if<api::TextBlock>(&block)) {
-                out += FormatUserPromptBlock(text->text, theme, width);
+                combined_user_text += text->text;
             }
         }
+        if (!combined_user_text.empty()) {
+            out += FormatUserPromptBlock(combined_user_text, theme, width);
+        }
     }
+    int fallback_img_idx = 0;
     for (const auto& block : message.content) {
         if (const auto* text = std::get_if<api::TextBlock>(&block)) {
             if (!assistant) {
@@ -882,7 +887,15 @@ void AppendRestoredMessage(std::string& out, const api::Message& message, const 
             continue;
         }
         if (const auto* image = std::get_if<api::ImageBlock>(&block)) {
-            out += trf("cmd.resume.history.image", image->filename, image->width, image->height) + "\n";
+            ++fallback_img_idx;
+            if (image->attachment_index > 0) {
+                out += theme.stats +
+                       trf("image.attached_indexed", image->attachment_index, image->filename,
+                           image->width, image->height) +
+                       theme.reset + "\n";
+            } else {
+                out += trf("cmd.resume.history.image", image->filename, image->width, image->height) + "\n";
+            }
             continue;
         }
         const auto* use = std::get_if<api::ToolUseBlock>(&block);

@@ -21,6 +21,7 @@
 #include "accounting/purpose.hpp"   // PurposeName(Token 账本单 A1)
 #include "agent/context.hpp"        // EstimateUtf8Tokens:request_snapshot 的 token 估算
 #include "agent/context_events.hpp"  // Fingerprint64:prepared 行 inputView 的视图指纹(V3-REAL-06)
+#include "agent/user_image_store.hpp"
 #include "config/config.hpp"
 #include "hooks/hash.hpp"           // Sha256Hex:request_snapshot 的 parameters_hash
 #include "platform/atomic_write.hpp"  // AtomicWriteFile:workflow run 的 definition 快照
@@ -677,6 +678,29 @@ std::vector<api::Message> ProjectHistoryFromReplay(const trajectory::ReplayState
                 api::TextBlock text;
                 text.text = block["text"].get<std::string>();
                 projected.content.push_back(std::move(text));
+            } else if (type == "image") {
+                const std::string sha = block.value("sha256", std::string());
+                const std::string filename = block.value("filename", std::string("image"));
+                const int index = block.value("index", 0);
+                const std::string desc = block.value("description", std::string());
+                if (!sha.empty()) {
+                    if (const auto cached =
+                            agent::DefaultUserImageStore().LoadBySha256(sha, filename);
+                        cached.has_value()) {
+                        api::ImageBlock img =
+                            agent::UserImageStore::ToImageBlock(*cached, index, filename);
+                        img.description = desc;
+                        projected.content.push_back(std::move(img));
+                        continue;
+                    }
+                }
+                // 早期旧档未落 sha256 或本地图片缓存已被清理:降级成诚实的附件标记文本,
+                // 不编造图片内容,也不塞空 base64 导致 wire 400。
+                std::string marker = index > 0
+                                         ? ("[Image #" + std::to_string(index) + ": ")
+                                         : std::string("[Image: ");
+                marker += desc.empty() ? ("历史图片附件 " + filename + "]") : (desc + "]");
+                projected.content.push_back(api::TextBlock{std::move(marker)});
             } else if (type == "thinking" && block.contains("text")) {
                 api::ThinkingBlock thinking;
                 thinking.text = block["text"].get<std::string>();

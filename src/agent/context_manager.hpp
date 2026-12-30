@@ -22,9 +22,36 @@
 #include "agent/context.hpp"
 #include "agent/context_events.hpp"
 #include "agent/prefix.hpp"
+#include "agent/runtime_profile.hpp"
+#include "agent/user_image_store.hpp"
 #include "api/types.hpp"
 
 namespace lubancode::agent {
+
+// 历史图片上下文策略与服务端文件引用配置。
+struct HistoryImageOptions {
+    HistoryImagePolicy policy = HistoryImagePolicy::Recent;
+    int recent_turns = kDefaultHistoryImageRecentTurns;
+    std::string provider_key;  // 非空时查询 UserImageStore 的 provider 文件 ID 引用
+    UserImageStore* image_store = nullptr;  // 空 = DefaultUserImageStore()
+};
+
+// 单次 API 请求的图片传输与省略统计(供调试输出、/context 与单测验账)。
+struct ImageRequestStats {
+    std::size_t cached_images = 0;            // 本地缓存中的唯一图片数
+    std::size_t current_attached_images = 0;  // 当前轮用户附上的图片数
+    std::size_t transmitted_images = 0;       // 本次请求实际传输的图片数(含 base64 或文件引用)
+    std::size_t provider_ref_images = 0;      // 其中通过服务端 file_id/file_uri 复用的图片数
+    std::size_t payload_bytes = 0;            // 本次请求实际携带的图片载荷字节数
+    std::size_t omitted_history_images = 0;   // 被历史策略省略为文本引用的历史图片数
+    std::size_t recovered_history_images = 0; // 因当前轮再次提及而按需恢复的历史图片数
+};
+
+// 格式化三行调试统计:
+//   Images: X cached / Y attached / Z transmitted
+//   Image payload: N KB
+//   History images omitted: M
+std::string FormatImageDebugStats(const ImageRequestStats& stats);
 
 // 一次请求的工作视图预算(Agent 从运行档案里现折):token 轴口径。
 // window_tokens 传有效窗口(0 = 未知,保命索内部落兜底);token_calibration
@@ -55,27 +82,30 @@ public:
     void PushUserTurn(api::Message durable, api::Message request_view);
     // 一条消息原样落双账(assistant 回复、tool_result 批、续跑标记)。
     void PushMessage(api::Message message);
-    // 撤回刚推进的末条消息(双账同撤;失败与恢复单 P1-A/FA-01)。只许撤
-    // 本轮刚推的那条——工具结果持久提交硬失败时,内存 history 不得留一条
-    // 盘上没有的"已提交输入"(内存推进与持久接纳对齐)。空账 no-op。
+    // 撤回刚推进的末条消息(双账同撤;失败与恢复单 P1-A/FA-01)。
     void PopMessageBack();
     // 轮次边界的来信注入(inbox):按 InjectIncomingMessage 的规矩进双账。
     void InjectIncoming(api::Message incoming);
     // 双账末条各追加一块(步数将尽提醒那类"随 history 留住"的尾部注入)。
     void AppendToLast(const api::ContentBlock& block);
-    // mid-turn compact 后把本轮动态上下文补在请求视图末条尾部(新 epoch
-    // 已开,不追改旧请求)。
+    // mid-turn compact 后把本轮动态上下文补在请求视图末条尾部。
     void AppendToLastRequest(const api::ContentBlock& block);
 
     // /compact 之后的整本换史:显式开新 cache epoch(history_compacted)、
     // 清上一份请求指纹与结构压缩台账、翻 sticky 视图。
     void ReplaceHistory(std::vector<api::Message> new_history);
 
-    // ---- 工作视图(压缩 + 裁剪 + sticky)-----------------------------------
+    // ---- 工作视图(压缩 + 裁剪 + 历史图片策略 + sticky)---------------------
 
     void set_structural_compression_enabled(bool enabled) { structural_compression_enabled_ = enabled; }
     void set_structural_options(const StructuralCompressionOptions& options) { structural_options_ = options; }
     const StructuralCompressionOptions& structural_options() const { return structural_options_; }
+
+    void set_history_image_options(HistoryImageOptions options) {
+        history_image_options_ = std::move(options);
+    }
+    const HistoryImageOptions& history_image_options() const { return history_image_options_; }
+    const ImageRequestStats& last_image_stats() const { return last_image_stats_; }
 
     // 最近一次请求的结构压缩账(/context 与诊断用)。
     const StructuralCompressionStats& structural_stats() const { return structural_stats_; }
@@ -83,18 +113,9 @@ public:
     const ResultViewMemo& result_view_memo() const { return result_view_memo_; }
 
     // 拼下一份请求的工作视图:无损结构压缩(首次定形,epoch 内不追改)
-    // -> 单条巨肥工具结果的保命索(token 轴口径)。真截了东西的因记进
-    // pending_epoch_break_reason,随 AccountRequest 一并点名。
+    // -> 单条巨肥工具结果的保命索 -> 历史图片保留与按需恢复策略。
     ContextWorkingView BuildWorkingView(const ContextViewBudget& budget);
 
-    // 压力/触发线专用的 dry-run 视图(P1-1 口径统一):与 BuildWorkingView
-    // 走同一条无损结构压缩决策路,但 memo/stats/store 全用临时账——不落
-    // 盘、不钉决策、不翻 sticky,纯回答"下一份请求真会发出去的 history
-    // 长什么样"。/context 与压缩前后账拿这一本,不该拿未压缩的全量
-    // history(真机 189k 的估账对 47k 的真实请求,就是两把尺分家的账)。
-    // 注意:midturn 触发线自压缩触发失衡单起不再用这本——loop 直接拿
-    // BuildWorkingView 的真视图估(连保命索的形状都一致),这本只剩
-    // 显示/预算侧的用户。
     std::vector<api::Message> BuildPressureDryRunView() const;
 
     // ---- 前缀账(agent/prefix.hpp)-----------------------------------------
@@ -176,6 +197,14 @@ private:
     // 不许被"报过一次"吞掉。ReplaceHistory 开新 epoch 时一并清空,压缩后
     // 热区里若还留着超线原文,重新通报。
     std::map<std::string, std::string> announced_result_shapes_;
+    HistoryImageOptions history_image_options_{};
+    ImageRequestStats last_image_stats_{};
+    std::map<std::string, std::string> last_image_projection_modes_;
+
+    void ApplyHistoryImagePolicy(std::vector<api::Message>& messages, std::size_t window_tokens,
+                                 ImageRequestStats* stats_out,
+                                 std::map<std::string, std::string>* committed_modes,
+                                 std::string* epoch_break_out) const;
 };
 
 }  // namespace lubancode::agent

@@ -38,14 +38,21 @@ struct TextBlock {
     std::string text;
 };
 
-// 用户附上的图片。data 存不带 data URL 前缀的 base64，方便两套 wire 各按
-// 自家的格式包一层；filename/宽高只给本地界面、会话存档和导出展示用。
+// 用户附上的图片。data 存不带 data URL 前缀的 base64，方便各家 wire 按自家
+// 格式封装；sha256 指向本地内容寻址图片缓存(UserImageStore)，供去重、/resume
+// 会话恢复、历史图片策略降级与按需重灌；provider_file_ref 供支持服务端文件引
+// 用的 Provider 优先走 file_id/file_uri，无状态端照旧发 base64。
 struct ImageBlock {
     std::string media_type;
     std::string data;
     std::string filename;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    std::string sha256;
+    std::size_t byte_size = 0;
+    int attachment_index = 0;
+    std::string description;
+    std::string provider_file_ref;
 };
 
 // 模型输出的图片(Responses 的 image_generation_call 一类),解码校验后

@@ -783,6 +783,7 @@ add_library(lubancode_engine STATIC
   # 工具结果图片回喂单:请求出门前把工具图从 artifact 落盘重灌 base64,
   # 四家 wire 据此上原生图块(护栏:魔数/字节/边长帽)。
   src/agent/tool_result_images.cpp
+  src/agent/user_image_store.cpp
   src/agent/model_router.cpp
   # 自定义 Agent 单阶段 1:Agent Definition 严格解析(yaml-cpp)与三层 Catalog。
   src/agent/agent_definition.cpp
@@ -1437,6 +1438,16 @@ _lubancode_apply_msvc_mp(lubancode_updater)
 # Terminal platform implementations belong to the CLI host, not SDK internals.
 if(WIN32)
   set(_lubancode_terminal_sources src/platform/console_win.cpp src/platform/clipboard_win.cpp)
+elseif(APPLE)
+  enable_language(OBJCXX)
+  add_library(lubancode_clipboard_mac OBJECT src/platform/clipboard_mac.mm)
+  target_include_directories(lubancode_clipboard_mac PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_options(lubancode_clipboard_mac PRIVATE -std=c++23 -fobjc-arc)
+  set(_lubancode_terminal_sources
+    src/platform/console_posix.cpp
+    $<TARGET_OBJECTS:lubancode_clipboard_mac>)
 else()
   set(_lubancode_terminal_sources src/platform/console_posix.cpp src/platform/clipboard_posix.cpp)
 endif()
@@ -1562,6 +1573,13 @@ target_include_directories(lubancode_core PUBLIC
 # PUBLIC 递过来(cpr/json/lua/yaml 在 engine 上,这里不再重复挂)。
 target_link_libraries(lubancode_core PUBLIC
   lubancode_runtime lubancode_updater lubancode_channel_runtime)
+if(APPLE)
+  target_link_libraries(lubancode_core PUBLIC
+    "-framework AppKit"
+    "-framework ImageIO"
+    "-framework CoreGraphics"
+    "-framework Foundation")
+endif()
 target_compile_features(lubancode_core PUBLIC cxx_std_23)
 _lubancode_apply_pch(lubancode_core "${CMAKE_CURRENT_SOURCE_DIR}/src/pch.hpp")
 _lubancode_apply_msvc_mp(lubancode_core)

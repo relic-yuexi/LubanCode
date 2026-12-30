@@ -65,10 +65,13 @@ json ContentBlockToItem(const ContentBlock& block, Role role) {
                             {"role", WireRole(role)},
                             {"content", json::array({json{{"type", TextPartType(role)}, {"text", b.text}}})}};
             } else if constexpr (std::is_same_v<T, ImageBlock>) {
+                json part = !b.provider_file_ref.empty()
+                                ? json{{"type", "input_image"}, {"file_id", b.provider_file_ref}}
+                                : json{{"type", "input_image"},
+                                       {"image_url", "data:" + b.media_type + ";base64," + b.data}};
                 return json{{"type", "message"},
                             {"role", WireRole(role)},
-                            {"content", json::array({json{{"type", "input_image"},
-                                                       {"image_url", "data:" + b.media_type + ";base64," + b.data}}})}};
+                            {"content", json::array({std::move(part)})}};
             } else if constexpr (std::is_same_v<T, ToolUseBlock>) {
                 return json{{"type", "function_call"},
                             {"call_id", b.id},
@@ -314,8 +317,13 @@ nlohmann::json BuildRequestJson(const Request& request, bool native_web_search, 
                         content.push_back(json{{"type", TextPartType(message.role)},
                                                {"text", b.text}});
                     } else if constexpr (std::is_same_v<T, ImageBlock>) {
-                        content.push_back(json{{"type", "input_image"},
-                                               {"image_url", "data:" + b.media_type + ";base64," + b.data}});
+                        if (!b.provider_file_ref.empty()) {
+                            content.push_back(
+                                json{{"type", "input_image"}, {"file_id", b.provider_file_ref}});
+                        } else {
+                            content.push_back(json{{"type", "input_image"},
+                                                   {"image_url", "data:" + b.media_type + ";base64," + b.data}});
+                        }
                     } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
                         if (replay_thinking(b, message.role)) {
                             flush_content();

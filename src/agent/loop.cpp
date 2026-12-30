@@ -1550,6 +1550,23 @@ bool PrefixDebugEnabled() {
 #endif
 }
 
+bool ImageDebugEnabled() {
+#ifdef _WIN32
+    char* buffer = nullptr;
+    std::size_t size = 0;
+    const errno_t err = _dupenv_s(&buffer, &size, "LUBANCODE_DEBUG_IMAGES");
+    if (err != 0 || buffer == nullptr) {
+        return false;
+    }
+    const bool enabled = buffer[0] != '\0';
+    std::free(buffer);
+    return enabled;
+#else
+    const char* raw = std::getenv("LUBANCODE_DEBUG_IMAGES");
+    return raw != nullptr && raw[0] != '\0';
+#endif
+}
+
 }  // namespace
 
 bool ShouldNudgeStepLimit(int step_index, int max_steps_per_turn) {
@@ -2404,6 +2421,13 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                                    std::to_string(step_prefix_account.wire_common_prefix_bytes);
                 }
                 platform::LogSink::Instance().Debug("loop", prefix_diag);
+            }
+            if (ImageDebugEnabled()) {
+                const auto& img_stats = context_.last_image_stats();
+                if (img_stats.cached_images > 0 || img_stats.current_attached_images > 0 ||
+                    img_stats.transmitted_images > 0 || img_stats.omitted_history_images > 0) {
+                    platform::LogSink::Instance().Debug("image", FormatImageDebugStats(img_stats));
+                }
             }
         }
 

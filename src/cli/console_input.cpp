@@ -286,6 +286,7 @@ void SavePageComposerDraft(int page_task_id, const LineEditorCore& editor) {
     state.draft_raw_row = snap.raw_row;
     state.draft_raw_col = snap.raw_col;
     state.draft_pasted_contents = snap.pasted_contents;
+    state.draft_image_attachments = snap.image_attachments;
     AgentUiStates().Save(key, std::move(state));
 }
 
@@ -306,6 +307,7 @@ void RestorePageComposerDraft(int page_task_id, LineEditorCore& editor) {
     snap.raw_row = state.draft_raw_row;
     snap.raw_col = state.draft_raw_col;
     snap.pasted_contents = state.draft_pasted_contents;
+    snap.image_attachments = state.draft_image_attachments;
     editor.ImportDraft(snap);
 }
 

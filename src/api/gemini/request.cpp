@@ -181,7 +181,12 @@ nlohmann::json BuildRequestJson(const Request& request, const json& extra_body, 
                     if constexpr (std::is_same_v<T, TextBlock>) {
                         parts.push_back(json{{"text", b.text}});
                     } else if constexpr (std::is_same_v<T, ImageBlock>) {
-                        parts.push_back(json{{"inlineData", json{{"mimeType", b.media_type}, {"data", b.data}}}});
+                        if (!b.provider_file_ref.empty()) {
+                            parts.push_back(json{{"fileData", json{{"mimeType", b.media_type},
+                                                                   {"fileUri", b.provider_file_ref}}}});
+                        } else {
+                            parts.push_back(json{{"inlineData", json{{"mimeType", b.media_type}, {"data", b.data}}}});
+                        }
                     } else if constexpr (std::is_same_v<T, ThinkingBlock>) {
                         if (ShouldReplayThinking(request) && message.role == Role::Assistant) {
                             json thought{{"text", b.text}, {"thought", true}};

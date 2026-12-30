@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "cli/line_editor.hpp"
 #include "runtime/turn_view.hpp"
 
 namespace lubancode::cli {
@@ -116,6 +117,7 @@ struct AgentUiState {
     std::size_t draft_raw_row = 0;
     std::size_t draft_raw_col = 0;
     std::vector<std::u32string> draft_pasted_contents;  // 与 draft_raw_lines 配套的大段粘贴原文表
+    std::vector<EditorImageAttachment> draft_image_attachments;  // 与 draft_raw_lines 配套的图片附件占位表
 
     void ClearDraft() {
         draft_text.clear();
@@ -124,6 +126,7 @@ struct AgentUiState {
         draft_raw_row = 0;
         draft_raw_col = 0;
         draft_pasted_contents.clear();
+        draft_image_attachments.clear();
     }
 };
 

@@ -12,10 +12,82 @@
 #pragma once
 
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "platform/console.hpp"
 
 namespace lubancode::platform {
+
+namespace detail {
+
+inline int ParseNonNegDecimal(std::string_view s) {
+    if (s.empty()) {
+        return -1;
+    }
+    long long v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        v = v * 10 + (c - '0');
+        if (v > 0x10ffff) {
+            return -1;
+        }
+    }
+    return static_cast<int>(v);
+}
+
+inline std::vector<std::string_view> SplitView(std::string_view s, char sep) {
+    std::vector<std::string_view> parts;
+    std::size_t start = 0;
+    while (start <= s.size()) {
+        const std::size_t pos = s.find(sep, start);
+        if (pos == std::string_view::npos) {
+            parts.push_back(s.substr(start));
+            break;
+        }
+        parts.push_back(s.substr(start, pos - start));
+        start = pos + 1;
+    }
+    return parts;
+}
+
+// 解析修饰码与事件类型(Kitty CSI-u: `<mods>[:<event_type>]`,modifyOtherKeys: `<mods>`):
+// Kitty 修饰位:1=Shift, 2=Alt/Option, 4=Ctrl, 8=Super(⌘), 16=Hyper, 32=Meta, 64=CapsLock, 128=NumLock。
+// 返回 false 表示该事件应忽略(如 event_type==3 的松键事件,避免按下+松开粘贴两次)。
+inline bool DecodeExtendedKeyModifiers(std::string_view mod_field, int* effective_mod_bits) {
+    if (mod_field.empty()) {
+        *effective_mod_bits = 0;
+        return true;
+    }
+    const auto sub = SplitView(mod_field, ':');
+    const int raw_mod = ParseNonNegDecimal(sub[0]);
+    if (raw_mod < 1) {
+        return false;
+    }
+    if (sub.size() >= 2 && !sub[1].empty()) {
+        const int event_type = ParseNonNegDecimal(sub[1]);
+        if (event_type == 3) {
+            return false;  // key release:忽略
+        }
+    }
+    // 剥掉 CapsLock(64) 与 NumLock(128) 锁状态位,避免开启大写锁定时 Ctrl+V 失效。
+    *effective_mod_bits = (raw_mod - 1) & ~(64 | 128);
+    return true;
+}
+
+inline bool KeySubparamsMatchCodepoint(std::string_view key_field, int lower_cp, int upper_cp) {
+    for (std::string_view part : SplitView(key_field, ':')) {
+        const int cp = ParseNonNegDecimal(part);
+        if (cp == lower_cp || cp == upper_cp) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace detail
 
 // params:CSI 序列里终止字节之前的参数字节串(比如 "1;2"、"200");可为空
 // (裸 CSI D)。final_byte:终止字节(0x40~0x7e)。
@@ -54,10 +126,9 @@ inline KeyInput MapCsiToKey(const std::string& params, char final_byte) {
         case 'Z':
             out.kind = KeyInput::Kind::ShiftTab;
             break;
-        case '~':
+        case '~': {
             // VT 风格:1~/7~ = Home,4~/8~ = End,3~ = Delete,5~/6~ =
-            // PageUp/PageDown;xterm modifyOtherKeys:27;2;13~ = Shift+Enter,
-            // 27;3;13~ = Alt/Option+Enter,27;4;13~ = Shift+Alt+Enter;
+            // PageUp/PageDown;xterm modifyOtherKeys:27;<mods>;<key>~。
             // 200~ 是 bracketed paste 的开头,由 IO 层先拦,这里不认。
             if (params == "1" || params == "7") {
                 out.kind = KeyInput::Kind::Home;
@@ -69,20 +140,62 @@ inline KeyInput MapCsiToKey(const std::string& params, char final_byte) {
                 out.kind = KeyInput::Kind::PageUp;
             } else if (params == "6") {
                 out.kind = KeyInput::Kind::PageDown;
-            } else if (params == "27;2;13" || params == "27;3;13" || params == "27;4;13") {
-                out.kind = KeyInput::Kind::NewLine;
+            } else {
+                const auto fields = detail::SplitView(params, ';');
+                if (fields.size() == 3 && fields[0] == "27") {
+                    int mod_bits = 0;
+                    if (detail::DecodeExtendedKeyModifiers(fields[1], &mod_bits)) {
+                        const int key_cp = detail::ParseNonNegDecimal(fields[2]);
+                        if (key_cp == 13 && (mod_bits == 1 || mod_bits == 2 || mod_bits == 3)) {
+                            out.kind = KeyInput::Kind::NewLine;
+                        } else if (key_cp == 118 || key_cp == 86) {
+                            if ((mod_bits & 4) != 0 || (mod_bits & 8) != 0) {
+                                // Ctrl+V(bit 4)或 ⌘+V/Super+V(bit 8) -> 智能粘贴
+                                out.kind = KeyInput::Kind::Char;
+                                out.ch = U'v';
+                                out.ctrl = true;
+                            } else if ((mod_bits & 2) != 0) {
+                                out.kind = KeyInput::Kind::Char;
+                                out.ch = U'v';
+                                out.alt = true;
+                            }
+                        }
+                    }
+                }
             }
             break;
-        case 'u':
-            // Kitty 键盘协议 / CSI u(iTerm2、Ghostty、Kitty、WezTerm、VS Code
-            // 终端在扩展模式下发这个):13;2u = Shift+Enter,13;3u = Alt/Option+Enter,
-            // 13;4u = Shift+Alt+Enter;裸 13u = Enter。
-            if (params == "13;2" || params == "13;3" || params == "13;4") {
-                out.kind = KeyInput::Kind::NewLine;
-            } else if (params == "13") {
-                out.kind = KeyInput::Kind::Enter;
+        }
+        case 'u': {
+            // Kitty 键盘协议 / CSI u(Ghostty、Kitty、WezTerm、iTerm2 CSI-u、VS Code 终端):
+            // 完整语法 `CSI <key>[:<shifted>][:<base>] ; <mods>[:<event>] [; <text>] u`。
+            const auto fields = detail::SplitView(params, ';');
+            if (fields.empty() || fields[0].empty()) {
+                break;
+            }
+            int mod_bits = 0;
+            if (fields.size() >= 2 && !detail::DecodeExtendedKeyModifiers(fields[1], &mod_bits)) {
+                break;
+            }
+            if (detail::KeySubparamsMatchCodepoint(fields[0], 13, 13)) {
+                if (mod_bits == 0) {
+                    out.kind = KeyInput::Kind::Enter;
+                } else if (mod_bits == 1 || mod_bits == 2 || mod_bits == 3) {
+                    out.kind = KeyInput::Kind::NewLine;
+                }
+            } else if (detail::KeySubparamsMatchCodepoint(fields[0], 118, 86)) {
+                if ((mod_bits & 4) != 0 || (mod_bits & 8) != 0) {
+                    // Ctrl+V(含 CapsLock/Shift 等修饰)或 ⌘+V -> 智能粘贴
+                    out.kind = KeyInput::Kind::Char;
+                    out.ch = U'v';
+                    out.ctrl = true;
+                } else if ((mod_bits & 2) != 0) {
+                    out.kind = KeyInput::Kind::Char;
+                    out.ch = U'v';
+                    out.alt = true;
+                }
             }
             break;
+        }
         default:
             break;  // 认不出,None
     }
