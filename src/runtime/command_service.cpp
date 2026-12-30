@@ -494,12 +494,11 @@ ClientReceipt CommandService::HandlePlanCommand(const ClientCommand& command, Se
         return MakeTypedReceipt(false, "plan.disabled", "Plan 模式未装配(没有 SessionRuntime)");
     }
     if (command.kind == K::SetCollaborationMode) {
-        // value: "plan"/"default";reason 是稳定短码(remote/approved/off)。
+        // value: "plan"/"default"/"persistent";reason 是稳定短码(remote/approved/off/slash)。
         runtime::CollaborationMode mode = runtime::CollaborationMode::Default;
-        if (command.value == "plan") {
-            mode = runtime::CollaborationMode::Plan;
-        } else if (command.value != "default") {
-            return MakeTypedReceipt(false, "plan.invalid_mode", "mode 只认 plan/default: " + command.value);
+        if (!runtime::ParseCollaborationMode(command.value, mode)) {
+            return MakeTypedReceipt(false, "plan.invalid_mode",
+                                    "mode 只认 plan/default/persistent: " + command.value);
         }
         const std::string reason = command.payload.value("reason", std::string("remote"));
         const std::string permission_before =

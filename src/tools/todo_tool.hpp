@@ -60,6 +60,7 @@ public:
     nlohmann::json input_schema() const override;
     bool needs_confirm() const override { return false; }
     Result execute(const nlohmann::json& input) override;
+    const std::shared_ptr<TodoListState>& state() const { return state_; }
 
 private:
     std::shared_ptr<TodoListState> state_;

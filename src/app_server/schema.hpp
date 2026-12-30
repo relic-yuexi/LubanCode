@@ -217,9 +217,22 @@ ParamsCheck CheckLoopMutationParams(const nlohmann::json& params, std::string_vi
 
 // plan/review:threadId 必填;planId(字符串)/planRevision(正整数)/
 // sha256(字符串)/decision(四枚之一)必填。plan/set_mode:threadId 与
-// mode("plan"/"default")必填。plan/reopen 只查 threadId。
+// mode("plan"/"default"/"persistent")必填。plan/reopen 只查 threadId。
 ParamsCheck CheckPlanMutationParams(const nlohmann::json& params, std::string_view method,
                                     std::string& out_thread_id);
+
+// thread/fork:sourceThreadId 必填;cutTurnId/title/useWorktree 可选。
+ParamsCheck CheckThreadForkParams(const nlohmann::json& params, std::string& out_source_thread_id,
+                                  std::string& out_cut_turn_spec, std::string& out_title,
+                                  bool& out_use_worktree);
+
+// turn/btw:threadId 与 prompt 必填;timeoutSecs 可选正整数(缺省 90)。
+ParamsCheck CheckTurnBtwParams(const nlohmann::json& params, std::string& out_thread_id,
+                               std::string& out_prompt, int& out_timeout_secs);
+
+// turn/btw/cancel:threadId 必填;btwId 可选(空 = 取消当前在飞的旁路问答)。
+ParamsCheck CheckTurnBtwCancelParams(const nlohmann::json& params, std::string& out_thread_id,
+                                     std::string& out_btw_id);
 
 // ---------------------------------------------------------------------------
 // browser 参数表(阶段 3)。方法分两档:异步动作面(受理即回 actionId)

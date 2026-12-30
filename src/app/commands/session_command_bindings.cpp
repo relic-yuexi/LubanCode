@@ -225,9 +225,32 @@ std::vector<SlashCommandSpec> BuildSessionSlashCommandTable(const SessionCommand
     // 活口,控制器/接线器递进来),这里只递参数。
     table.push_back({lubancode::cli::SlashCommand::Plan,
                      SlashCommandHandler{[session_lifecycle](const lubancode::cli::ParsedSlashCommand& parsed) {
-                         return session_lifecycle.handle_plan_command(parsed.args);
+                         return session_lifecycle.handle_plan_command
+                                    ? session_lifecycle.handle_plan_command(parsed.args)
+                                    : CommandFlow::Continue;
                      }},
                      false, true});
+    table.push_back({lubancode::cli::SlashCommand::Persistent,
+                     SlashCommandHandler{[session_lifecycle](const lubancode::cli::ParsedSlashCommand& parsed) {
+                         return session_lifecycle.handle_persistent_command
+                                    ? session_lifecycle.handle_persistent_command(parsed.args)
+                                    : CommandFlow::Continue;
+                     }},
+                     false, false});
+    table.push_back({lubancode::cli::SlashCommand::Btw,
+                     SlashCommandHandler{[session_lifecycle](const lubancode::cli::ParsedSlashCommand& parsed) {
+                         return session_lifecycle.handle_btw_command
+                                    ? session_lifecycle.handle_btw_command(parsed.args)
+                                    : CommandFlow::Continue;
+                     }},
+                     false, false});
+    table.push_back({lubancode::cli::SlashCommand::Fork,
+                     SlashCommandHandler{[session_lifecycle](const lubancode::cli::ParsedSlashCommand& parsed) {
+                         return session_lifecycle.handle_fork_command
+                                    ? session_lifecycle.handle_fork_command(parsed.args)
+                                    : CommandFlow::Continue;
+                     }},
+                     false, false});
     // HC-06 已收窄(第二小批):/package 只吃窄材料。
     table.push_back({lubancode::cli::SlashCommand::Package,
                      SlashCommandHandler{[package](const lubancode::cli::ParsedSlashCommand& parsed) {

@@ -111,6 +111,7 @@ inline constexpr std::string_view kMethodThreadUnarchive = "thread/unarchive";
 inline constexpr std::string_view kMethodThreadDelete = "thread/delete";
 inline constexpr std::string_view kMethodThreadResume = "thread/resume"; // 只读:恢复视图预览(startExecution=true 走真恢复,V3-GAP-04)
 inline constexpr std::string_view kMethodThreadRead = "thread/read";    // 只读:完整时间线详情
+inline constexpr std::string_view kMethodThreadFork = "thread/fork";    // 时间线分叉(支持忙态源无阻塞派生 + 可选 worktree)
 
 // workflow:run 账的只读查询(阶段 4:wf 线的事件出口,快照 + 增量)。
 inline constexpr std::string_view kMethodWorkflowList = "workflow/list";   // 留位
@@ -129,10 +130,12 @@ inline constexpr std::string_view kMethodTraceQuery = "trace/query";
 inline constexpr std::string_view kMethodOperationRead = "operation/read";
 
 // turn:一轮问答。steer 骨架期不接(SteeringQueue 另一张单在改),interrupt
-// 阶段 2 接线。
+// 阶段 2 接线;btw 为旁路无痕顺带一问(豁免主轮单飞锁,复用前缀缓存)。
 inline constexpr std::string_view kMethodTurnStart = "turn/start";
 inline constexpr std::string_view kMethodTurnSteer = "turn/steer";        // 留位:追加指令
 inline constexpr std::string_view kMethodTurnInterrupt = "turn/interrupt"; // 精确打断(已接线)
+inline constexpr std::string_view kMethodTurnBtw = "turn/btw";            // 旁路无痕提问
+inline constexpr std::string_view kMethodTurnBtwCancel = "turn/btw/cancel"; // 取消旁路提问
 
 // 只读信息面。骨架期不接。
 inline constexpr std::string_view kMethodModelList = "model/list";   // 留位
@@ -281,6 +284,8 @@ inline constexpr std::string_view kEventThreadStopped = "thread/stopped";
 // turn 层。completed 是唯一终态:一回合至多一条,由回合状态机保证。
 inline constexpr std::string_view kEventTurnStarted = "turn/started";
 inline constexpr std::string_view kEventTurnCompleted = "turn/completed";
+inline constexpr std::string_view kEventTurnBtwStarted = "turn/btw/started";
+inline constexpr std::string_view kEventTurnBtwCompleted = "turn/btw/completed";
 
 // item 层。started/delta/completed 是条目生命周期;item 承正文、思考、
 // 工具、命令、文件改动、提问、子代理与错误。

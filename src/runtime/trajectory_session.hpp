@@ -140,6 +140,15 @@ struct TrajectoryResumeSummary {
     std::optional<SessionSoulSnapshot> soul_snapshot;
 };
 
+// /fork 会话时间线分叉的 runtime 摘要(/fork 与 thread/fork 的接货单)。
+struct TrajectoryForkSummary {
+    trajectory::SessionManager::ForkOutcome outcome;  // 空 error_code = 成功
+    std::vector<api::Message> history;                // 切点前缀折叠出的有效对话
+    std::optional<RestoredHistoryView> restored_view;
+    std::optional<SessionSoulSnapshot> soul_snapshot;
+    std::string forked_goal_id;                       // 若源场有未终态 Goal,新场以 paused 派生的 goalId
+};
+
 class TrajectorySessionLedger {
 public:
     struct Options {
@@ -331,6 +340,16 @@ public:
     TrajectoryResumeSummary ResumeInteractive(const std::string& source_session_id,
                                               const std::string& command_name = "resume");
 
+    // /fork 会话时间线分叉:按切点("" | "turn-N" | "-K")将 v3 源会话前缀深拷贝进
+    // start_reason=fork 的新 session 目录。自动剔除在飞未闭合回合与 /btw 旁路消息;
+    // 复制锁定的 Soul 快照;若源场有未终态 Goal 则以 paused 态另发 forked Goal
+    //(ProjectGoalLineage 遇 fork 边自动截断)。switch_active=true 封源场并切入新场;
+    // switch_active=false(--stay / thread/fork)写完即封口新场,本场句柄不动。
+    TrajectoryForkSummary ForkSession(trajectory::SessionManager::ForkRequest request);
+    // 冷场/外部会话的零开场分叉入口(AppServer thread/fork 对冷 thread 调用,不创建多余空会话)。
+    static TrajectoryForkSummary ForkColdSession(Options options,
+                                                 trajectory::SessionManager::ForkRequest request);
+
     // 本 workspace 最近一场可恢复的 session(空 = 没有)。
     std::string LatestResumableSessionId() const;
 
@@ -460,6 +479,9 @@ public:
     // and admit them into the active v3 context chain so JSONL/resume/export keep them.
     // Returns empty string on success, or a stable error code string on failure.
     std::string RecordQueuedUserMessage(const std::vector<std::string>& texts);
+    // PersistentStopGate 等同轮宿主合成续跑消息(origin=SessionRuntime,
+    // display=Collapsed)落进活动主轮并接进 v3 上下文链,不冒充真人输入。
+    std::string RecordSyntheticTurnUserMessage(const std::string& text);
 
     // ---- P0-4:容量与存储(§12.2) ----
     // 磁盘 reserve 门(storage_exhausted 的判据)。reserve 字节数用 §13

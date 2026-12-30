@@ -750,6 +750,9 @@ add_library(lubancode_engine STATIC
   # 骨架拆解批三·harness 合流:主回合与子代理共用的续投外环/取消链/
   # 收场分型/Stop 续跑环。
   src/agent/turn_harness.cpp
+  # 会话控制三原语单:/btw 闭合前缀快照与 Persistent 同轮防早停守门器。
+  src/agent/btw_snapshot.cpp
+  src/agent/persistent_stop_gate.cpp
   # one-shot 墙钟预算与收工前催验证单:无人值守护栏(预算档位/催验证判据)。
   src/agent/unattended_guard.cpp
   # 递归派工单 P0-1:结构化任务合同(parse/validate/canonicalize/render)。
@@ -1594,6 +1597,8 @@ add_library(lubancode_app STATIC
   # 记忆回合总结异步化:回合收尾抽取的后台执行器(单飞;门过起飞、
   # 空闲拍收账,收口即刻还输入框)。
   src/app/turn_memory_extractor.cpp
+  # 会话控制三原语单:/btw 旁路无痕顺带一问异步执行器与旁注框渲染。
+  src/app/btw_runner.cpp
   src/app/runtime_profile.cpp
   src/app/harness_spec.cpp
   src/app/tool_runtime.cpp

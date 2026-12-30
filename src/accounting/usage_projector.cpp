@@ -335,6 +335,9 @@ std::optional<RequestPurpose> MapV3Purpose(std::string_view name, bool is_subage
     if (name == "session_title") {
         return RequestPurpose::TitleRefine;
     }
+    if (name == "side_question") {
+        return RequestPurpose::SideQuestion;
+    }
     // goal_evaluation / context_summary / capability:RequestPurpose 无对应,
     // nullopt + 调用方点名,不硬塞近似枚举。
     return std::nullopt;

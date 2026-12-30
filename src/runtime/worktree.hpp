@@ -228,6 +228,23 @@ struct StaleAgentWorktreeCleanup {
 StaleAgentWorktreeCleanup CleanStaleAgentWorktrees(const std::filesystem::path& repository_root,
                                                    std::chrono::hours max_age, GitRunner runner = {});
 
+// /fork --worktree 与 thread/fork(useWorktree=true)的无 chdir 独立建房口:
+// 基于 from_directory 的当前 HEAD 在主仓 .lubancode/worktrees/fork-<name> 下建
+// 新分支 worktree/fork-<name>,不改当前进程 cwd(适配 --stay 与 AppServer 并发分叉;
+// 交互切换路在 ForkSession 成功后经 WorktreeSession::EnterByPath 进房)。
+struct ForkWorktree {
+    bool ok = false;
+    std::string error;
+    std::filesystem::path repo_root;
+    std::filesystem::path room_path;
+    std::string name;
+    std::string branch;
+    bool source_dirty = false;
+};
+ForkWorktree CreateDetachedForkWorktree(const std::filesystem::path& from_directory,
+                                        GitRunner runner = {});
+void RollbackDetachedForkWorktree(const ForkWorktree& wt, GitRunner runner = {});
+
 // 一场交互会话只管理自己经手的一棵树(/worktree new 或模型 worktree
 // enter)。这样 /exit remove 不会误删用户原本已有的 worktree;keep/remove
 // 后都会回到进房前的目录。主代理 enter 走 chdir(整场会话一起搬,跟

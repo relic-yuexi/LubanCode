@@ -6,6 +6,7 @@
 // controller 之外的层。
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +25,7 @@
 #include "agent/prompt_assembler.hpp"
 #include "app/agent_panel_presenter.hpp"
 #include "app/agent_view_registry.hpp"  // 按代理状态投影单 P1:会话级视图登记簿
+#include "app/btw_runner.hpp"           // /btw 旁路无痕顺带一问异步执行器
 #include "app/session_ui_dispatcher.hpp"  // 按代理状态投影单 P2:会话级 UI 调度
 #include "app/backend_stack.hpp"
 #include "app/commands/command_flow.hpp"
@@ -648,6 +650,7 @@ private:
     //(成功/失败/取消都算——usage 是真花的)那一刻让位,主循环顶
     // DrainFinishedTurnMemory 收账;运行中不醒(Ready 才是唤醒条件)。
     lubancode::runtime::IdleWakeCoordinator::Subscription memory_extract_wake_token_;
+    lubancode::runtime::IdleWakeCoordinator::Subscription btw_wake_token_;
     GoalSessionWiring goal_wiring_;
     LoopSessionWiring loop_wiring_;
     PlanSessionWiring plan_wiring_;
@@ -656,6 +659,12 @@ private:
     // 泵的公平仲裁(goal 分流合流):goal ready continuation 与 due loop
     // tick 共用一只泵(单飞),PumpNextWork 按优先级 + 公平账定谁走。
     bool PumpScheduledWork();
+
+    // ---- /btw 与 /fork 会话控制原语(设计单 §四/§五) ----
+    CommandFlow HandleBtwCommand(const std::string& args, bool from_busy_listener = false);
+    CommandFlow HandleForkCommand(const std::string& args, bool from_busy_listener = false);
+    bool DispatchBusyImmediateSlash(const std::string& line);
+    void DrainFinishedBtw(bool from_busy_worker = false);
 
     // ---- 骨架拆解反弹·问题 2 拆出的旁挂件 ----
     // 非 turn 事件(后台命令完成/子代理回流)的通知口:控制器折 SessionNotice
@@ -677,6 +686,12 @@ private:
     const std::optional<std::string> active_provider_write_path;
     // 后台任务 detached registry 的注册时点快照(原先 lambda 按值捕获,
     // 这里照抄成成员,后续 /skill 安装不追进来)。
+    std::atomic<bool> turn_in_progress_{false};
+    std::atomic<std::uint64_t> btw_session_generation_{1};
+    std::mutex btw_print_mutex_;
+    std::string last_busy_printed_btw_id_;
+    // 必须排在控制器最末:析构时最先 join 旁路 worker,确保 worker 不会摸已销毁成员。
+    lubancode::app::BtwRunner btw_runner_;
 };
 
 }  // namespace lubancode::app

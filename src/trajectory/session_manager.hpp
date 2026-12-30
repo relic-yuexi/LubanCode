@@ -593,6 +593,48 @@ public:
     // session 存在时先由调用方 Close(switch_to_resume)——本口不管封旧场。
     ResumeOutcome ResumeAsNew(const ResumeRequest& request);
 
+    // 显式会话分叉(Persistent/Btw/Fork 设计单 §五):按当前或指定历史 Turn
+    // 锚点(cut_turn_spec = "" | "turn-N" | "-K")从 V3 源场派生独立新场:
+    //   - start_reason 固定写 "fork"(ProjectGoalLineage 遇 fork 边自动断链);
+    //   - 源场若存在未收口的在飞尾轮(in_flight_turn_id 或未闭合请求),缺省切点
+    //     自动回退到上一枚已收口轮末尾;
+    //   - switch_active=true:新场建稳并跑完 before_seal 后封旧场并切 active_;
+    //   - switch_active=false(--stay / AppServer thread/fork):原 active_ 毫发无损,
+    //     新场跑完 before_seal 后写 session.ended(reason=fork_created)封存备续。
+    struct ForkRequest {
+        std::string source_session_id;    // 空 = 当前 active_ 场
+        std::string cut_turn_spec;        // 空 = 最新已收口轮;"turn-N" 或 "-K"
+        std::string in_flight_turn_id;    // 源场正在跑的回合号(有则自动排除该未完轮)
+        std::string title_override;       // 非空 = source:manual 显式标题;空 = 继承源标题 + " (fork)"
+        std::string launch_cwd_override;  // 非空(--worktree) = 新场的 launchCwd
+        bool switch_active = true;
+    };
+    struct ForkOutcome {
+        std::string error_code;
+        std::string message;
+        std::string source_session_id;
+        std::string new_session_id;
+        std::string new_main_run_id;
+        std::string cut_turn_id;          // 切点落定的最后一轮 turn-N(基线切点为空)
+        std::uint64_t cut_seq = 0;        // 源账切点 seq
+        std::size_t closed_turns_in_source = 0;
+        std::size_t turns_kept = 0;
+        std::string effective_title;
+        std::string effective_cwd;
+        std::optional<ApprovalMode> approval_mode;
+        std::vector<ReplayMessage> effective_conversation;
+        ReplayControlState control;
+        std::string resume_attached_event_id;
+        std::filesystem::path new_v3_stream;
+        bool active_switched = false;
+        bool ok() const { return error_code.empty(); }
+    };
+    using ForkBeforeSealHook = std::function<std::expected<void, std::string>(
+        v3::V3Writer& forked_writer, const std::filesystem::path& forked_dir,
+        const std::filesystem::path& source_dir, const v3::V3Ledger& cut_source_ledger,
+        const std::string& resume_attached_event_id)>;
+    ForkOutcome ForkV3(const ForkRequest& request, ForkBeforeSealHook before_seal = {});
+
     // 恢复源只读预检(Resume 接入 v3 单 R3):单段名/目录/格式探针/
     // one_shot(v2 manifest 与 v3 session.started 两路)/活锁。interactive
     // 入口在 Close 当前场之前先调它——预检不过当场报错返回,当前场不封、
@@ -666,7 +708,8 @@ private:
     // 开一场 v3 新场:建目录 + 独占锁 + V3Writer::Start(首行 system +
     // session.started)。lifecycle 账与 active 指针归调用方。
     std::expected<ActiveSession, std::string> OpenV3SessionLocked(
-        const std::string& start_reason, const std::optional<std::string>& previous_session_id);
+        const std::string& start_reason, const std::optional<std::string>& previous_session_id,
+        const std::string& launch_cwd_override = {});
     // One actual resource/writer assembly, with each caller owning the same real
     // lock through the call. Managed metadata is immutable initial provenance.
     std::expected<ActiveSession, std::string> AssembleV3SessionLocked(

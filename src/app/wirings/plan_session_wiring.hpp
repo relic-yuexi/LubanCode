@@ -56,6 +56,10 @@ public:
     // 生效;EnterWithTask 切档后把正文当规划请求发一轮。
     lubancode::app::CommandFlow HandleCommand(const std::string& args);
 
+    // /persistent 命令组:Toggle/On/Off/Status/Configure(--max-nudges 1..10)。
+    lubancode::app::CommandFlow HandlePersistentCommand(const std::string& args);
+    int max_persistent_nudges() const { return max_persistent_nudges_; }
+
     // ModePolicy 装配:按注册表元数据 + 模式判一枚工具放不放行。返回空串
     // = 放行;"code|reason" = 拒绝。
     std::string EvaluateGate(const std::string& tool_name, const nlohmann::json& input);
@@ -92,6 +96,8 @@ private:
     std::optional<lubancode::runtime::PlanDocument> review_pending_;
     // resume 恢复出"显式 mode 真值"(档里有 mode 行):起手档不再插手。
     bool restored_from_archive_ = false;
+    // Persistent 单轮防早停催续上限(默认 4,范围 1..10)。
+    int max_persistent_nudges_ = 4;
 };
 
 }  // namespace lubancode::app

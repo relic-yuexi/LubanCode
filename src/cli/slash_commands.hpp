@@ -72,6 +72,9 @@ enum class SlashCommand {
     Channels,  // /channels:列渠道账号配置与运行态(多渠道单阶段 2,只读)
     Channel,  // /channel show|doctor|start|stop|restart <渠道> [账号]:单渠道账号面
     Telemetry,  // /telemetry [status]:本地遥测状态面(端云协同可观测单 T1,只读)
+    Persistent,  // /persistent [on|off|status|--max-nudges <1..10>]:持续实施档(这一轮先别停)
+    Btw,         // /btw <问题>|cancel:旁路无痕顺带一问(豁免主轮单飞锁,复用前缀缓存)
+    Fork,        // /fork [标题] [--at <turn-N|-K>] [--worktree] [--stay]:会话时间线分叉
     Unknown,  // 以 / 开头,但不认得这个命令
 };
 
@@ -293,6 +296,61 @@ struct ParsedPlanCommand {
 };
 
 ParsedPlanCommand ParsePlanCommand(const std::string& args);
+
+// ---------------------------------------------------------------------------
+// /persistent 的二级参数(Persistent/Btw/Fork 设计单 §7.1):
+//   Toggle     裸敲 /persistent:在 Default 与 Persistent 之间切换
+//   On         /persistent on [--max-nudges <1..10>]:显式开启(可选同时改催续上限)
+//   Off        /persistent off:显式退回 Default
+//   Status     /persistent status:查看当前协作档与 max_nudges
+//   Configure  /persistent --max-nudges <1..10>:只改催续上限
+//   Invalid    认不得的参数或超出 1..10 的数值
+// ---------------------------------------------------------------------------
+enum class PersistentCommandAction { Invalid, Toggle, On, Off, Status, Configure };
+
+struct ParsedPersistentCommand {
+    PersistentCommandAction action = PersistentCommandAction::Invalid;
+    std::optional<int> max_nudges;  // Configure 或 On 附带 --max-nudges 时有值(1..10)
+    std::string bad_word;
+};
+
+ParsedPersistentCommand ParsePersistentCommand(const std::string& args);
+
+// ---------------------------------------------------------------------------
+// /btw 的二级参数(设计单 §4/§7.1):
+//   Ask     /btw <问题> 或 /btw -- <问题>(用 `--` 消歧 cancel 开头的提问)
+//   Cancel  /btw cancel:只取消在飞的旁路问答,不碰主轮
+//   Invalid 空参或 `--` 后无正文
+// ---------------------------------------------------------------------------
+enum class BtwCommandAction { Invalid, Ask, Cancel };
+
+struct ParsedBtwCommand {
+    BtwCommandAction action = BtwCommandAction::Invalid;
+    std::string prompt;
+    bool dashdash = false;
+};
+
+ParsedBtwCommand ParseBtwCommand(const std::string& args);
+
+// ---------------------------------------------------------------------------
+// /fork 的二级参数(设计单 §5.1/§7.1):
+//   /fork [新分支标题] [--at <turn-N|-K>] [--worktree] [--stay]
+// ---------------------------------------------------------------------------
+struct ParsedForkCommand {
+    bool valid = false;
+    std::string title;          // 可选标题(多个非选项词以单空格拼接;`--` 后原样取剩余文本)
+    std::string cut_turn_spec;  // 空 = 最新已收口轮;"turn-12" 或 "-2"
+    bool use_worktree = false;
+    bool stay = false;
+    std::string error_hint;
+};
+
+ParsedForkCommand ParseForkCommand(const std::string& args);
+
+// 主轮运行期豁免 SteeringQueue、由 TurnInputListener 直接即席分派的命令白名单:
+//   - /btw ...(含提问、cancel 及无效用法即时提示,绝不误送给主轮模型)
+//   - /fork ... --stay(后台无阻塞派生分支,当前回合不断流)
+bool IsBusyImmediateSlashCommand(const std::string& input);
 
 // /provider remove 的会话级护栏。拆成纯函数，命令处理与单测共用，免得
 // "当前端不许删"这条规矩散在 main 的 IO 分支里。

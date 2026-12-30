@@ -22,6 +22,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -334,6 +335,14 @@ public:
                                           bool preserve_committed_previews = true,
                                           const std::string& tool_artifact_dir = {}) const;
 
+    // 跨线程安全的 /btw 旁路前缀基座快照:
+    //   - 主轮未在飞时直接调 BuildForkedPrefixRequest(闭环前缀长度)现算;
+    //   - 主轮在飞时(bypass_run_in_flight_==true 或 host_turn_busy==true)从互斥锁保护的
+    //     已发布槽拷贝,与主线程 ContextManager 读写零竞争,且字节对齐刚上 wire 的真实请求前缀。
+    api::Request SnapshotBypassBaseRequest(const std::string& tool_artifact_dir = {},
+                                           bool host_turn_busy = false) const;
+    void PublishBypassBaseRequest(api::Request snapshot);
+
     // M6.6:/compact 压缩完之后,把内部存的完整历史换成压缩后的那份(archive
     // 消息 + 最近一轮完整对话)。agent/compact.cpp 里的 Compact() 本身不碰
     // Agent,只管算出新历史,真正替换由调用方拿到新历史后调这个方法完成。
@@ -373,6 +382,9 @@ private:
     std::string turn_context_;
     std::string active_turn_context_;        // 只在 Run() 活着时给 mid-turn compact 重注入
     bool run_active_ = false;
+    std::atomic<bool> bypass_run_in_flight_{false};
+    mutable std::mutex bypass_snapshot_mutex_;
+    std::optional<api::Request> published_bypass_base_;
     // Soul 会话冻结单 P0:首请求锁定标志(§5.1 锁定边界,见 LockSessionSoul)。
     bool soul_locked_ = false;
     ContextManager context_;

@@ -263,12 +263,22 @@ ModeVerdict EvaluateModePolicy(CollaborationMode mode, const PlanToolCapability&
 }
 
 std::string ToString(CollaborationMode mode) {
-    return mode == CollaborationMode::Plan ? "plan" : "default";
+    if (mode == CollaborationMode::Plan) {
+        return "plan";
+    }
+    if (mode == CollaborationMode::Persistent) {
+        return "persistent";
+    }
+    return "default";
 }
 
 bool ParseCollaborationMode(const std::string& s, CollaborationMode& out) {
     if (s == "plan") {
         out = CollaborationMode::Plan;
+        return true;
+    }
+    if (s == "persistent") {
+        out = CollaborationMode::Persistent;
         return true;
     }
     if (s == "default") {

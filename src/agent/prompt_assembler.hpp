@@ -92,6 +92,7 @@ struct PromptOptions {
     // 嵌入版——用户/项目目录里的同名文件不覆盖(单子:mode instructions
     // 宿主内置,不给项目覆盖)。
     bool plan_mode = false;
+    bool persistent_mode = false;
     // ---- 无人值守(one-shot 无人值守适配) ----
     // unattended:没人回答提问(one-shot,ask_user 已关)。模式段之后殿后
     // 注 modes/unattended-<语言>.md,workflow 的"先问一句"换成自行决断措辞。
@@ -234,7 +235,7 @@ std::string ModuleTextByPath(const std::string& prompts_dir, const std::string& 
 // 正文。恒不读用户目录——mode instructions 是宿主内置合同,项目提示不许
 // 覆盖(单子:用户覆盖 prompts 不能删 Plan 硬指令)。plan_mode=false 给
 // Default 模板(内含"旧 Plan 指令已结束"的明令,防切档残留)。
-std::string ModeInstructionSegment(bool plan_mode);
+std::string ModeInstructionSegment(bool plan_mode, bool persistent_mode = false);
 
 // 无人值守段(one-shot):modes/unattended-zh.md 或 unattended-en.md 的嵌入
 // 版正文,同模式段一样宿主内置、不读用户目录。language 取 zh 前缀或空给

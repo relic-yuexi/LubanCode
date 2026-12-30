@@ -544,8 +544,11 @@ struct SessionLifecycleContext {
     // /resume 的会话魂恢复口(§5.3):换场即换魂。
     std::function<void(const std::optional<lubancode::runtime::SessionSoulSnapshot>&)> adopt_resumed_soul;
     std::function<SessionCommandState()> make_session_command_state;
-    // /plan 的分派位:正戏在 Plan 接线器(控制器/接线器递进来)。
+    // /plan、/persistent、/btw、/fork 的分派位:正戏在接线器/控制器。
     std::function<CommandFlow(const std::string&)> handle_plan_command;
+    std::function<CommandFlow(const std::string&)> handle_persistent_command;
+    std::function<CommandFlow(const std::string&)> handle_btw_command;
+    std::function<CommandFlow(const std::string&)> handle_fork_command;
     std::function<void(lubancode::runtime::CollaborationMode, const std::string&)> switch_collaboration_mode;
     std::function<void()> reset_plan_review;  // /clear /plan off 的悬稿翻篇
 };

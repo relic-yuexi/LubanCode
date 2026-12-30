@@ -455,7 +455,7 @@ TEST_CASE("MemoryTurnLedger 的 v3 写口: assessed 与 receipted 事实行") {
     CHECK(trajectory::v3::VerifyV3File(*stream).ok);
 }
 
-TEST_CASE("工厂门(§四清册): v3 场 memory_extract 与 title_refine 接桥,其余维持 nullptr") {
+TEST_CASE("工厂门(§四清册): v3 场 memory_extract、title_refine 与 side_question 接桥,其余维持 nullptr") {
     EnvGuard v3gate("LUBANCODE_TRAJECTORY_V3_NEW_SESSIONS", "1");
     const auto root = FreshRoot("gate");
     auto opened = TrajectorySessionLedger::Open(LedgerOptions(root));
@@ -466,6 +466,8 @@ TEST_CASE("工厂门(§四清册): v3 场 memory_extract 与 title_refine 接桥
     // 起名精炼(T11-A 起入册):prompt/assistant 落正式 message
     //(purpose=session_title,§4.34 归首问主回合),接桥。
     CHECK(ledger.NewBypassBridge(identity, accounting::RequestPurpose::TitleRefine) != nullptr);
+    // /btw 旁路无痕顺带一问(purpose=side_question,内部回合 btw-turn-*),接桥。
+    CHECK(ledger.NewBypassBridge(identity, accounting::RequestPurpose::SideQuestion) != nullptr);
     // doctor 探针:v3 合同未铺,旧路照走。
     CHECK(ledger.NewBypassBridge(identity, accounting::RequestPurpose::DoctorProbe) == nullptr);
     // compact 一族:v3 有自己的全链运行时(RunV3Compact),不走旁路桥。

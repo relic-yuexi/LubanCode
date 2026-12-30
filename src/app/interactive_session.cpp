@@ -42,9 +42,12 @@
 #include <variant>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include "agent/btw_snapshot.hpp"
 #include "agent/compact.hpp"
 #include "agent/context_budget.hpp"
 #include "agent/loop.hpp"
+#include "agent/persistent_stop_gate.hpp"
+#include "agent/unattended_guard.hpp"
 #include "peers/peer_session.hpp"
 #include "agent/prompts.hpp"
 #include "skills/workflow_recorder.hpp"
@@ -441,6 +444,307 @@ void TerminalSessionController::DrainFinishedTitleRefinement() {
     }
     // 跨会话名册同步改名(与人工 /title 同一条路)——采纳即改,不等通知。
     peer_wiring_.SetName(session_title);
+}
+
+// ---- /btw 旁路无痕顺带一问与 /fork 时间线分叉(会话控制三原语单) -----------
+
+bool TerminalSessionController::DispatchBusyImmediateSlash(const std::string& line) {
+    const lubancode::cli::ParsedSlashCommand parsed = lubancode::cli::ParseSlashCommand(line);
+    if (parsed.command == lubancode::cli::SlashCommand::Btw) {
+        (void)HandleBtwCommand(parsed.args, /*from_busy_listener=*/true);
+        return true;
+    }
+    if (parsed.command == lubancode::cli::SlashCommand::Fork) {
+        const lubancode::cli::ParsedForkCommand fork_cmd =
+            lubancode::cli::ParseForkCommand(parsed.args);
+        if (fork_cmd.valid && fork_cmd.stay) {
+            (void)HandleForkCommand(parsed.args, /*from_busy_listener=*/true);
+            return true;
+        }
+    }
+    return false;
+}
+
+void TerminalSessionController::DrainFinishedBtw(bool /*from_busy_worker*/) {
+    std::optional<lubancode::app::BtwRunner::Outcome> outcome = btw_runner_.TakeFinished();
+    if (!outcome.has_value()) {
+        return;
+    }
+    const std::uint64_t now_gen = btw_session_generation_.load(std::memory_order_acquire);
+    if (model_router != nullptr && outcome->session_generation == now_gen) {
+        model_router->ledger().Record(lubancode::agent::ModelRole::Normal, outcome->model,
+                                      outcome->usage, outcome->duration_ms,
+                                      outcome->usage_reported);
+    }
+    if (outcome->session_generation != now_gen) {
+        return;  // 跨场(/clear /resume /fork)迟到结果不打印
+    }
+    bool already_printed = false;
+    {
+        std::lock_guard<std::mutex> lock(btw_print_mutex_);
+        if (!outcome->btw_id.empty() && last_busy_printed_btw_id_ == outcome->btw_id) {
+            already_printed = true;
+            last_busy_printed_btw_id_.clear();
+        }
+    }
+    if (!already_printed) {
+        const std::string box = lubancode::app::FormatBtwOutcomeBox(*outcome, theme);
+        std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+        TermOut() << box;
+        TermOut().flush();
+    }
+}
+
+CommandFlow TerminalSessionController::HandleBtwCommand(const std::string& args,
+                                                        bool from_busy_listener) {
+    const auto emit_line = [this, from_busy_listener](const std::string& line, bool is_error) {
+        const std::string& color = is_error ? theme.error : theme.stats;
+        if (from_busy_listener || turn_in_progress_.load(std::memory_order_acquire)) {
+            lubancode::cli::RunUiSync([this, &line, &color]() {
+                std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+                lubancode::cli::EraseStreamFooterLocked();
+                TermOut() << "\n" << color << line << theme.reset << "\n";
+                TermOut().flush();
+                lubancode::cli::RunStreamScreenPrintHook();
+                lubancode::cli::RedrawStreamFooterLocked();
+            });
+        } else {
+            std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+            TermOut() << color << line << theme.reset << "\n";
+            TermOut().flush();
+        }
+    };
+
+    const lubancode::cli::ParsedBtwCommand parsed = lubancode::cli::ParseBtwCommand(args);
+    if (parsed.action == lubancode::cli::BtwCommandAction::Invalid) {
+        emit_line(tr("btw.usage"), /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+    if (parsed.action == lubancode::cli::BtwCommandAction::Cancel) {
+        if (btw_runner_.RequestCancel().has_value()) {
+            emit_line(tr("btw.cancelled"), /*is_error=*/false);
+        } else {
+            emit_line(tr("btw.none_running"), /*is_error=*/false);
+        }
+        return CommandFlow::Continue;
+    }
+
+    if (btw_runner_.Busy()) {
+        emit_line(tr("btw.busy"), /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+    if (MainAgent() == nullptr || current_model == nullptr || current_model->empty()) {
+        emit_line("[btw] 主会话尚未就绪,无法发起旁路提问。", /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+
+    std::string artifact_dir;
+    if (session_runtime_.trajectory() != nullptr) {
+        artifact_dir =
+            (session_runtime_.trajectory()->session_dir() / "artifacts" / "sha256").generic_string();
+    }
+    const bool turn_busy = from_busy_listener || turn_in_progress_.load(std::memory_order_acquire);
+    lubancode::api::Request base_req =
+        MainAgent()->SnapshotBypassBaseRequest(artifact_dir, turn_busy);
+    lubancode::api::Request wire_req =
+        lubancode::agent::BuildBtwRequestFromBase(std::move(base_req), wire_str, parsed.prompt);
+
+    lubancode::app::BtwRunner::Inputs inputs;
+    inputs.backend = lubancode::app::BuildBackend(config);
+    inputs.wire_request = std::move(wire_req);
+    inputs.question = parsed.prompt;
+    inputs.model = *current_model;
+    inputs.provider = active_provider;
+    inputs.trajectory_wire = wire_str;
+    inputs.trajectory = session_runtime_.trajectory();
+    inputs.timeout_secs = (std::max)(30, config.request_timeout_secs);
+    inputs.max_tokens = 2048;
+    const std::uint64_t gen = btw_session_generation_.load(std::memory_order_acquire);
+    inputs.session_generation = gen;
+    inputs.on_finished = [this, gen](const lubancode::app::BtwRunner::Outcome& outcome) {
+        // 若主回合正在奔跑,在 UI 同步锁内即时插打旁注框,用户无需等到主轮结束才看到结果;
+        // 若主回合已空闲,交给 IdleWake -> 主线程 DrainFinishedBtw 打印与记账。
+        if (!turn_in_progress_.load(std::memory_order_acquire) ||
+            btw_session_generation_.load(std::memory_order_acquire) != gen) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(btw_print_mutex_);
+            last_busy_printed_btw_id_ = outcome.btw_id;
+        }
+        const std::string box = lubancode::app::FormatBtwOutcomeBox(outcome, theme);
+        lubancode::cli::RunUiSync([&box]() {
+            std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+            lubancode::cli::EraseStreamFooterLocked();
+            TermOut() << "\n" << box;
+            TermOut().flush();
+            lubancode::cli::RunStreamScreenPrintHook();
+            lubancode::cli::RedrawStreamFooterLocked();
+        });
+    };
+
+    const auto started = btw_runner_.Start(std::move(inputs));
+    if (!started.has_value()) {
+        emit_line(started.error() == "btw.busy" ? tr("btw.busy") : ("[btw] " + started.error()),
+                  /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+    emit_line(tr("btw.started"), /*is_error=*/false);
+    return CommandFlow::Continue;
+}
+
+CommandFlow TerminalSessionController::HandleForkCommand(const std::string& args,
+                                                         bool from_busy_listener) {
+    const auto emit_line = [this, from_busy_listener](const std::string& line, bool is_error) {
+        const std::string& color = is_error ? theme.error : theme.stats;
+        if (from_busy_listener || turn_in_progress_.load(std::memory_order_acquire)) {
+            lubancode::cli::RunUiSync([this, &line, &color]() {
+                std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+                lubancode::cli::EraseStreamFooterLocked();
+                TermOut() << "\n" << color << line << theme.reset << "\n";
+                TermOut().flush();
+                lubancode::cli::RunStreamScreenPrintHook();
+                lubancode::cli::RedrawStreamFooterLocked();
+            });
+        } else {
+            std::lock_guard<std::mutex> stdout_lock(lubancode::cli::StdoutWriteMutex());
+            TermOut() << color << line << theme.reset << "\n";
+            TermOut().flush();
+        }
+    };
+
+    const lubancode::cli::ParsedForkCommand cmd = lubancode::cli::ParseForkCommand(args);
+    if (!cmd.valid) {
+        const std::string msg =
+            tr("fork.usage") + (cmd.error_hint.empty() ? std::string() : " (" + cmd.error_hint + ")");
+        emit_line(msg, /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+
+    const bool busy =
+        from_busy_listener || turn_in_progress_.load(std::memory_order_acquire) ||
+        lubancode::cli::SessionSteeringQueue().HasDeliverable(lubancode::cli::MessageTarget::Main()) ||
+        (session_agent_tool() != nullptr && session_agent_tool()->HasRunningTasks());
+    if (busy && !cmd.stay) {
+        emit_line(tr("fork.busy"), /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+
+    auto* ledger = session_runtime_.trajectory();
+    if (ledger == nullptr) {
+        emit_line(tr("session.no_home"), /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+
+    lubancode::cli::ForkWorktree created_wt;
+    if (cmd.use_worktree) {
+        created_wt = lubancode::cli::CreateDetachedForkWorktree(std::filesystem::current_path());
+        if (!created_wt.ok) {
+            emit_line("fork --worktree 失败: " + created_wt.error, /*is_error=*/true);
+            return CommandFlow::Continue;
+        }
+    }
+
+    lubancode::trajectory::SessionManager::ForkRequest fork_req;
+    fork_req.cut_turn_spec = cmd.cut_turn_spec;
+    fork_req.title_override = cmd.title;
+    fork_req.switch_active = !cmd.stay;
+    if (cmd.use_worktree) {
+        fork_req.launch_cwd_override = lubancode::tools::PathToUtf8(created_wt.room_path);
+    }
+
+    const auto summary = ledger->ForkSession(fork_req);
+    if (!summary.outcome.error_code.empty()) {
+        if (cmd.use_worktree) {
+            lubancode::cli::RollbackDetachedForkWorktree(created_wt);
+        }
+        emit_line("fork 失败(" + summary.outcome.error_code + "): " + summary.outcome.message,
+                  /*is_error=*/true);
+        return CommandFlow::Continue;
+    }
+
+    const std::string cut_label =
+        summary.outcome.cut_turn_id.empty() ? std::string("initial") : summary.outcome.cut_turn_id;
+
+    if (cmd.stay) {
+        emit_line(trf("fork.stayed", summary.outcome.new_session_id,
+                      summary.outcome.source_session_id, cut_label, summary.history.size()),
+                  /*is_error=*/false);
+        if (cmd.use_worktree) {
+            emit_line(trf("fork.worktree_bound", lubancode::tools::PathToUtf8(created_wt.room_path),
+                          created_wt.branch),
+                      /*is_error=*/false);
+        }
+        if (!summary.forked_goal_id.empty()) {
+            emit_line(trf("fork.goal_paused", summary.forked_goal_id), /*is_error=*/false);
+        }
+        return CommandFlow::Continue;
+    }
+
+    // ---- 切入新分叉会话(!cmd.stay):剥离旧场瞬态句柄,接管新分支历史 ----
+    btw_session_generation_.fetch_add(1, std::memory_order_acq_rel);
+    (void)btw_runner_.RequestCancel();
+    (void)lubancode::cli::SessionSteeringQueue().TakeAllForDisposal();
+    (void)loop_wiring_.StopAllForEsc();
+
+    if (cmd.use_worktree) {
+        if (worktree_session.active()) {
+            (void)worktree_session.Exit("keep");
+        }
+        (void)worktree_session.EnterByPath(created_wt.room_path);
+        SyncWorktreeDirectory("fork --worktree");
+    }
+
+    MainAgent()->RestoreSessionHistory(summary.history);
+    session_title = summary.outcome.control.title.value_or(std::string());
+    peer_wiring_.SetName(session_title);
+    titles_.BumpGeneration();
+    titles_.refiner().RequestCancel();
+    AdoptResumedSessionSoul(summary.soul_snapshot);
+    if (summary.outcome.approval_mode.has_value()) {
+        lubancode::cli::SetConfirmMode(
+            lubancode::cli::ToConfirmMode(*summary.outcome.approval_mode));
+    }
+    if (summary.outcome.control.mode.has_value()) {
+        lubancode::runtime::CollaborationMode target_mode =
+            lubancode::runtime::CollaborationMode::Default;
+        (void)lubancode::runtime::ParseCollaborationMode(*summary.outcome.control.mode,
+                                                         target_mode);
+        if (target_mode != session_runtime_.collaboration_mode()) {
+            plan_wiring_.SwitchMode(target_mode, "fork");
+        }
+    }
+
+    context_tracker.ResetSession();
+    if (model_router != nullptr) {
+        model_router->ledger().Clear();
+    }
+    last_compact_line.clear();
+    ApplyResumedContextWindow(context_tracker, ledger, &model_catalog, active_provider,
+                              *current_model, &summary.outcome.control, theme);
+    if (auto* agent_tool = session_agent_tool(); agent_tool != nullptr) {
+        agent_tool->SetContextWindowTokens(context_tracker.window_tokens());
+    }
+    if (project_memory != nullptr) {
+        project_memory->set_source_session(ledger->session_id());
+    }
+    goal_wiring_.HandleSessionCleared();
+    goal_wiring_.RestoreFromArchive();
+    EmitSessionHook(lubancode::hooks::HookEvent::SessionStart, nlohmann::json{{"source", "fork"}},
+                    "fork");
+
+    emit_line(trf("fork.switched", summary.outcome.new_session_id,
+                  summary.outcome.source_session_id, cut_label, summary.history.size()),
+              /*is_error=*/false);
+    if (cmd.use_worktree) {
+        emit_line(trf("fork.worktree_bound", lubancode::tools::PathToUtf8(created_wt.room_path),
+                      created_wt.branch),
+                  /*is_error=*/false);
+    }
+    if (!summary.forked_goal_id.empty()) {
+        emit_line(trf("fork.goal_paused", summary.forked_goal_id), /*is_error=*/false);
+    }
+    return CommandFlow::Continue;
 }
 
 // ---- 记忆回合总结的异步编排(回合总结异步化单) --------------------------
@@ -1176,7 +1480,57 @@ void TerminalSessionController::RunSessionTurn(lubancode::runtime::TurnIngress i
         // 必撞,照旧走收口后的 StartPendingTitleRefinementAfterTurn。
         turn.after_turn_bridge_open = [this]() { KickoffTitleRefinementNow(); };
     }
-    const lubancode::app::RunTurnResult turn_result = RunTurn(std::move(turn));
+    // Persistent 模式(持续实施档:"这一轮先别停"):在 DriveTurn 内挂同轮防早停守门器,
+    // 监听线程(ESC/Steer//btw)全程在线;真人 Steer 排队消息优先让路;与 Goal 外循环叠乘。
+    if (session_runtime_.collaboration_mode() == lubancode::runtime::CollaborationMode::Persistent) {
+        const int max_nudges = plan_wiring_.max_persistent_nudges();
+        lubancode::agent::PersistentGateOptions gate_opts;
+        gate_opts.agent = MainAgent();
+        gate_opts.todo_state = todo_state();
+        gate_opts.history_turn_start = history_before;
+        gate_opts.max_nudges = max_nudges;
+        gate_opts.chinese = lubancode::agent::UnattendedPrefersChinese(prompt_options.language);
+        gate_opts.primary_continuation = std::move(turn.continuation);
+        gate_opts.yield_to_external = []() {
+            return lubancode::cli::SessionSteeringQueue().HasDeliverable(
+                       lubancode::cli::MessageTarget::Main()) ||
+                   lubancode::cli::SessionSteeringQueue().immediate_delivery_requested();
+        };
+        gate_opts.on_nudge = [this, silent, max_nudges](int nudge_index,
+                                                        lubancode::agent::PersistentGateReason reason,
+                                                        const std::string& prompt) {
+            if (auto* ledger = session_runtime_.trajectory()) {
+                (void)ledger->RecordSyntheticTurnUserMessage(prompt);
+            }
+            if (!silent) {
+                const std::string line =
+                    (reason == lubancode::agent::PersistentGateReason::ContinueOpenTodos)
+                        ? trf("persistent.nudge_todo", nudge_index, max_nudges)
+                        : trf("persistent.nudge_verify", nudge_index, max_nudges);
+                lubancode::cli::RunUiSync([this, &line]() {
+                    std::lock_guard<std::mutex> lock(lubancode::cli::StdoutWriteMutex());
+                    lubancode::cli::EraseStreamFooterLocked();
+                    TermOut() << "\n" << theme.stats << line << theme.reset << "\n";
+                    TermOut().flush();
+                    lubancode::cli::RunStreamScreenPrintHook();
+                    lubancode::cli::RedrawStreamFooterLocked();
+                });
+            }
+        };
+        turn.continuation = lubancode::agent::BuildPersistentContinuationSource(std::move(gate_opts));
+    }
+    struct TurnBusyScope {
+        std::atomic<bool>& flag;
+        explicit TurnBusyScope(std::atomic<bool>& f) : flag(f) {
+            flag.store(true, std::memory_order_release);
+        }
+        ~TurnBusyScope() { flag.store(false, std::memory_order_release); }
+    };
+    const lubancode::app::RunTurnResult turn_result = [&]() {
+        TurnBusyScope busy_scope(turn_in_progress_);
+        return RunTurn(std::move(turn));
+    }();
+    DrainFinishedBtw();
     // 四层生命周期单 P2:PostTurn——终局收口(恰好一次)。RunTurn 返回时
     // Stop 续跑环已在其内收束:Stop 判续跑则此刻还没到(续跑轮跑完才回到
     // 这里),终局即此处。取消/失败轮也是 Turn 的终局,照发(cancelled 带
@@ -1419,6 +1773,7 @@ void TerminalSessionController::Run() {
         // 失败/取消都算)当场记 usage、过世代门、对档落袋入队——不借下一
         // 次用户输入收货,空闲唤醒(Ready)把主循环叫回来。
         DrainFinishedTurnMemory();
+        DrainFinishedBtw();
 
         // 后台命令完成通知:每圈开头取一次"新进入终态"的任务,折成
         // SessionNotice 走通知口(骨架拆解反弹·问题 2:原先直接 TermOut,
@@ -1680,6 +2035,7 @@ void TerminalSessionController::Run() {
         // 记忆回合总结的同款第二收货点(回合总结异步化单):退出前把在途
         // 抽取的完工结果收掉——usage 照记、账落袋,不因退出整笔丢掉。
         DrainFinishedTurnMemory();
+        DrainFinishedBtw();
         if (!line.has_value()) {
             if (lubancode::cli::ComposerStashHasContent()) {
                 TermOut() << theme.stats << tr("stash.still_there") << theme.reset << "\n";
@@ -1747,6 +2103,8 @@ void TerminalSessionController::Run() {
     lubancode::cli::SetLayoutInvalidationHook(nullptr);
     lubancode::cli::SetMainViewRevisionProvider(nullptr);
     lubancode::cli::SetAgentViewGenerationProvider(nullptr);
+    lubancode::cli::SetBusyImmediateSlashHook(nullptr);
+    (void)btw_runner_.RequestCancel();
     lubancode::cli::SessionAgentPanelHost().Reset();  // provider/actions/transcript 三清
     // P0-3 轨迹:退出即封口(§14.5 /exit 与 EOF——收口活动流、run terminal、
     // session.ended、session.json closed)。封不干净标 incomplete,不写

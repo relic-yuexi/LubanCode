@@ -558,8 +558,9 @@ TEST_CASE("methods 冻结矩阵:能力表如实报接线面") {
     const std::vector<std::string> expected_methods = {
         "initialize", "initialized",      "shutdown",     "thread/start", "thread/list",
         "thread/stop", "thread/archive",  "thread/unarchive", "thread/delete",
-        "thread/resume", "thread/read",
-        "turn/start", "turn/interrupt",   "workflow/query", "trace/query",
+        "thread/resume", "thread/read",   "thread/fork",
+        "turn/start", "turn/interrupt",   "turn/btw",     "turn/btw/cancel",
+        "workflow/query", "trace/query",
         "operation/read",
         "goal/create", "goal/get",        "goal/edit",     "goal/pause",
         "goal/resume", "goal/clear",      "loop/create",   "loop/list",

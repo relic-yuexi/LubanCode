@@ -1,0 +1,355 @@
+# Persistent 模式与 `/btw`、`/fork` 会话控制原语设计
+
+- 状态：待实现
+- 日期：2026-12-30
+- 级别：P0（执行循环语义、V3 轨迹与账本守恒、前缀缓存不破）；P1（终端与 AppServer/Studio 交互面、工作树联动）
+- 基线：`40b0a90`（撰写时 HEAD；实施前须按符号复查）
+- 主合同：`src/agent/turn_budget.hpp`（`Session / Turn / Step / Action` 四层生命周期）、`docs/architecture/trajectory-v3-schema.md`（Session V3 单写者与上下文链合同）
+- 范围：`src/agent`（`turn_harness`、`sample_model`、`prompt_assembler`）、`src/runtime`（模式策略、旁路桥、会话服务、Goal 分叉接线）、`src/trajectory`（`SessionManager::ForkV3`）、`src/accounting`（`RequestPurpose`）、`src/cli`、`src/app`、`src/app_server`、`src/prompts/modes` 及对应单测/集成测试
+- 依赖：现有 `GoalCoordinator` / `GoalService`、`SessionWorkScheduler`、`SteeringQueue`、`SampleModel::wire_base`、`TrajectoryBypassBridge`、`SessionManager::ResumeAsNewV3Locked`、`Worktree` 管理面
+- 关联：`docs/architecture/trajectory-v3-schema.md` §4.10 / §4.30 / §4.67、`持久Agent_Gateway接入SessionV3_常驻助理与可靠自动任务总装计划.todo`
+- 不在本单：`Goal` 状态机推翻重写、Gateway 跨进程守护调度改造、物理删行式历史篡改、多写者同时写同一 V3 JSONL
+
+---
+
+## 一、先下断语
+
+长程任务里，模型动辄“干完半截停下来汇报进度、等人类催下一句”。**Goal 模式**和 **Persistent 模式**都在治这个病，但作用层级截然不同：
+
+- **Persistent 模式是“这一轮先别停”（Intra-Turn 内循环自驱）**：作用在**单个 canonical `Turn` 内部**。靠静态模式提示词消除模型的“请示癖”，再靠宿主在 `TurnInputListener` 存活期内的同轮守门器（`PersistentStopGate`）拦住未收口的早停 `end_turn`，把 `Step 1 → Step 2 → … → Step N` 串在同一轮里一口气跑穿。
+- **Goal 模式是“停了就叫它接着干”（Inter-Turn 外循环验收续跑）**：作用在**多个 `Turn` 之间**。允许单轮 `Turn` 自然结束，收口后由宿主采集工作区客观证据、交独立 `GoalEvaluator` 对照冻结契约（`GoalContract`）裁决；未达标则经 `SessionWorkScheduler` 排入下一枚合成 `Turn`（`[goal continuation ...]`），跨轮乃至跨进程崩溃续命。
+
+一旦模型在 `Persistent` 或 `Goal` 下长跑起来，交互层立刻生出两项刚需原语：
+
+1. **跑着时想顺嘴问一句，既不想打断主轮，也不想把闲话写进主上下文污染模型思路** → **`/btw`（旁路无痕顺带一问）**：只读借用主会话最新已提交前缀（100% 复用服务端 Prefix Cache），无工具单步旁路采样，豁免主轮单飞锁，不经 `AdmitMessages`，不进 `contextChain`，但照进 V3 旁路账与 Token 账本。
+2. **跑到中途遇上路线分岔，想从当前（或倒数第 K 轮）劈一条平行支线试水，不把原线搞脏** → **`/fork`（会话时间线与工作树分叉）**：按指定 `Turn` 边界锚点派生独立新 V3 `Session`（`start_reason="fork"`），可选联动 `--worktree` 切出独立物理工作树，源场活锁在跑也能零阻塞秒切。
+
+### 1.1 四层生命周期下的三轴八原语全景矩阵
+
+以 `src/agent/turn_budget.hpp:21-42` 冻结的 `Session → Turn → Step → Action` 为唯一坐标系：
+
+| 正交轴 | 原语 / 模式 | 作用边界 | 核心机制 | 是否改主会话 `contextChain` | 仓库现状 |
+| --- | --- | --- | --- | --- | --- |
+| **推进轴**<br>*(怎么不停)* | **Persistent** (`/persistent`) | **单 `Turn` 内**（拉长 `Step` 链） | 模式提示词内驱 + 同轮 `PersistentStopGate` 防早停 | 是（同轮追加 `Step`） | **本单新增** |
+| | **Goal** (`/goal`) | **跨 `Turn`**（多轮迭代） | 冻结 `GoalContract` + `GoalEvaluator` 验证据 + 调度泵排新 `Turn` | 是（投递合成新 `Turn`） | **已实装主干** |
+| | **Loop** (`/loop`) | **跨 `Turn`**（时钟触发） | 定时器到期向 `SessionWorkScheduler` 投递拍子 | 是（每拍一轮 `Turn`） | **已实装** |
+| **插话轴**<br>*(中途怎么插手)* | **Btw** (`/btw`) | **旁路（Out-of-Band）** | 只读前缀快照 + `wire_base` 缓存复用 + 无工具单发采样 | **否（零入主链、零工具）** | **本单新增** |
+| | **Steer / Followup** | `Step` 边界 / `Turn` 边界 | `SteeringQueue` 在下一工具边界注入当前轮，或轮末起新轮 | 是（正式入史） | **已实装** |
+| **拓扑轴**<br>*(怎么切线/回退)* | **Fork** (`/fork`) | **跨 `Session`**（一对二分叉） | 按当前或历史 `Turn` 锚点克隆新 V3 `Session`（可选配新 Worktree） | 源场不动，新场独立演进 | **底层半实装，本单总装** |
+| | **Rewind** (`/rewind`) | **同 `Session` 内**（视图回拨） | V3 追加回拨控制事件将活动上下文链头拨回指定 `Turn` | 是（折叠尾部轮次） | **本单立边界契约（后批）** |
+| | **Handoff** (`/handoff`) | **跨 `Session`**（净身接力） | 提炼结构化交接单（结论+变更+未竟项）开启低负载新 `Session` | 旧场封存，新场净身起步 | **本单立边界契约（后批）** |
+
+---
+
+## 二、源码核查：已有砖块与真断口
+
+以下锚点基于基线 `40b0a90` 静态核查；实施时按符号复核。
+
+| 模块 | 源码锚点 | 已有事实 | 真断口与本单处置 |
+| --- | --- | --- | --- |
+| 四层术语与 Turn 预算 | `src/agent/turn_budget.hpp:21-42,131-197` | 已钉死 `Session ⊇ Turn ⊇ Step(model turn) ⊇ Action`，`TurnBudgetAccount` 支持跨多次 `Agent::Run()` 共用同一任务额度账 | 主回合默认未挂 `Persistent` 同轮续跑预算护栏；`PersistentStopGate` 必须与 `TurnBudgetAccount` / `WallClockBudget` 共账 |
+| 同轮续投与 Stop 环 | `src/agent/turn_harness.hpp:135-235`、`src/agent/turn_harness.cpp:245-336` | `DriveTurn` 已支持 `ContinuationSource` 循环续投；`RunStopContinuation` 支持 `HookEvent::Stop` 续跑 | ① `RunStopContinuation` 被 `stop_hook_active` 硬限最多续 1 次；② 在 `src/app/turn_runner.cpp:1686-1724` 中，它跑在 `TurnInputListener` 停止之后（注释明写“续跑轮没有输入监听”）。`Persistent` 绝不能塞进失聪的 `Stop` 后置环，必须收进 `DriveTurn` 监听存活期内 |
+| 未收口 Todo 提醒 | `src/app/turn_runner.cpp:1749-1764` | 回合结束若 `todo_state` 仍有 `in_progress` 项，调 `BuildUnclosedTodoReminder` 经 `InjectIncoming` 塞进上下文 | 现行逻辑在**本轮已停下之后**才注入，“模型在下一份请求里看得见”，治不了当轮早停。`Persistent` 开着时，这笔检查应前移为同轮续跑判据 |
+| 协作模式轴 | `src/runtime/plan_mode.hpp:33,93`、`src/prompts/modes/{default,plan}.md` | `CollaborationMode` 目前仅 `{Default, Plan}`，与五档 `ApprovalMode` 正交 | 需定清 `Persistent` 在模式轴上的位置（与 `Plan` 互斥、与 `ApprovalMode` 正交、与 `Goal` 可叠乘），并补 `src/prompts/modes/persistent.md` |
+| Goal 外循环与分叉接口 | `src/runtime/goal_coordinator.hpp:110-160`、`src/runtime/session_work_scheduler.hpp:29-58` | `Goal` 外循环、`GoalContinuation` 公平泵已完备；`GoalCoordinator::ForkFrom` 已实现“拷快照、新 id 记 lineage、新分支落 `Paused`” | `ForkFrom` 尚未接到用户可见的 `/fork` 命令与 AppServer `thread/fork` 路径上 |
+| 旁路单次采样与缓存基座 | `src/agent/sample_model.hpp:48-95`、`src/runtime/trajectory_bypass_bridge.hpp:41-95` | `SampleRequest::wire_base` 已支持完整保留 `tools / load_mode / prompt_cache_key / extra_body` 等前缀缓存敏感字段；`TrajectoryBypassBridge` 已支持 V3 内部小回合落账 | 缺 `/btw` 只读快照截齐器、缺 `RequestPurpose::SideQuestion` 枚举值、缺忙碌态并发执行白名单与终端/Studio 隔离渲染 |
+| V3 分叉底座与 Goal 断链 | `src/trajectory/session_manager.cpp:2601-2770`、`docs/architecture/trajectory-v3-schema.md:257-259` | `ResumeAsNewV3Locked` 注释明写“只收 v2 源迁移与未来显式 fork”；V3 schema §4.67 明写 `ProjectGoalLineage` 只穿 `start_reason=resume` 边，`clear/fork` 自动断链 | `ResumeAsNewV3Locked` 目前写死 `OpenV3SessionLocked("resume", ...)` 且只折到源文件尾，不支持 `start_reason="fork"` 与 `--at <turn>` 任意历史回合切点 |
+| 命令词表与 AppServer 协议 | `src/cli/slash_commands.hpp:15-76`、`src/app_server/protocol.hpp:91-140` | 已有 `/goal`、`/loop`、`/plan`、`/worktree`、`thread/resume`、`turn/steer` | 尚无 `/persistent`、`/btw`、`/fork` 及对应的 AppServer 方法面 |
+
+---
+
+## 三、Persistent 模式设计：“这一轮先别停”
+
+### 3.1 模式定位与正交/互斥规则
+
+不把审批权限、读写硬闸、同轮续航揉成一锅粥。会话执行态由三组正交状态共同决定：
+
+1. **`CollaborationMode`（协作能力模式）**：扩展为 `Default | Plan | Persistent` 三档单选（互斥）。
+   - `Plan`：只读研究硬闸（`EvaluateModePolicy` 拦一切写操作，与现行合同逐字一致）。
+   - `Default`：标准实施档（`EvaluateModePolicy` 放行，模型遇 `end_turn` 即正常收口交还输入权）。
+   - `Persistent`：**持续实施档**（工具能力面与 `Default` 相同，不绕过任何 `ApprovalMode` 审批与 Hook；差异只在**本轮推进策略与 `end_turn` 收口守门**）。
+   - 互斥收益：`Plan` 与 `Persistent` 天然不同时生效——切入 `/plan` 自动离开 `Persistent`；`/plan` 审阅通过切回实施时，支持 `/persistent` 一键承接已批准的 `PlanDocument` 一轮跑到底。
+2. **`ApprovalMode`（五档审批）**：与 `Persistent` 完全正交。
+   - 在 `Auto` / `Yolo` 下，`Persistent` 全速无人值守推进；
+   - 在 `Default` 审批档下，写盘/高危命令照常弹确认框，用户点允许后本轮继续往后跑，不会因为做完一步就停下来等用户敲“继续”。
+3. **`Goal`（跨轮契约目标）**：与 `Persistent` **可叠乘**（详见 §3.5）。
+
+### 3.2 双层机制：前缀守恒内驱 + 同轮 `PersistentStopGate`
+
+#### 第一层：静态模式提示词内驱（`src/prompts/modes/persistent.md`）
+
+**前缀缓存铁律**：模式提示词只在模式切换后的下一轮 `Turn` 起点装配一次；在同一个 `Turn` 的 `Step 1 .. Step N` 之间，**严禁每步动态改写 `system` 或 `tools`**（确保 `RequestPreparedContext::system_hash` 与 `tools_hash` 恒定，`prefix_append_only == true`）。
+
+`persistent.md` 只立四条硬规矩（中文/英文随提示词语言档走）：
+
+1. **先立账后动手**：多步任务先调 `todo_write` 建施工项，每完成并验过一项即时更新状态；只要仍有 `pending` 或 `in_progress` 项且无硬阻断，不得发阶段性总结结束本轮。
+2. **改完必自验**：凡本轮执行过写文件/改配置动作，收尾前必须运行对应的构建、单测或实测验证命令；验证失败自行定位修复，直到验证通过或确认属外部环境硬阻塞。
+3. **禁止礼貌性请示早停**：禁止输出“我已经完成了第一部分，需要我继续第二部分吗？”“接下来我可以……”一类把半截活推回给用户的话术。
+4. **合法停轮三条件**：仅当 ① 全部请求事项与验证均已完成、② 遇到必须人类拍板的产品/架构歧义（须显式调 `ask_user` 工具）、③ 撞上权限拒绝或外部凭证缺失等不可自解硬阻断时，方可发出最终 `end_turn`。
+
+#### 第二层：同轮收口守门器（`PersistentStopGate`）
+
+模型的提示词遵从度不是 100%——长上下文后半段仍可能习惯性吐一段小结并给 `stop_reason = "end_turn"`。宿主必须在 **`TurnHarness::DriveTurn` 循环内部（`TurnInputListener` 与 `CancelChain` 仍然在线、`PostTurn` 尚未触发前）** 设一道确定性守门器。
+
+数据流位置：
+
+```text
+TurnRunner (开 TurnInputListener + CancelChain, 开 canonical turn-N)
+  └─► TurnHarness::DriveTurn
+        for (;;) {
+          1. Agent::Run() 跑完一串 tool_use -> tool_result -> ... -> end_turn
+          2. 若报错 / ESC 取消 / 墙钟到点 / TurnBudget 耗尽 / 未知副作用 -> 立即退环收口
+          3. 先抽干 SteeringQueue 已排队的 Steer 增量 -> 有则直接续跑下一轮 Run
+          4. [新增] 若 CollaborationMode == Persistent:
+               verdict = PersistentStopGate::Evaluate(turn_facts)
+               若 verdict.should_continue:
+                 注入带 HostSynthetic provenance 的同轮续跑提醒 -> 继续下一轮 Run (仍属 turn-N!)
+          5. 否则 break 出环
+        }
+  └─► 停 TurnInputListener -> 跑 HookEvent::Stop -> 落 PostTurn -> 交账给 SessionWorkScheduler (Goal/Loop)
+```
+
+> **为什么必须在 `DriveTurn` 内而不是复用 `RunStopContinuation`？**
+> 1. `turn_runner.cpp:1686` 处 `TurnInputListener` 已经析构停听，若在那里连跑十几步，用户既不能敲 `Steer` 插话，也不能发 `/btw`，按 `ESC` 的响应链也退化；
+> 2. 四层生命周期合同规定 `PostTurn` 一轮只发一次，同轮续跑属于同一枚 `turn-N` 下的后续 `Step`（`step_id` 单调递增），放在 `DriveTurn` 内天然保持单枚 canonical `Turn` 身份与完整交互监听。
+
+### 3.3 早停判定信号与放行豁免表
+
+`PersistentStopGate::Evaluate` 是纯函数（不发模型请求、不碰 I/O，单测直接钉死），输入为本轮实时累积的 `PersistentTurnFacts`：
+
+| 序号 | 检查项（按优先级短路） | 裁决 | 说明 |
+| --- | --- | --- | --- |
+| 1 | `cancel_requested` / `wall_clock_fired` / `turn_budget_exhausted` / `side_effect_indeterminate` | **放行停轮（Stop）** | 外部取消、预算红线与未知副作用永远最高优，绝不顶风硬续 |
+| 2 | 本轮刚调用过 `ask_user`（或审批被用户显式 `Deny` / `AbortTurn`） | **放行停轮（Stop）** | 用户已表态拒绝或模型已按规矩交出问题，立即交还控制权 |
+| 3 | `nudges_used >= max_persistent_nudges_per_turn`（默认 `4`） | **放行停轮（Stop）** | 同轮催续次数到帽，防无限死循环 |
+| 4 | 上一次催续后的这一轮 `Run` 产出了 **`0` 次工具调用**（`steps_used == 1 && tool_calls == 0`） | **放行停轮（Stop）** | **零进展即时熔断**：刚催过一次，模型一招工具不发直接又 `end_turn`，说明真没活可干或遇硬阻断，绝不二次斗嘴 |
+| 5 | `todo_state` 中存在 `in_progress` 或 `pending` 条目 | **拦截续跑（Continue）** | 注入未完清单摘录：“当前处于 Persistent 模式，待办清单仍有未完成项（…），请直接继续推进或在遇硬阻塞时更新清单状态并说明原因。” |
+| 6 | 本轮有已生效的写动作（`mutating_actions_after_last_verify > 0`），且其后未执行任何验证类动作（测试/构建/LSP 诊断/只读核验命令），且同轮尚未因“写后未验”催过 | **拦截续跑（Continue）** | **至多催 1 次自验**：“本轮已修改文件但尚未运行验证步骤，请执行编译/测试或必要核验后再收口；若无需或无法验证请明确说明。”（下一轮若模型解释无需验证且 0 工具返回，命中规则 4 自然收口） |
+| 7 | 其余情形（无未完 Todo、无未验写改动） | **放行停轮（Stop）** | 干净收工，不无病呻吟乱催简单问答（在 Persistent 下问一句“这个函数干嘛的”，答完一遍就停，绝不傻续） |
+
+### 3.4 轨迹与身份规约
+
+- `PersistentStopGate` 注入的同轮催续消息，必须显式打标：
+  - `provenance.origin = HostSynthetic`；
+  - V3 消息角色与用途：`role = user`、`origin = "host_synthetic"`（与 `Goal` continuation 同口径，绝不伪装成 `external_user`，训练导出器 `training_exporter.cpp:95` 与 UI 渲染器据此将其折叠为一行轻量灰字提示 `↻ [Persistent] 待办未收口，同轮继续…`，不在聊天气泡里冒充真人发言）。
+- 控制态持久化：切换 `/persistent on|off` 落 V3 模式变更事件（与 `/plan` 同族 `state.mode.applied`，`mode: "persistent"`），`/resume` 与 `/fork` 可折叠还原。
+
+### 3.5 `Persistent × Goal` 双循环叠乘规约
+
+当会话同时存在活跃 `Goal`（`Active`）且 `CollaborationMode == Persistent` 时：
+
+1. **内层先行**：每一枚 `Goal Iteration` 启动的 `Turn` 先由 `Persistent` 管辖同轮连续推进，把本迭代规划的 `todo_write` 施工项与自测跑透；
+2. **外层把关**：当 `PersistentStopGate` 放行本轮 `Turn` 收口后，控制权交回 `GoalEvaluationFlow` 采集硬证据、跑 `GoalEvaluator` 判定契约是否真正 `Achieved`；
+3. **预算不双倍失控**：`Goal` 已设的 `budget_tokens` / `budget_elapsed_ms` 作为外层硬天花板透传给内层 `DriveOptions`，内层撞线即停并交外层落 `budget_exhausted`，不绕过 Goal 预算账。
+
+---
+
+## 四、`/btw` 设计：旁路无痕顺带一问
+
+### 4.1 合同四红线
+
+1. **零入主链**：问题与回答均**不调用 `ContextManager::AddMessage` / `AdmitMessages`**，不改主会话 `contextRevision`，后续主轮请求完全看不见 `/btw` 发生过。
+2. **零工具副作用**：旁路采样**禁止执行任何工具**（连只读工具都不跑，纯靠上下文已有材料作答；需要查新文件的问题应走 `/fork` 或正式轮次）。
+3. **豁免主轮单飞锁**：主会话 `Persistent` / `Goal` / 普通回合正在流式输出或跑慢命令时，`/btw` **立即在独立旁路并发执行**，不进 `SteeringQueue` 排队。
+4. **100% 守护并复用 Prefix Cache**：请求前缀必须对齐主会话最近一次已提交的 wire 快照，既白嫖主轮刚热好的 KV Cache，又不污染主轮自己的 `cache_epoch`。
+
+### 4.2 只读前缀快照截齐与 `wire_base` 复用
+
+主轮正在跑工具时，内存里的消息列表尾部可能正处于“半截”状态。必须经纯函数 `BuildBtwSnapshot(const ContextManager&, const ApiWireProfile&)` 截齐到**最近一个合法闭环点**：
+
+- **合法闭环点定义**：从尾往前找，截掉所有尚未配齐全部 `tool_result` 的末尾 `assistant(tool_use)` 及其零散结果，停在最后一条纯文本 `assistant` 或已完整闭合的工具回执组之后。
+- **缓存命中最大化**：
+  - 构造 `SampleRequest` 时直接填充 `SampleRequest::wire_base`（`src/agent/sample_model.hpp:60`），完整继承主会话当前的 `system`、`tools`、`load_mode`、`prompt_cache_key`、`reasoning_history`；
+  - **关键细节**：若直接把 `tools` 清空，Anthropic / OpenAI / DeepSeek 的服务端缓存键会因 `tools_hash` 改变而**整段 Prefix Cache Miss**！因此：
+    - 对支持 `tool_choice = none` 的 wire（OpenAI Chat / Responses、Anthropic Messages 支持禁用工具或等效约束），**保留原 `tools` 列表并设 `tool_choice = none`**，确保 `system + tools + prefix_messages` 字节级命中缓存；
+    - 本地防御兜底：即便兼容端忽略了 `tool_choice = none` 仍吐出 `ToolUseBlock`，`SampleModel` 本身只取 `TextBlock`、绝不进 `RunOneTool`，天然零工具执行。
+  - 在截齐后的 `messages` 末尾追加唯一一条临时 user 消息：
+    ```text
+    [系统旁路提问 /btw —— 此问答独立于主线任务，不会写入主对话历史。请仅依据当前已有上下文直接、简明作答；不要调用任何工具，也不要提议修改当前执行计划。]
+    <用户问题原文>
+    ```
+
+### 4.3 V3 轨迹与 Token 账本接线
+
+“不入主对话上下文”**绝不等于**“逃避轨迹与费用记账”：
+
+1. **`RequestPurpose` 扩项**（`src/accounting/purpose.hpp:15`）：
+   - 新增枚举值 `RequestPurpose::SideQuestion`，线上稳定名 `"side_question"`；
+   - `/usage --by purpose` 单独归类展示旁路问答消耗，不混进 `main_turn`。
+2. **`TrajectoryBypassBridge` 落 V3 旁路回合**：
+   - 沿用 `TrajectoryBypassBridge` 既有 V3 模式（与 `memory-turn-*` / `goaleval-turn-*` 同构）：分配独立旁路回合号 `btw-turn-<n>`，挂载旁路 user 输入与 assistant 响应，`display = "ephemeral"`，**不发 `context.input.applied`**（故不入 `contextChain`，`/resume` 恢复模型上下文时自动跳过；审计查账与 `/usage` 完整可见）。
+
+### 4.4 并发取消与前端呈现
+
+- **取消信号物理隔离**：每发一枚 `/btw` 持独立的 `std::atomic<bool> btw_cancel`：
+  - 命令支持 `/btw <问题>` 与 `/btw cancel`；
+  - 终端里：若主轮空闲，按 `ESC` 掐当前 `/btw`；若主轮正在奔跑，底部或旁注框明示 `/btw cancel`（或 `Alt+Esc`）只掐旁路问答，**主轮 `ESC` 仍归主轮**，互不误伤；
+  - 会话销毁、`/clear`、`/exit` 时，统一置位 `btw_cancel` 并 `RetireRecording()` 收口。
+- **渲染隔离**：
+  - CLI：流式期间不抢主轮的打字机光标行；攒完（或在独立折叠框）以暗色边框块 `╭─ [btw] <问题摘要>` 打印，与主线 transcript 视觉分明。
+  - Studio / AppServer：走独立通知流 `btw/started`、`btw/delta`、`btw/completed`，前端渲染为浮动旁注卡，提供 **[关闭]** 与 **[转入主对话（排队 Followup）]** 两个动作按钮。
+
+---
+
+## 五、`/fork` 设计：会话时间线与工作树分叉
+
+### 5.1 命令语法与用户语义
+
+```text
+/fork [新分支标题] [--at <turn-N | -K>] [--worktree] [--stay]
+```
+
+| 参数 | 缺省行为 | 显式指定语义 |
+| --- | --- | --- |
+| `[新分支标题]` | `<源标题> (fork)`（源无标题则待首轮自动起名） | 直接以 `source="user"` 写入新场标题账 |
+| `--at <锚点>` | 当前最新**已完整收口**的 `Turn` 末尾 | `turn-12` 指精确回合 ID；`-K`（如 `-2`）指从最新已收口轮往回退 `K` 轮的边界（`-1` = 丢掉最后一轮重来） |
+| `--worktree` | 共享当前 `cwd`（适合纯对话推演/一读一写） | 自动调用 `runtime::worktree` 创建隔离 git worktree 与新分支，新 `Session` 的 `cwd` 绑定到新 worktree 根目录 |
+| `--stay` | **默认切换**：当前终端/面板直接切入新分支会话继续聊 | **留在原场**：后台落好新分支 V3 会话并打印新 `session_id`（及 worktree 路径），当前会话不断流 |
+
+> **运行期忙态支持**：当主轮正在跑时：
+> - `/fork --stay` 可**在忙碌期直接并发执行**（只读源场已落盘到上一个完整 `Turn` 的 V3 文件，零锁冲突）；
+> - 不带 `--stay`（要求切换当前终端焦点）在主轮运行期明报拒绝：`当前回合正在运行，请先按 ESC 停止，或使用 /fork --stay 在后台派生分支`。
+> - 跨进程场景（源会话被另一 CLI / Studio 活锁占用）：`ForkSession` 天然走只读源账 + 开新场写者，不受源场活锁阻拦。
+
+### 5.2 V3 轨迹分叉合同（收口 `ResumeAsNewV3Locked`）
+
+基于 `src/trajectory/session_manager.cpp:2639` 既有骨架，提炼显式 `SessionManager::ForkV3(const ForkRequest&)`，与 `resume` 严格区分两处关键事实：
+
+1. **开场原因正名**：
+   - `OpenV3SessionLocked("fork", source_id)` + `LifecycleIntent` 写 `start_reason = "fork"`、`forked_from_session_id = source_id`、`fork_turn_id = cut_turn_id`；
+   - **天然闭合 §4.67 G1 规则**：`docs/architecture/trajectory-v3-schema.md:258` 已规定 `ProjectGoalLineage` *“只穿 `start_reason=resume` 边，`clear/fork` 断链”*——因此改成 `"fork"` 后，新场不会暗中把父场正在跑的 `Goal` 当成未完接管对象！
+2. **切点折叠（Cut-Point Fold）**：
+   - 给 V3 链折叠器增加可选截断谓词 `stop_after_turn_id`（或 `max_source_seq`）：
+     - 未传 `--at`：折至源账最后一个已收口 `Turn` 的末事件（自动过滤源场若正在奔跑尚未收口的半截 in-flight turn！）；
+     - 传了 `--at`：折至目标 `turn-N` 的 `turn.completed`（及紧随其后的同轮归属控制态）为止；若目标 `turn-N` 不存在，稳定报错 `fork.turn_not_found`，不建空场。
+   - `resume.source.attached` 的 `sourceRef` 五键（`sessionId / runId / seq / id / hash`）精确指向**切点那一行**（而非无脑指源文件物理末尾），并在 payload 增可选字段 `"attachReason": "fork"`、`"cutTurnId": "turn-N"`。
+   - 切点之后源场追加的一切消息与压缩，均不影响已分叉子场的 `importedStateHash` 与回溯校验。
+
+### 5.3 状态继承与剥离铁律表
+
+分叉时什么该搬、什么绝不许搬，一次性钉死：
+
+| 状态域 | `/fork` 处置规则 | 依据与防坑理由 |
+| --- | --- | --- |
+| **有效上下文链（`contextChain`）** | 截至切点 `Turn` 的有效消息与 compact 摘要抄入新账，`context.input.applied` 一次提交；usage 不复制 | 与 `ResumeAsNewV3Locked` 第 6.5 步同款，首轮请求直接共享同一前缀结构 |
+| **会话标题** | 用户传了新标题则落 `source="user"`；未传则继承源标题加 `(fork)` 落 `source="inherited"` | `/sessions` 列表一眼分清主干与分叉 |
+| **审批档（`ApprovalMode`）** | `StricterApprovalMode(source_mode, current_policy)` 重算落 `approval.mode.applied` | 安全铁律：分叉不得提权 |
+| **协作模式（`Default/Plan/Persistent`）与 `Soul`** | 继承切点时刻的有效档位（若启用了 `--worktree`，`cwd` 更新为新 worktree） | 保持推演/施工手感连续 |
+| **`Todo` 施工清单（`todo_state`）** | 深拷贝切点快照为独立副本 | 两边后续各自勾改，互不串账 |
+| **持久目标（`/goal`）** | 若源场在切点有非终态 Goal：调 `GoalCoordinator::ForkFrom` 生成**新 `goal_id`**（`parent_goal_id` 指源），新场首条 `state.goal.applied` **强制落 `lifecycle = "paused"`** | 防主干与支线双开自动长跑互相抢资源；用户在新场确认后再手动 `/goal resume` |
+| **会话定时循环（`/loop`）** | **不继承活定时器**（新场 `/loop list` 为空） | 防分叉一次导致双倍定时轰炸 |
+| **后台进程/PTY（`/background`）与运行中子代理** | **不转移进程所有权与输入租约**（句柄仍归源会话生命周期） | OS 进程树与 PTY 输入租约只能有唯一宿主 |
+| **`SteeringQueue` 待发排队项** | **不拷贝**（新场空队列起步） | 排队项是源场瞬态操作意图 |
+| **Token 账本累计** | 新场从 `0` 起计；跨场血缘树可通过 `sourceRef` 聚合 | 防 `/usage` 重复计费 |
+
+### 5.4 `--worktree` 物理隔离联动
+
+两个分叉会话如果在同一个目录里同时跑 `Persistent` 改代码，Git 工作树立刻踩踏。
+
+- `/fork --worktree` 执行序（原子回滚语义）：
+  1. 先校验切点合法性与 Git 仓库干净度/可建树条件；
+  2. 调 `runtime::worktree` 创建独立工作树（分支名默认 `luban/fork-<short_session_id>`，基于当前 `HEAD`；注意：若当前工作区有未提交脏改动，明示提示“未提交工作区修改已一并拷入新 worktree”或按配置 `git stash/apply` 镜像，不静默丢未提交改动）；
+  3. 再调 `SessionManager::ForkV3` 创建绑定新 `cwd` 的会话；若第 3 步失败，立即清理第 2 步新建的空 worktree，不留孤儿目录。
+
+---
+
+## 六、拓扑轴配套拼图边界预留：`/rewind` 与 `/handoff`
+
+这两项不挤占本单 P0 工期，但数据模型必须与 `/fork` 一次对齐，防日后返工：
+
+1. **`/rewind <turn-N | -K> [--chat-only]`（同场回拨）**
+   - 与 `/fork --at -K` 共用同一只**“按 `Turn` 锚点定位切点”**解析器；
+   - 区别在落点：`/fork` 开新 `session_id`，源场毫发无损；`/rewind` 留在原 `session_id`，严格遵守 V3 append-only 铁律——**绝不 `ftruncate` 删 JSONL 已提交行**，而是追加一条 `context.rewound`（或 `context.input.applied` 新 revision 重绑到切点消息集），把当前生效 `contextChain` 拨回 `turn-N` 结束态；
+   - 若原场有 `Active Goal`，`/rewind` 同时将 `Goal` 置 `Paused` 并提示契约/进度需复核。
+2. **`/handoff <下一棒聚焦指令>`（跨场净身接力 vs `/compact`）**
+   - `/compact` 是**同场原地折叠**，适合同一任务还要继续带着当前 Goal/模式往下走；
+   - `/handoff` 是**跨场定向交接**：复用 `src/prompts/features/compact-handoff.md` 提炼器抽一份结构化交接信（已确认事实、修改过的文件、已排除死路、下一棒目标），开一间全新 V3 `Session`（`systemMeta.cause = "handoff"`，`handoffFromRef` 五键指源场末事件），把交接信作为首条背景消息轻装开跑（把 160k 调研场浓缩成 3k 干净实施场）。
+
+---
+
+## 七、命令、Hook 与 AppServer 协议扩展
+
+### 7.1 CLI Slash 命令面（`src/cli/slash_commands.hpp`）
+
+新增三枚一级命令（均录入 `SlashCommandDescriptors()` 唯一词表，支持 Tab 补全与近邻拼写容错）：
+
+1. **`/persistent [on | off | status | --max-nudges <1..10>]`**
+   - 裸敲 `/persistent`：在 `Default` 与 `Persistent` 之间切换（若当前在 `Plan`，提示“已退出 Plan 只读模式并切入 Persistent 持续实施模式”，状态栏徽标实时刷新为 `[Persistent]`）。
+2. **`/btw <问题>` / `/btw cancel`**
+   - `--` 消歧：`/btw -- cancel 这个词在协议里什么意思` 把 `cancel...` 当正文提问，不当子命令。
+   - 列入 `IsBusySafeSlashCommand` 白名单：主轮运行期由输入监听器直接派发旁路采样器，不进 `SteeringQueue`。
+3. **`/fork [标题] [--at <turn-N|-K>] [--worktree] [--stay]`**
+   - `--stay` 形态列入忙碌期可执行白名单；切换形态在忙碌期给出明确指引。
+
+### 7.2 Hook 次序与可观测性
+
+在单个 `Turn` 收尾路径上，各守门器与 Hook 的固定先后次序钉死如下（不得颠倒）：
+
+```text
+AgentLoop::Run 返回 end_turn
+  ──► 1. SteeringQueue 轮内增量抽干（真人 Steer 永远最先响应）
+  ──► 2. PersistentStopGate（Persistent 开启时同轮防早停检查；续跑则回 AgentLoop）
+  ──► 3. 关闭 TurnInputListener
+  ──► 4. HookEvent::Stop（用户配置的外部 Stop 钩子，照旧 stop_hook_active 防咬尾）
+  ──► 5. HookEvent::PostTurn（canonical Turn 终局事件，一轮恰发一次）
+  ──► 6. GoalEvaluationFlow / SessionWorkScheduler（跨轮外循环接棒）
+```
+
+### 7.3 AppServer 协议增量（`src/app_server/protocol.hpp`，Additive 兼容）
+
+在现有 `1.3` 协议面上做纯增量扩展（老客户端与老报文形状零破坏）：
+
+- **模式扩展**：`thread/start`、`turn/start` 及线程状态快照的 `collaborationMode` 字段值域在 `"default" | "plan"` 基础上增 `"persistent"`。
+- **旁路问答方法与事件**：
+  - 方法 `turn/btw`：入参 `{ threadId, prompt, timeoutSecs? }` → 立即返回 `{ btwId }`；
+  - 方法 `turn/btw/cancel`：入参 `{ threadId, btwId }`；
+  - 事件 `turn/btw/started`、`turn/btw/delta`、`turn/btw/completed`（带 `btwId`、`text`、`usage`、`cacheHit` 诊断位，前端据此展示“已复用前缀缓存”徽标）。
+- **显式分叉方法**：
+  - 方法 `thread/fork`：入参 `{ sourceThreadId, cutTurnId?, title?, useWorktree? }` → 返回 `{ threadId, sourceThreadId, cutTurnId, cwd, forkedGoalPaused }`（源 thread 即使正处于 running 态也支持无阻塞派生新 threadId）。
+
+---
+
+## 八、并发冲突与边界防撞矩阵
+
+实施与评审必须逐条核对以下 7 类交叉边界：
+
+| 交叉场景 | 规定行为（必须单测钉死） |
+| --- | --- |
+| **1. `Persistent` 运行中用户按 `ESC`** | `CancelChain` 立即升旗掐断当前流或工具等待 → `DriveTurn` 见 `cancelled == true` **直接短路退出，严禁进 `PersistentStopGate`**；返回 `TurnVerdict::Reason::UserStop`。 |
+| **2. `Persistent` 运行中用户并发发 `/btw`** | `/btw` 只读拷走截至上一闭合点的快照并发采样；主轮 `ContextManager` 继续往后写工具结果，双方无共享可变写状态；`/btw` 完成或报错均不触碰主轮 `TurnRuntime`。 |
+| **3. `Persistent` 运行中用户敲普通消息（`Steer`）** | 进 `SteeringQueue`；在当前工具批次结束、`PreStep` 前注入主轮 `ContextManager`；注入后清零本轮 `PersistentStopGate` 的 `nudges_used` 计数（用户刚给了新指令，预算重新起算）。 |
+| **4. 主轮正处于 `PreCompact / AutoCompact` 窗口时发 `/btw`** | 从 `ContextManager` 取快照时持其既有读互斥锁拷贝一帧一致视图（压缩提交前取旧链，提交后取新链，绝不读到半截替换态）。 |
+| **5. 源会话正在跑 `Goal` 第 5 轮时执行 `/fork --stay`** | 切点自动锚定到已完整落盘的第 4 轮末（忽略未完的第 5 轮半截事件）；新场 `Goal` 快照为第 4 轮 checkpoint 且状态置 `Paused`；源会话第 5 轮毫发无损继续跑。 |
+| **6. `Persistent` 下切入 `/plan`** | 协作模式立即翻为 `Plan`（只读硬闸生效），`PersistentStopGate` 自动失效，状态栏徽标由 `[Persistent]` 切为 `[Plan]`。 |
+| **7. 简单单轮问答开着 `Persistent`** | 用户问“解释一下 RAII”，模型无未完 `todo_write`、无写盘未验动作，首次 `end_turn` 在 `PersistentStopGate` 规则 7 直接放行，**零额外续跑请求、零多余延迟**。 |
+
+---
+
+## 九、分期落地与验收清单
+
+按“先补无副作用高价值旁路，再固同轮内循环，最后接通跨会话分叉与 Studio UI”分四棒推进，每棒均可独立合并上线：
+
+### P0-A：`/btw` 旁路无痕问答闭环（最小改动、最高体感收益）
+- [ ] `src/accounting/purpose.{hpp,cpp}`：新增 `RequestPurpose::SideQuestion`（`"side_question"`）并补齐账本序列化与 `/usage` 聚合单测。
+- [ ] `src/agent/context_manager.{hpp,cpp}`：实现线程安全的只读闭环前缀快照提取 `SnapshotClosedPrefixForBypass()`（剔除尾部未闭合 `tool_use` 悬帧）。
+- [ ] `src/runtime/btw_service.{hpp,cpp}`：基于 `SampleModel`（置 `wire_base` 保缓存前缀）+ `TrajectoryBypassBridge`（V3 `btw-turn-<n>`，不经 `AdmitMessages`）实现并发旁路问答与独立取消句柄。
+- [ ] `src/cli/slash_commands.{hpp,cpp}` + 输入监听白名单：支持忙碌期与空闲期 `/btw <问题>` 与 `/btw cancel`，终端隔离框渲染。
+- [ ] 验收单测：① 主轮跑慢工具期间并发 `/btw` 不阻塞、不入 `contextChain`；② `wire_base` 下的 `system_hash / tools_hash` 与主轮完全一致；③ `/btw cancel` 不误杀主轮，主轮 `ESC` 不漏账。
+
+### P0-B：`Persistent` 模式与 `PersistentStopGate` 内循环闭环
+- [ ] `src/runtime/plan_mode.{hpp,cpp}`（或上提为 `collaboration_mode.hpp`）：扩展 `CollaborationMode::Persistent`（`EvaluateModePolicy` 与 `Default` 同放行，与 `Plan` 互斥），落 V3 模式状态事件与恢复折叠。
+- [ ] `src/prompts/modes/persistent.md` + `PromptAssembler`：挂载静态 `Persistent` 模式提示词段，钉死同轮多 `Step` 期间 `system_hash` 不漂移。
+- [ ] `src/agent/persistent_stop_gate.{hpp,cpp}` + `TurnHarness::DriveTurn`：在输入监听存活期内接入纯函数守门器，覆盖未完 `todo_write`、写后单次自验提醒、零工具即时熔断、`max_persistent_nudges_per_turn` 上限与 `HostSynthetic` 标记。
+- [ ] `src/cli`：新增 `/persistent [on|off|status]` 命令与底部状态栏 `[Persistent]` 徽标；打通 `Goal × Persistent` 预算透传。
+- [ ] 验收单测：① 简单问答零误催；② 有未完 Todo 早停被同轮拉回续跑；③ 连续 0 工具返回立即熔断不死循环；④ 续跑期间 `ESC` 与 `Steer` 实时生效。
+
+### P1：`/fork` 显式会话分叉与 `--worktree` 联动
+- [ ] `src/trajectory/session_manager.{hpp,cpp}`：抽出 `ForkV3(const ForkRequest&)`——写 `start_reason="fork"`、支持 `--at <turn-N|-K>` 切点折叠、`resume.source.attached` 带切点 `sourceRef` 五键与 `attachReason="fork"`，在跑源场自动截齐至上一收口 `Turn`。
+- [ ] `src/app/commands/fork_commands.{hpp,cpp}`：串联 `GoalCoordinator::ForkFrom`（新场 Goal 强制落 `Paused`）、`todo_state` 深拷贝、剥离 `/loop` 与 `/background` 活句柄、可选联动 `runtime::worktree` 原子建树与失败回滚。
+- [ ] `src/cli/slash_commands.{hpp,cpp}`：接入 `/fork [标题] [--at ...] [--worktree] [--stay]`。
+- [ ] 验收单测：① 任意历史 `turn-N` 分叉后上下文链与 hash 校验全绿；② 父场 Active Goal 在子场变为新 ID `Paused` 且 `ProjectGoalLineage` 断链不串场；③ 忙态源 `--stay` 无锁分叉成功。
+
+### P2：AppServer / Studio 协议与拓扑轴配套（`/rewind`、`/handoff`）
+- [ ] `src/app_server`：开放 `collaborationMode: "persistent"`、`turn/btw`（含流式事件与“转入 Followup”）、`thread/fork` JSON-RPC 方法并补齐 schema 单测。
+- [ ] Studio 前端：Composer 模式切换三态（`Plan / Default / Persistent`）、`/btw` 悬浮旁注气泡（显式前缀缓存命中指示）、消息时间线任意回合右键 `Fork from here`。
+- [ ] 后续子单：基于同一套 `Turn` 切点锚点实现 V3 append-only `/rewind` 与跨场 `/handoff`。

@@ -21,6 +21,7 @@ constexpr PurposeEntry kEntries[] = {
     {RequestPurpose::GoalContinue, "goal_continue"},
     {RequestPurpose::LoopIteration, "loop_iteration"},
     {RequestPurpose::InsightsModelReview, "insights_model_review"},
+    {RequestPurpose::SideQuestion, "side_question"},
     {RequestPurpose::OtherHostRequest, "other_host_request"},
 };
 

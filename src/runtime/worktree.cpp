@@ -1176,4 +1176,64 @@ StaleAgentWorktreeCleanup CleanStaleAgentWorktrees(const std::filesystem::path& 
     return out;
 }
 
+ForkWorktree CreateDetachedForkWorktree(const std::filesystem::path& from_directory,
+                                        GitRunner runner) {
+    if (!runner) {
+        runner = DefaultGitRunner;
+    }
+    ForkWorktree out;
+    const auto current_root = FindRepositoryRoot(from_directory, runner);
+    if (!current_root.has_value()) {
+        out.error = "当前目录不在 Git 仓库中,无法创建 --worktree 分叉工作树";
+        return out;
+    }
+    const auto entries = ListWorktrees(*current_root, runner);
+    out.repo_root = !entries.empty() ? entries.front().path : *current_root;
+    const FrozenWorktreeBase frozen = FreezeWorktreeBase(from_directory, runner);
+    if (frozen.commit.empty()) {
+        out.error = "无法解析当前仓库 HEAD 提交,无法创建 --worktree 分叉工作树";
+        return out;
+    }
+    out.source_dirty = !WorktreeClean(*current_root, runner);
+    out.name = "fork-" + GenerateWorktreeName();
+    out.room_path = WorktreePath(out.repo_root, out.name);
+    out.branch = "worktree/" + out.name;
+
+    std::error_code ec;
+    if (std::filesystem::exists(out.room_path, ec)) {
+        out.error = "目标工作树目录已存在: " + PathToUtf8(out.room_path);
+        return out;
+    }
+    std::filesystem::create_directories(out.room_path.parent_path(), ec);
+    if (ec) {
+        out.error = ec.message();
+        return out;
+    }
+    const GitCommandResult add = runner(
+        {out.repo_root,
+         {"worktree", "add", "-b", out.branch, PathToUtf8(out.room_path), frozen.commit}});
+    if (add.exit_code != 0) {
+        out.error = add.error.empty() ? Trim(add.output) : add.error;
+        return out;
+    }
+    CopyWorktreeInclude(out.repo_root, out.room_path, runner);
+    out.ok = true;
+    return out;
+}
+
+void RollbackDetachedForkWorktree(const ForkWorktree& wt, GitRunner runner) {
+    if (!wt.ok || wt.room_path.empty() || wt.repo_root.empty()) {
+        return;
+    }
+    if (!runner) {
+        runner = DefaultGitRunner;
+    }
+    runner({wt.repo_root, {"worktree", "remove", "--force", PathToUtf8(wt.room_path)}});
+    (void)SafeRemoveTree(wt.room_path);
+    runner({wt.repo_root, {"worktree", "prune"}});
+    if (!wt.branch.empty()) {
+        runner({wt.repo_root, {"branch", "-D", wt.branch}});
+    }
+}
+
 }  // namespace lubancode::cli

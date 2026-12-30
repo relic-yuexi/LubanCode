@@ -27,6 +27,7 @@
 #include "platform/log_sink.hpp"
 #include "platform/paths.hpp"
 #include "platform/text_encoding.hpp"  // SanitizeExternalText:子账 payload 账前兜底(UTF-8 清洗门单)
+#include "runtime/goal_service.hpp"        // /fork:GoalService::CreateForkedGoal 与 ProjectGoalState
 #include "runtime/trajectory_bridge_internal.hpp"  // kJournalEmergencyReserveBytes(容量门共用)
 #include "runtime/trajectory_session_impl.hpp"     // Impl(桥类拆出后跨件共用)
 #include "tools/path_utils.hpp"     // Utf8ToPath:主目录文本转路径
@@ -482,7 +483,8 @@ std::unique_ptr<TrajectoryBypassBridge> TrajectorySessionLedger::NewBypassBridge
     // 时(RunV3Compact),doctor 待接(§四清册在案),不冒进也不硬塞 V2 行。
     if (impl_ != nullptr && impl_->active != nullptr && impl_->active->is_v3()) {
         if (purpose != accounting::RequestPurpose::MemoryExtract &&
-            purpose != accounting::RequestPurpose::TitleRefine) {
+            purpose != accounting::RequestPurpose::TitleRefine &&
+            purpose != accounting::RequestPurpose::SideQuestion) {
             return nullptr;
         }
         trajectory::EventScope identity_scope;
@@ -519,7 +521,8 @@ std::unique_ptr<TrajectoryBypassBridge> TrajectorySessionLedger::NewBypassBridge
 
 std::unique_ptr<agent::LoopBoundaryRecorder> TrajectorySessionLedger::NewLeasedBypassRecorder(
     TrajectoryTurnBridge::Identity identity, accounting::RequestPurpose purpose) {
-    if (!impl_) return TrajectoryBypassLeaseOwner::Rejected();
+    if (!impl_ || !impl_->bypass_bind_mutex) return TrajectoryBypassLeaseOwner::Rejected();
+    std::lock_guard<std::mutex> lock(*impl_->bypass_bind_mutex);
     if (!impl_->bypass_leases) impl_->bypass_leases = std::make_shared<TrajectoryBypassLeaseOwner>();
     auto bound = impl_->bypass_leases->Bind([&] { return NewBypassBridge(std::move(identity), purpose); });
     if (!bound) return TrajectoryBypassLeaseOwner::Rejected();
@@ -850,6 +853,287 @@ TrajectoryResumeSummary TrajectorySessionLedger::ResumeInteractive(const std::st
         summary.restored_view = ProjectRestoredHistory(summary.outcome.source_v3_stream);
     }
     summary.soul_snapshot = std::move(source_soul);
+    return summary;
+}
+
+TrajectoryForkSummary TrajectorySessionLedger::ForkSession(
+    trajectory::SessionManager::ForkRequest request) {
+    TrajectoryForkSummary summary;
+    if (impl_ == nullptr || impl_->manager == nullptr) {
+        summary.outcome.error_code = "fork.no_ledger";
+        summary.outcome.message = "轨迹账本没开";
+        return summary;
+    }
+    trajectory::SessionManager& manager = *impl_->manager;
+
+    const std::string resolved_source_id =
+        !request.source_session_id.empty()
+            ? request.source_session_id
+            : (manager.active() != nullptr ? manager.active()->session_id() : std::string());
+    if (resolved_source_id.empty()) {
+        summary.outcome.error_code = "fork.source_missing";
+        summary.outcome.message = "未指定源会话且当前无活动会话";
+        return summary;
+    }
+    if (!trajectory::IsSafeSingleSegment(resolved_source_id)) {
+        summary.outcome.error_code = "fork.invalid_source_id";
+        summary.outcome.message = "非法源会话 ID: " + resolved_source_id;
+        return summary;
+    }
+    // 若对当前活动场执行(例如忙时 /fork --stay),自动把活动未收口主轮标为
+    // in_flight_turn_id,使其从分叉历史中干净剔除。
+    if (request.in_flight_turn_id.empty() && manager.active() != nullptr &&
+        resolved_source_id == manager.active()->session_id()) {
+        if (const auto open_turn = OpenMainTurnId(); open_turn.has_value()) {
+            request.in_flight_turn_id = *open_turn;
+        }
+    }
+
+    const std::filesystem::path source_dir = manager.SessionDirOf(resolved_source_id);
+    std::optional<SessionSoulSnapshot> source_soul;
+    {
+        const auto soul = ReadSessionSoulSnapshot(source_dir);
+        if (!soul.has_value()) {
+            summary.outcome.error_code = "fork.soul_snapshot_corrupt";
+            summary.outcome.message = "源会话的 Soul 快照材料损坏: " + soul.error();
+            return summary;
+        }
+        source_soul = *soul;
+    }
+
+    // switch_active=true 时会封口当前活动会话:预先退役旧旁路租约。
+    if (request.switch_active) {
+        RetireBypassLeases_();
+    }
+
+    std::string adopted_system_content;
+    bool adopted_system_switched = false;
+    std::string forked_goal_id;
+
+    summary.outcome = manager.ForkV3(
+        request,
+        [this, &source_soul, &adopted_system_content, &adopted_system_switched, &forked_goal_id](
+            v3::V3Writer& forked_writer, const std::filesystem::path& forked_dir,
+            const std::filesystem::path& hook_source_dir, const v3::V3Ledger& cut_source_ledger,
+            const std::string& resume_attached_event_id) -> std::expected<void, std::string> {
+            // 1. 继承切点处的生效 V3 system(与基础版不同则走 §4.3 三步切换)。
+            const auto context = v3::ProjectModelContext(cut_source_ledger);
+            if (!context.system_content.empty() &&
+                context.system_content != impl_->v3_system_content) {
+                nlohmann::json change{{"cause", "fork_adopted_source_system"},
+                                      {"settingsVersion", 2},
+                                      {"systemChanged", true}};
+                const auto switched = forked_writer.SwitchSystem(
+                    context.system_content, std::move(change), v3::MessageOrigin::SessionRuntime,
+                    trajectory::Durability::PowerLoss);
+                if (switched.change_event.status != v3::WriteReceipt::Status::Committed ||
+                    switched.system_message.status != v3::WriteReceipt::Status::Committed ||
+                    switched.apply_event.status != v3::WriteReceipt::Status::Committed) {
+                    return std::unexpected(
+                        "fork.system_adoption_failed: system transition not committed");
+                }
+                adopted_system_content = context.system_content;
+                adopted_system_switched = true;
+            }
+            // 2. 复制锁定的 Soul 快照 blob。
+            if (source_soul.has_value()) {
+                const auto wrote = WriteSessionSoulSnapshot(forked_dir, *source_soul);
+                if (!wrote.has_value()) {
+                    return std::unexpected("fork.soul_snapshot_write_failed: " + wrote.error());
+                }
+            }
+            // 3. 若切点处源场有未终态 Goal,以 paused 态派生 forked Goal
+            //    (parent_goal_id 指向源 goal,证据标待复核,预算清零)。
+            const auto goal_proj = goal::ProjectGoalState(cut_source_ledger, hook_source_dir);
+            if (goal_proj.has_goal && goal_proj.gap == goal::GoalProjectionGap::None &&
+                !goal::IsLifecycleTerminal(goal_proj.snapshot.lifecycle)) {
+                goal::GoalService forked_goal_service(&forked_writer, {forked_dir});
+                nlohmann::json cause_ref = resume_attached_event_id.empty()
+                                               ? nlohmann::json{}
+                                               : nlohmann::json(resume_attached_event_id);
+                const auto created =
+                    forked_goal_service.CreateForkedGoal(goal_proj.snapshot, std::move(cause_ref));
+                if (!created.ok) {
+                    return std::unexpected(created.error_code + ": " + created.error_message);
+                }
+                if (forked_goal_service.current() != nullptr) {
+                    forked_goal_id = forked_goal_service.current()->goal_id;
+                }
+            }
+            return {};
+        });
+
+    if (!summary.outcome.error_code.empty()) {
+        return summary;
+    }
+
+    if (summary.outcome.active_switched) {
+        impl_->bypass_leases.reset();
+        impl_->active = manager.active();
+        if (impl_->active != nullptr) {
+            impl_->main_run_id = impl_->active->manifest.main_run_id;
+        }
+        impl_->v3_books.reset();
+        BindV3Books_();
+        if (adopted_system_switched && impl_->v3_books.has_value()) {
+            impl_->v3_books->system_content = adopted_system_content;
+            impl_->v3_books->settings_version = 2;
+        }
+        impl_->child_terminals = std::make_shared<SubagentTerminalRegistry>();
+        record_selection_ = nullptr;
+        environment_captured_ = false;
+        if (impl_->active != nullptr) {
+            HardenLedgerDirectories(impl_->active->directory, io_errors_);
+        }
+    }
+
+    trajectory::ReplayState projection_state;
+    projection_state.effective_conversation = summary.outcome.effective_conversation;
+    summary.history = ProjectHistoryFromReplay(projection_state);
+    if (!summary.outcome.new_session_id.empty()) {
+        const std::filesystem::path forked_stream =
+            manager.SessionDirOf(summary.outcome.new_session_id) /
+            (summary.outcome.new_session_id + ".jsonl");
+        summary.restored_view = ProjectRestoredHistory(forked_stream);
+    }
+    summary.soul_snapshot = std::move(source_soul);
+    summary.forked_goal_id = std::move(forked_goal_id);
+    return summary;
+}
+
+TrajectoryForkSummary TrajectorySessionLedger::ForkColdSession(
+    Options options, trajectory::SessionManager::ForkRequest request) {
+    TrajectoryForkSummary summary;
+    if (request.source_session_id.empty()) {
+        summary.outcome.error_code = "fork.source_missing";
+        summary.outcome.message = "冷场分叉必须指定 source_session_id";
+        return summary;
+    }
+    if (!trajectory::IsSafeSingleSegment(request.source_session_id)) {
+        summary.outcome.error_code = "fork.invalid_source_id";
+        summary.outcome.message = "非法源会话 ID: " + request.source_session_id;
+        return summary;
+    }
+    request.switch_active = false;
+
+    if (options.workspaces_root.empty()) {
+        const auto root = config::HomeLubancodeDir();
+        if (!root.has_value()) {
+            summary.outcome.error_code = "fork.no_workspaces_root";
+            summary.outcome.message = "无法定位 ~/.lubancode 目录";
+            return summary;
+        }
+        options.workspaces_root = tools::Utf8ToPath(*root) / "workspaces";
+    }
+    if (options.workspace_identity.workspace_key.empty()) {
+        std::filesystem::path start = options.workspace_root;
+        if (start.empty() && !options.launch_cwd.empty()) {
+            start = tools::Utf8ToPath(options.launch_cwd);
+        }
+        std::filesystem::path home_dir;
+        if (const auto state_home = config::StateRootDir(); state_home.has_value()) {
+            home_dir = tools::Utf8ToPath(*state_home);
+        }
+        auto resolved = workspace::ResolveWorkspaceIdentity(start, home_dir);
+        if (resolved.has_value()) {
+            options.workspace_identity = std::move(*resolved);
+        } else if (!start.empty()) {
+            options.workspace_identity = workspace::MakeFallbackIdentity(start);
+        } else {
+            summary.outcome.error_code = "fork.workspace_identity_failed";
+            summary.outcome.message = resolved.error();
+            return summary;
+        }
+    }
+
+    trajectory::SessionManagerOptions manager_options;
+    manager_options.workspaces_root = options.workspaces_root;
+    manager_options.identity = options.workspace_identity;
+    manager_options.workspace_root = options.workspace_identity.checkout_root;
+    manager_options.launch_cwd = options.launch_cwd;
+    manager_options.lubancode_version = options.lubancode_version;
+    manager_options.approval_mode = options.approval_mode;
+    manager_options.main_run_kind = trajectory::RunKind::MainSession;
+    manager_options.recorder.event_schema_version = options.event_schema_version;
+    manager_options.v3_system_content = options.v3_system_content;
+    manager_options.recorder.defer_stream_create = true;
+
+    trajectory::SessionManager manager(std::move(manager_options));
+    const std::filesystem::path source_dir = manager.SessionDirOf(request.source_session_id);
+    std::optional<SessionSoulSnapshot> source_soul;
+    {
+        const auto soul = ReadSessionSoulSnapshot(source_dir);
+        if (!soul.has_value()) {
+            summary.outcome.error_code = "fork.soul_snapshot_corrupt";
+            summary.outcome.message = "源会话的 Soul 快照材料损坏: " + soul.error();
+            return summary;
+        }
+        source_soul = *soul;
+    }
+
+    std::string forked_goal_id;
+    summary.outcome = manager.ForkV3(
+        request,
+        [&options, &source_soul, &forked_goal_id](
+            v3::V3Writer& forked_writer, const std::filesystem::path& forked_dir,
+            const std::filesystem::path& hook_source_dir, const v3::V3Ledger& cut_source_ledger,
+            const std::string& resume_attached_event_id) -> std::expected<void, std::string> {
+            const auto context = v3::ProjectModelContext(cut_source_ledger);
+            if (!context.system_content.empty() &&
+                context.system_content != options.v3_system_content) {
+                nlohmann::json change{{"cause", "fork_adopted_source_system"},
+                                      {"settingsVersion", 2},
+                                      {"systemChanged", true}};
+                const auto switched = forked_writer.SwitchSystem(
+                    context.system_content, std::move(change), v3::MessageOrigin::SessionRuntime,
+                    trajectory::Durability::PowerLoss);
+                if (switched.change_event.status != v3::WriteReceipt::Status::Committed ||
+                    switched.system_message.status != v3::WriteReceipt::Status::Committed ||
+                    switched.apply_event.status != v3::WriteReceipt::Status::Committed) {
+                    return std::unexpected(
+                        "fork.system_adoption_failed: system transition not committed");
+                }
+            }
+            if (source_soul.has_value()) {
+                const auto wrote = WriteSessionSoulSnapshot(forked_dir, *source_soul);
+                if (!wrote.has_value()) {
+                    return std::unexpected("fork.soul_snapshot_write_failed: " + wrote.error());
+                }
+            }
+            const auto goal_proj = goal::ProjectGoalState(cut_source_ledger, hook_source_dir);
+            if (goal_proj.has_goal && goal_proj.gap == goal::GoalProjectionGap::None &&
+                !goal::IsLifecycleTerminal(goal_proj.snapshot.lifecycle)) {
+                goal::GoalService forked_goal_service(&forked_writer, {forked_dir});
+                nlohmann::json cause_ref = resume_attached_event_id.empty()
+                                               ? nlohmann::json{}
+                                               : nlohmann::json(resume_attached_event_id);
+                const auto created =
+                    forked_goal_service.CreateForkedGoal(goal_proj.snapshot, std::move(cause_ref));
+                if (!created.ok) {
+                    return std::unexpected(created.error_code + ": " + created.error_message);
+                }
+                if (forked_goal_service.current() != nullptr) {
+                    forked_goal_id = forked_goal_service.current()->goal_id;
+                }
+            }
+            return {};
+        });
+
+    if (!summary.outcome.error_code.empty()) {
+        return summary;
+    }
+
+    trajectory::ReplayState projection_state;
+    projection_state.effective_conversation = summary.outcome.effective_conversation;
+    summary.history = ProjectHistoryFromReplay(projection_state);
+    if (!summary.outcome.new_session_id.empty()) {
+        const std::filesystem::path forked_stream =
+            manager.SessionDirOf(summary.outcome.new_session_id) /
+            (summary.outcome.new_session_id + ".jsonl");
+        summary.restored_view = ProjectRestoredHistory(forked_stream);
+    }
+    summary.soul_snapshot = std::move(source_soul);
+    summary.forked_goal_id = std::move(forked_goal_id);
     return summary;
 }
 
@@ -1519,6 +1803,42 @@ std::string TrajectorySessionLedger::RecordQueuedUserMessage(const std::vector<s
     const auto admitted = writer->AdmitMessages({committed.id}, trajectory::Durability::ProcessCrash);
     if (admitted.status != v3::WriteReceipt::Status::Committed) {
         const std::string err = "queued_user.admit_failed:" + admitted.error_code;
+        io_errors_->Append(err);
+        return err;
+    }
+    return {};
+}
+
+std::string TrajectorySessionLedger::RecordSyntheticTurnUserMessage(const std::string& text) {
+    if (text.empty()) {
+        return {};
+    }
+    if (impl_ == nullptr || !impl_->v3_books.has_value() || impl_->v3_books->writer == nullptr) {
+        return "synthetic_user.not_v3";
+    }
+    v3::V3Writer* writer = impl_->v3_books->writer;
+    std::string turn_id = OpenMainTurnId().value_or(std::string());
+    if (turn_id.empty()) {
+        turn_id = writer->NewTurnId();
+    }
+    v3::MessageDraft draft;
+    draft.message_id_override = writer->NewMessageId();
+    draft.turn_id = turn_id;
+    draft.purpose = v3::MessagePurpose::Conversation;
+    draft.origin = v3::MessageOrigin::SessionRuntime;
+    draft.display = v3::DisplayMode::Collapsed;
+    draft.message = nlohmann::json{{"role", "user"}, {"content", text}};
+    const auto committed =
+        writer->AppendMessage(std::move(draft), trajectory::Durability::ProcessCrash);
+    if (committed.status != v3::WriteReceipt::Status::Committed) {
+        const std::string err = "synthetic_user.append_failed:" + committed.error_code;
+        io_errors_->Append(err);
+        return err;
+    }
+    const auto admitted =
+        writer->AdmitMessages({committed.id}, trajectory::Durability::ProcessCrash);
+    if (admitted.status != v3::WriteReceipt::Status::Committed) {
+        const std::string err = "synthetic_user.admit_failed:" + admitted.error_code;
         io_errors_->Append(err);
         return err;
     }

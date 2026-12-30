@@ -191,6 +191,18 @@ ParamsCheck CheckThreadStartParams(const nlohmann::json& params) {
     if (params.contains("cwd") && !params["cwd"].is_null() && !params["cwd"].is_string()) {
         return ParamsCheck{false, kErrInvalidParams, std::string(kMethodThreadStart) + ": cwd 必须是字符串"};
     }
+    if (params.contains("collaborationMode") && !params["collaborationMode"].is_null()) {
+        if (!params["collaborationMode"].is_string()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodThreadStart) + ": collaborationMode 必须是字符串"};
+        }
+        const std::string mode = params["collaborationMode"].get<std::string>();
+        if (mode != "default" && mode != "plan" && mode != "persistent") {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodThreadStart) +
+                                   ": collaborationMode 只认 default/plan/persistent"};
+        }
+    }
     return ParamsCheck{};
 }
 
@@ -266,6 +278,18 @@ ParamsCheck CheckTurnStartParams(const nlohmann::json& params, std::string& out_
     check = RequireString(params, "text", kMethodTurnStart, out_text);
     if (!check.ok) {
         return check;
+    }
+    if (params.contains("collaborationMode") && !params["collaborationMode"].is_null()) {
+        if (!params["collaborationMode"].is_string()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodTurnStart) + ": collaborationMode 必须是字符串"};
+        }
+        const std::string mode = params["collaborationMode"].get<std::string>();
+        if (mode != "default" && mode != "plan" && mode != "persistent") {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodTurnStart) +
+                                   ": collaborationMode 只认 default/plan/persistent"};
+        }
     }
     // images 可选:给了就必须是数组,元素须是对象且 mediaType/data 是
     // 字符串(宽松;宽高/filename 不在校验层卡,执行链自管)。
@@ -604,9 +628,10 @@ nlohmann::json MakeInitializeResult(std::string_view lubancode_version, std::str
         std::string(kMethodThreadList),      std::string(kMethodThreadStop),
         std::string(kMethodThreadArchive),   std::string(kMethodThreadUnarchive),
         std::string(kMethodThreadDelete),    std::string(kMethodThreadResume),
-        std::string(kMethodThreadRead),      std::string(kMethodTurnStart),
-        std::string(kMethodTurnInterrupt),   std::string(kMethodWorkflowQuery),
-        std::string(kMethodTraceQuery),
+        std::string(kMethodThreadRead),      std::string(kMethodThreadFork),
+        std::string(kMethodTurnStart),       std::string(kMethodTurnInterrupt),
+        std::string(kMethodTurnBtw),         std::string(kMethodTurnBtwCancel),
+        std::string(kMethodWorkflowQuery),   std::string(kMethodTraceQuery),
         // 应用Worker接入单 P3 落的方法、P4 补登能力面(报告交接面:
         // 外部客户端凭 initialize 能力表核对方法面,漏登会让兼容探针
         // 误判"服务端不认识")。additive,老前端零感知。
@@ -756,8 +781,9 @@ ParamsCheck CheckPlanMutationParams(const nlohmann::json& params, std::string_vi
         if (!check.ok) {
             return check;
         }
-        if (mode != "plan" && mode != "default") {
-            return ParamsCheck{false, kErrInvalidParams, std::string(method) + ": mode 只认 plan/default"};
+        if (mode != "plan" && mode != "default" && mode != "persistent") {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(method) + ": mode 只认 plan/default/persistent"};
         }
         return ParamsCheck{};
     }
@@ -789,6 +815,98 @@ ParamsCheck CheckPlanMutationParams(const nlohmann::json& params, std::string_vi
         }
     }
     return ParamsCheck{};  // reopen 只查 threadId
+}
+
+ParamsCheck CheckThreadForkParams(const nlohmann::json& params, std::string& out_source_thread_id,
+                                  std::string& out_cut_turn_spec, std::string& out_title,
+                                  bool& out_use_worktree) {
+    out_source_thread_id.clear();
+    out_cut_turn_spec.clear();
+    out_title.clear();
+    out_use_worktree = false;
+    const ParamsCheck base = CheckParamsIsObject(params, kMethodThreadFork);
+    if (!base.ok) {
+        return base;
+    }
+    const ParamsCheck source =
+        RequireString(params, "sourceThreadId", kMethodThreadFork, out_source_thread_id);
+    if (!source.ok) {
+        return source;
+    }
+    if (params.contains("cutTurnId") && !params["cutTurnId"].is_null()) {
+        if (!params["cutTurnId"].is_string()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodThreadFork) + ": cutTurnId 必须是字符串"};
+        }
+        out_cut_turn_spec = params["cutTurnId"].get<std::string>();
+    }
+    if (params.contains("title") && !params["title"].is_null()) {
+        if (!params["title"].is_string()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodThreadFork) + ": title 必须是字符串"};
+        }
+        out_title = params["title"].get<std::string>();
+    }
+    if (params.contains("useWorktree") && !params["useWorktree"].is_null()) {
+        if (!params["useWorktree"].is_boolean()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodThreadFork) + ": useWorktree 必须是布尔"};
+        }
+        out_use_worktree = params["useWorktree"].get<bool>();
+    }
+    return ParamsCheck{};
+}
+
+ParamsCheck CheckTurnBtwParams(const nlohmann::json& params, std::string& out_thread_id,
+                               std::string& out_prompt, int& out_timeout_secs) {
+    out_thread_id.clear();
+    out_prompt.clear();
+    out_timeout_secs = 90;
+    const ParamsCheck base = CheckParamsIsObject(params, kMethodTurnBtw);
+    if (!base.ok) {
+        return base;
+    }
+    ParamsCheck check = RequireString(params, "threadId", kMethodTurnBtw, out_thread_id);
+    if (!check.ok) {
+        return check;
+    }
+    check = RequireString(params, "prompt", kMethodTurnBtw, out_prompt);
+    if (!check.ok) {
+        return check;
+    }
+    if (params.contains("timeoutSecs") && !params["timeoutSecs"].is_null()) {
+        if (!params["timeoutSecs"].is_number_integer() ||
+            params["timeoutSecs"].get<std::int64_t>() < 1 ||
+            params["timeoutSecs"].get<std::int64_t>() > 600) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodTurnBtw) + ": timeoutSecs 必须是 1..600 的整数"};
+        }
+        out_timeout_secs = static_cast<int>(params["timeoutSecs"].get<std::int64_t>());
+    }
+    return ParamsCheck{};
+}
+
+ParamsCheck CheckTurnBtwCancelParams(const nlohmann::json& params, std::string& out_thread_id,
+                                     std::string& out_btw_id) {
+    out_thread_id.clear();
+    out_btw_id.clear();
+    const ParamsCheck base = CheckParamsIsObject(params, kMethodTurnBtwCancel);
+    if (!base.ok) {
+        return base;
+    }
+    const ParamsCheck check =
+        RequireString(params, "threadId", kMethodTurnBtwCancel, out_thread_id);
+    if (!check.ok) {
+        return check;
+    }
+    if (params.contains("btwId") && !params["btwId"].is_null()) {
+        if (!params["btwId"].is_string()) {
+            return ParamsCheck{false, kErrInvalidParams,
+                               std::string(kMethodTurnBtwCancel) + ": btwId 必须是字符串"};
+        }
+        out_btw_id = params["btwId"].get<std::string>();
+    }
+    return ParamsCheck{};
 }
 
 // ---------------------------------------------------------------------------

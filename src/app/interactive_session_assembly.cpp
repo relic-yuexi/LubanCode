@@ -884,7 +884,10 @@ TerminalSessionController::TerminalSessionController(const InteractiveSessionOpt
     memory_extract_wake_token_ = idle_wakes_.AddSource("memory_extract", [this]() {
         return HasFinishedTurnMemory();
     });
+    btw_wake_token_ = idle_wakes_.AddSource("btw", [this]() { return btw_runner_.Ready(); });
     lubancode::cli::SetIdleWakeHook([this]() { return idle_wakes_.AnyReady(); });
+    lubancode::cli::SetBusyImmediateSlashHook(
+        [this](const std::string& line) { return DispatchBusyImmediateSlash(line); });
 
     // 底栏状态行的后台任务段数据源(background 管理面单):BuildStatusLine
     // 每次组行现折一次(空闲 100ms 拍与流式 footer 每帧),"后台 N 运行 /
@@ -1359,6 +1362,7 @@ TerminalSessionController::~TerminalSessionController() {
     lubancode::cli::SetLayoutInvalidationHook(nullptr);
     lubancode::cli::SetViewSwitchInvalidateHook(nullptr);
     lubancode::cli::SetIdleWakeHook(nullptr);
+    lubancode::cli::SetBusyImmediateSlashHook(nullptr);
     lubancode::cli::SetBackgroundNoticeHook(nullptr);
     lubancode::cli::SetBackgroundStatusProvider(nullptr);
     lubancode::cli::SetSessionSkillCount(0);
@@ -1372,6 +1376,8 @@ TerminalSessionController::~TerminalSessionController() {
     background_wake_token_.reset();
     title_wake_token_.reset();
     memory_extract_wake_token_.reset();
+    btw_wake_token_.reset();
+    (void)btw_runner_.RequestCancel();
     loop_wiring_.Shutdown();
 }
 
@@ -2022,6 +2028,15 @@ void TerminalSessionController::AssembleDispatchContext() {
     materials.session_lifecycle.handle_plan_command = [this](const std::string& args) {
         return plan_wiring_.HandleCommand(args);
     };
+    materials.session_lifecycle.handle_persistent_command = [this](const std::string& args) {
+        return plan_wiring_.HandlePersistentCommand(args);
+    };
+    materials.session_lifecycle.handle_btw_command = [this](const std::string& args) {
+        return HandleBtwCommand(args, /*from_busy_listener=*/false);
+    };
+    materials.session_lifecycle.handle_fork_command = [this](const std::string& args) {
+        return HandleForkCommand(args, /*from_busy_listener=*/false);
+    };
     materials.session_lifecycle.switch_collaboration_mode =
         [this](lubancode::runtime::CollaborationMode mode, const std::string& reason) {
             plan_wiring_.SwitchMode(mode, reason);
@@ -2190,6 +2205,8 @@ SessionCommandState TerminalSessionController::MakeSessionCommandState() {
             // 轨迹 v3 §4.67 G1:/clear 开的新场不带旧 goal——v3 服务的内存
             // 接管态清空(v1 coordinator 照旧,行为不变)。
             goal_wiring_.HandleSessionCleared();
+            btw_session_generation_.fetch_add(1, std::memory_order_acq_rel);
+            (void)btw_runner_.RequestCancel();
         },
         [this](const std::string& title) {
             peer_wiring_.SetName(title);
@@ -2205,6 +2222,8 @@ SessionCommandState TerminalSessionController::MakeSessionCommandState() {
         current_model,
         // /resume 成功:恢复的历史开新账(SessionStart source=resume)。
         [this]() {
+            btw_session_generation_.fetch_add(1, std::memory_order_acq_rel);
+            (void)btw_runner_.RequestCancel();
             EmitSessionHook(lubancode::hooks::HookEvent::SessionStart, nlohmann::json{{"source", "resume"}},
                             "resume");
             // 持久目标单:goal 事件账随档恢复(默认 paused-on-resume)。

@@ -3431,9 +3431,9 @@ CommandFlow HandleSlashClear(const SessionLifecycleContext& ctx,
     if (lubancode::cli::ComposerStashHasContent()) {
         TermOut() << theme.stats << tr("stash.still_there") << theme.reset << "\n";
     }
-    // Plan 模式单:/clear 起新 thread,回默认配置(单子"切换规矩")。计划
+    // Plan / Persistent 模式单:/clear 起新 thread,回默认配置。计划
     // 成品与审阅悬稿一并翻篇,不继承。
-    if (ctx.session_runtime->collaboration_mode() == lubancode::runtime::CollaborationMode::Plan) {
+    if (ctx.session_runtime->collaboration_mode() != lubancode::runtime::CollaborationMode::Default) {
         ctx.switch_collaboration_mode(lubancode::runtime::CollaborationMode::Default, "clear");
     }
     ctx.reset_plan_review();

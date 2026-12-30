@@ -53,10 +53,12 @@ UsageSample MakeSample() {
 }  // namespace
 
 TEST_CASE("purpose 枚举齐全且严格") {
-    CHECK(AllPurposes().size() == 13);
+    CHECK(AllPurposes().size() == 14);
     CHECK(PurposeFromName("action_summary") == RequestPurpose::ActionSummary);
+    CHECK(PurposeFromName("side_question") == RequestPurpose::SideQuestion);
     CHECK(PurposeName(RequestPurpose::MainTurn) == std::string("main_turn"));
     CHECK(PurposeName(RequestPurpose::InsightsModelReview) == std::string("insights_model_review"));
+    CHECK(PurposeName(RequestPurpose::SideQuestion) == std::string("side_question"));
     CHECK(PurposeName(RequestPurpose::OtherHostRequest) == std::string("other_host_request"));
     for (const auto purpose : AllPurposes()) {
         const auto back = PurposeFromName(PurposeName(purpose));
