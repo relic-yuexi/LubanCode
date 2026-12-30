@@ -2156,7 +2156,7 @@ nlohmann::json AssistantCompanionFace::HandleVoiceSpeak(const nlohmann::json& pa
         {"speed", speed},
         {"response_format", fmt},
     };
-    auto res = options_.tts_speak(url, cfg.api_key, body);
+    auto res = options_.tts_speak(url, cfg.auth_token, body);
     if (!res.has_value()) {
         err_code = app_server::kErrInternalError;
         err_msg = res.error();
@@ -2211,7 +2211,7 @@ nlohmann::json AssistantCompanionFace::HandleVoiceTranscribe(const nlohmann::jso
     const std::string mime_type = TrimCopy(ReadStringField(params, "mimeType", "audio/webm"));
     const std::string model = TrimCopy(ReadStringField(params, "model", av.asr_model));
     const std::string language = TrimCopy(ReadStringField(params, "language", "zh"));
-    auto res = options_.asr_transcribe(url, cfg.api_key, *decoded, mime_type,
+    auto res = options_.asr_transcribe(url, cfg.auth_token, *decoded, mime_type,
                                        model.empty() ? "whisper-1" : model, language);
     if (!res.has_value()) {
         err_code = app_server::kErrInternalError;
