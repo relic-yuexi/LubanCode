@@ -28,6 +28,7 @@ import {
   type RecognizerHandle,
   type SpeakHandle,
 } from './lib/voice';
+import { detectBrowserPlatform, hasAnyUpdate } from './lib/updates';
 import { isTauriRuntime } from './transport/tauriTransport';
 import type { SwitcherItem } from './lib/switcher';
 import { createStudioTransport, type StudioTransport } from './transport';
@@ -36,6 +37,7 @@ import type {
   AppMode,
   ApprovalModeValue,
   ChannelAccount,
+  CliUpdateApplyResult,
   CompanionCardSearchHit,
   CompanionDiarySummary,
   CompanionDrawerTab,
@@ -71,9 +73,11 @@ import type {
   RemoteSessionBinding,
   SplitMode,
   StreamItem,
+  StudioAppInfo,
   TaskSummary,
   ThemeMode,
   ThreadSummary,
+  UpdateCheckReport,
   WorkspaceInspectResult,
   WorkspaceListedFile,
   WorkspaceSummary,
@@ -84,6 +88,7 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { QuickSwitcher } from './components/QuickSwitcher';
 import { AddProjectModal, ConnectionModal } from './components/Modals';
 import { CompanionView } from './components/CompanionView';
+import { UpdateModal } from './components/UpdateModal';
 
 const PREFS_KEY = 'lubancode.studio.prefs.v2';
 const LEGACY_PREFS_KEY = 'lubancode.studio.prefs.v1';
@@ -211,6 +216,18 @@ export function App() {
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [mouthLevel, setMouthLevel] = useState<number>(0);
   const [voiceListening, setVoiceListening] = useState<boolean>(false);
+  const [appInfo, setAppInfo] = useState<StudioAppInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState<boolean>(false);
+  const [updateReport, setUpdateReport] = useState<UpdateCheckReport | null>(null);
+  const [updateChecking, setUpdateChecking] = useState<boolean>(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [includePrerelease, setIncludePrerelease] = useState<boolean>(true);
+  const [cliUpdating, setCliUpdating] = useState<boolean>(false);
+  const [cliUpdateResult, setCliUpdateResult] = useState<CliUpdateApplyResult | null>(null);
+  const autoCheckedUpdatesRef = useRef<boolean>(false);
+  const studioVersion =
+    appInfo?.version || (typeof __STUDIO_VERSION__ === 'string' ? __STUDIO_VERSION__ : '0.1.4');
+  const studioPlatform = appInfo?.platform || detectBrowserPlatform();
 
   const appModeRef = useRef(appMode);
   appModeRef.current = appMode;
@@ -1148,6 +1165,153 @@ export function App() {
     },
     [showToast, transport],
   );
+
+  const handleRenameWorkspace = useCallback(
+    async (ws: WorkspaceSummary, displayName: string) => {
+      try {
+        const res = await transport.rpc<{ workspace?: WorkspaceSummary }>('workspace/rename', {
+          workspaceKey: ws.workspaceKey,
+          rootPath: ws.rootPath,
+          displayName,
+        });
+        if (res.workspace) {
+          dispatch({ type: 'UPSERT_WORKSPACE', workspace: res.workspace });
+        }
+        const trimmed = displayName.trim();
+        showToast(trimmed ? `已重命名为「${trimmed}」（仅改显示名）` : '已恢复目录默认名称');
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`重命名失败: ${msg}`);
+        throw err;
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleOpenExternalUrl = useCallback(
+    (url: string) => {
+      if (transport.openExternalUrl) {
+        void transport.openExternalUrl(url).catch((err) => {
+          showToast(`打开链接失败: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        return;
+      }
+      if (url.startsWith('https://github.com/relic-yuexi/LubanCode/')) {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else {
+        showToast('已拦截非官方发布链接');
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleCheckUpdates = useCallback(
+    async (silent = false, overridePrerelease?: boolean) => {
+      if (!state.daemonStatus.connected) return;
+      const pre = overridePrerelease ?? includePrerelease;
+      setUpdateChecking(true);
+      setUpdateError(null);
+      try {
+        const report = await transport.rpc<UpdateCheckReport>('update/check', {
+          studioVersion,
+          platform: studioPlatform,
+          includePrerelease: pre,
+        });
+        setUpdateReport(report);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setUpdateError(msg);
+        if (!silent) {
+          showToast(`检查更新失败: ${msg}`);
+        }
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [
+      includePrerelease,
+      showToast,
+      state.daemonStatus.connected,
+      studioPlatform,
+      studioVersion,
+      transport,
+    ],
+  );
+
+  const handleApplyCliUpdate = useCallback(
+    async (dryRun: boolean) => {
+      setCliUpdating(true);
+      setCliUpdateResult(null);
+      try {
+        let res = await transport.rpc<CliUpdateApplyResult>('update/cli/apply', {
+          prerelease: includePrerelease,
+          dryRun,
+        });
+        if (res.canSelfUpdate === false && transport.runSystemCliUpdate) {
+          res = await transport.runSystemCliUpdate({
+            binaryPath: binaryPathRef.current || undefined,
+            prerelease: includePrerelease,
+            dryRun,
+          });
+        }
+        setCliUpdateResult(res);
+        showToast(res.message);
+        if (res.ok && !dryRun) {
+          void handleCheckUpdates(true);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setCliUpdateResult({
+          ok: false,
+          exitCode: -1,
+          output: '',
+          message: `CLI 更新请求失败: ${msg}`,
+        });
+        showToast(`CLI 更新失败: ${msg}`);
+      } finally {
+        setCliUpdating(false);
+      }
+    },
+    [handleCheckUpdates, includePrerelease, showToast, transport],
+  );
+
+  const handleRestartLocalDaemon = useCallback(async () => {
+    await runConnect({
+      profile: state.daemonStatus.profile,
+      binaryPathOverride: binaryPathRef.current || undefined,
+    });
+    showToast('已尝试重连本地服务');
+    void handleCheckUpdates(true);
+  }, [handleCheckUpdates, runConnect, showToast, state.daemonStatus.profile]);
+
+  const openUpdateModal = useCallback(() => {
+    setUpdateModalOpen(true);
+    if (!updateReport && state.daemonStatus.connected && !updateChecking) {
+      void handleCheckUpdates(false);
+    }
+  }, [handleCheckUpdates, state.daemonStatus.connected, updateChecking, updateReport]);
+
+  useEffect(() => {
+    let active = true;
+    transport
+      .getAppInfo?.()
+      .then((info) => {
+        if (active) setAppInfo(info);
+      })
+      .catch(() => {
+        // ignore in web runtime
+      });
+    return () => {
+      active = false;
+    };
+  }, [transport]);
+
+  useEffect(() => {
+    if (state.daemonStatus.connected && !autoCheckedUpdatesRef.current) {
+      autoCheckedUpdatesRef.current = true;
+      void handleCheckUpdates(true);
+    }
+  }, [handleCheckUpdates, state.daemonStatus.connected]);
 
   const handleSelectNode = useCallback(
     (node: NodeSummary) => {
@@ -2431,6 +2595,8 @@ export function App() {
               ? (kind) => transport.pickAvatarAsset!(kind)
               : undefined
           }
+          hasUpdateAvailable={hasAnyUpdate(updateReport)}
+          onOpenUpdateModal={openUpdateModal}
         />
 
         <QuickSwitcher
@@ -2474,6 +2640,29 @@ export function App() {
           }}
         />
 
+        <UpdateModal
+          open={updateModalOpen}
+          studioVersion={studioVersion}
+          platform={studioPlatform}
+          report={updateReport}
+          checking={updateChecking}
+          error={updateError}
+          includePrerelease={includePrerelease}
+          cliUpdating={cliUpdating}
+          cliResult={cliUpdateResult}
+          connected={state.daemonStatus.connected}
+          isTauri={isTauri}
+          onClose={() => setUpdateModalOpen(false)}
+          onTogglePrerelease={(next) => {
+            setIncludePrerelease(next);
+            void handleCheckUpdates(false, next);
+          }}
+          onCheck={() => handleCheckUpdates(false)}
+          onApplyCliUpdate={handleApplyCliUpdate}
+          onRestartDaemon={handleRestartLocalDaemon}
+          onOpenUrl={handleOpenExternalUrl}
+        />
+
         {toast && <div className="toast" role="status">{toast}</div>}
       </>
     );
@@ -2490,6 +2679,7 @@ export function App() {
           connecting={connecting}
           transportKind={transport.kind}
           companionUnread={companionUnread}
+          hasUpdateAvailable={hasAnyUpdate(updateReport)}
           inbox={inbox}
           groups={groups}
           ungroupedThreads={ungrouped}
@@ -2509,6 +2699,7 @@ export function App() {
           onOpenSwitcher={() => setSwitcherOpen(true)}
           onOpenConnectionModal={() => setConnModalOpen(true)}
           onOpenSettings={() => dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'settings' })}
+          onOpenUpdateModal={openUpdateModal}
           onNewChat={handleNewChat}
           onAddProject={() => void handleAddProjectTrigger()}
           onToggleWorkspaceGroup={(workspaceKey) =>
@@ -2520,6 +2711,7 @@ export function App() {
             dispatch({ type: 'SET_INSPECTOR_TAB', tab: 'changes' });
             void syncWorkspaceInspect(ws.workspaceKey);
           }}
+          onRenameWorkspace={(ws, name) => handleRenameWorkspace(ws, name)}
           onRemoveWorkspace={(ws) => void handleRemoveWorkspace(ws)}
           onSelectThread={handleSelectThread}
           onSelectNode={handleSelectNode}
@@ -2721,6 +2913,10 @@ export function App() {
             }
           }}
           onOpenConnectionModal={() => setConnModalOpen(true)}
+          studioVersion={studioVersion}
+          cliVersion={updateReport?.cli.currentVersion}
+          hasUpdateAvailable={hasAnyUpdate(updateReport)}
+          onOpenUpdateModal={openUpdateModal}
         />
       )}
 
@@ -2769,6 +2965,29 @@ export function App() {
         onDisconnect={async () => {
           await transport.disconnect();
         }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        studioVersion={studioVersion}
+        platform={studioPlatform}
+        report={updateReport}
+        checking={updateChecking}
+        error={updateError}
+        includePrerelease={includePrerelease}
+        cliUpdating={cliUpdating}
+        cliResult={cliUpdateResult}
+        connected={state.daemonStatus.connected}
+        isTauri={isTauri}
+        onClose={() => setUpdateModalOpen(false)}
+        onTogglePrerelease={(next) => {
+          setIncludePrerelease(next);
+          void handleCheckUpdates(false, next);
+        }}
+        onCheck={() => handleCheckUpdates(false)}
+        onApplyCliUpdate={handleApplyCliUpdate}
+        onRestartDaemon={handleRestartLocalDaemon}
+        onOpenUrl={handleOpenExternalUrl}
       />
 
       {toast && <div className="toast" role="status">{toast}</div>}

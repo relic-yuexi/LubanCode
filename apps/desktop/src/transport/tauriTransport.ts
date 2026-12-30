@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  CliUpdateApplyResult,
   CompanionLoadedAvatarAsset,
   DaemonStatus,
   ExternalTarget,
+  StudioAppInfo,
   TransportEventPayload,
 } from '../types';
 import type { RemoteConnectOptions, StudioTransport, TransportEventListener } from './types';
@@ -184,5 +186,25 @@ export class TauriIpcTransport implements StudioTransport {
 
   async readLocalAvatarAsset(path: string): Promise<CompanionLoadedAvatarAsset> {
     return invoke<CompanionLoadedAvatarAsset>('read_local_avatar_asset', { path });
+  }
+
+  async getAppInfo(): Promise<StudioAppInfo> {
+    return invoke<StudioAppInfo>('get_app_info');
+  }
+
+  async openExternalUrl(url: string): Promise<void> {
+    await invoke('open_external_url', { url });
+  }
+
+  async runSystemCliUpdate(opts: {
+    binaryPath?: string;
+    prerelease?: boolean;
+    dryRun?: boolean;
+  }): Promise<CliUpdateApplyResult> {
+    return invoke<CliUpdateApplyResult>('run_system_cli_update', {
+      customBinary: opts.binaryPath ?? null,
+      prerelease: Boolean(opts.prerelease),
+      dryRun: Boolean(opts.dryRun),
+    });
   }
 }

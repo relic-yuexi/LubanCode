@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowDownToLine,
   Ban,
   Check,
   Clock,
@@ -52,6 +53,9 @@ interface InspectorPanelProps {
   channelsError?: string;
   serviceStatus: GatewayServiceStatus | null;
   isTauri: boolean;
+  studioVersion?: string;
+  cliVersion?: string;
+  hasUpdateAvailable?: boolean;
   showContextRing: boolean;
   onToggleShowContextRing: (show: boolean) => void;
   onSwitchProvider?: (providerName: string, model?: string) => Promise<void>;
@@ -91,6 +95,7 @@ interface InspectorPanelProps {
     error?: string;
   }>;
   onOpenConnectionModal: () => void;
+  onOpenUpdateModal?: () => void;
 }
 
 export function InspectorPanel(props: InspectorPanelProps) {
@@ -746,6 +751,34 @@ export function InspectorPanel(props: InspectorPanelProps) {
               )}
               {props.channelsHint && <p className="insp-desc">{props.channelsHint}</p>}
             </div>
+
+            {/* Version & Updates */}
+            {props.onOpenUpdateModal && (
+              <div className="insp-card">
+                <div className="insp-card-head">
+                  <span className="insp-card-title">
+                    <ArrowDownToLine size={13} />
+                    <span>版本与更新</span>
+                  </span>
+                  {props.hasUpdateAvailable && (
+                    <span className="badge badge-ok">有新版本</span>
+                  )}
+                </div>
+                <p className="insp-desc mono">
+                  Studio: {props.studioVersion || '—'} · CLI: {props.cliVersion || '—'}
+                </p>
+                <div className="settings-btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-secondary"
+                    onClick={props.onOpenUpdateModal}
+                  >
+                    <ArrowDownToLine size={12} />
+                    <span>检查更新 / 更新说明</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

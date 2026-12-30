@@ -1,14 +1,19 @@
+import { useState } from 'react';
 import {
+  ArrowDownToLine,
+  Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Cpu,
+  Eye,
   FolderPlus,
   Heart,
   Inbox,
   Loader2,
   Moon,
   PanelLeftClose,
+  Pencil,
   Pin,
   Plus,
   Search,
@@ -17,7 +22,7 @@ import {
   SquarePen,
   Sun,
   Trash2,
-  Eye,
+  X,
 } from 'lucide-react';
 import type {
   DaemonStatus,
@@ -49,6 +54,7 @@ interface SidebarProps {
   connecting?: boolean;
   transportKind: 'tauri' | 'web';
   companionUnread?: boolean;
+  hasUpdateAvailable?: boolean;
   inbox: UnifiedApprovalItem[];
   groups: WorkspaceGroup[];
   ungroupedThreads: WorkspaceGroup['threads'];
@@ -64,11 +70,13 @@ interface SidebarProps {
   onOpenSwitcher: () => void;
   onOpenConnectionModal: () => void;
   onOpenSettings: () => void;
+  onOpenUpdateModal: () => void;
   onNewChat: () => void;
   onAddProject: () => void;
   onToggleWorkspaceGroup: (workspaceKey: string) => void;
   onNewThreadInWorkspace: (ws: WorkspaceSummary) => void;
   onInspectWorkspace: (ws: WorkspaceSummary) => void;
+  onRenameWorkspace: (ws: WorkspaceSummary, displayName: string) => Promise<void>;
   onRemoveWorkspace: (ws: WorkspaceSummary) => void;
   onSelectThread: (threadId: string, workspaceKey?: string) => void;
   onSelectNode: (node: NodeSummary) => void;
@@ -91,6 +99,7 @@ export function Sidebar(props: SidebarProps) {
     daemonStatus,
     connecting,
     transportKind,
+    hasUpdateAvailable,
     inbox,
     groups,
     ungroupedThreads,
@@ -101,6 +110,32 @@ export function Sidebar(props: SidebarProps) {
     focusedRemoteKey,
     selectedWorkspaceKey,
   } = props;
+
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameBusy, setRenameBusy] = useState(false);
+
+  const beginRename = (ws: WorkspaceSummary) => {
+    setRenamingKey(ws.workspaceKey);
+    setRenameDraft(ws.displayName || '');
+  };
+
+  const cancelRename = () => {
+    setRenamingKey(null);
+    setRenameDraft('');
+  };
+
+  const commitRename = async (ws: WorkspaceSummary) => {
+    if (renameBusy) return;
+    setRenameBusy(true);
+    try {
+      await props.onRenameWorkspace(ws, renameDraft.trim());
+      setRenamingKey(null);
+      setRenameDraft('');
+    } finally {
+      setRenameBusy(false);
+    }
+  };
 
   const connLabel = connecting
     ? '正在连接…'
@@ -294,59 +329,123 @@ export function Sidebar(props: SidebarProps) {
                     className={`ws-group ${isSelected ? 'ws-selected' : ''}`}
                   >
                     <div className="ws-row">
-                      <button
-                        type="button"
-                        className="ws-toggle"
-                        onClick={() => props.onToggleWorkspaceGroup(ws.workspaceKey)}
-                        title={ws.rootPath}
-                      >
-                        {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
-                        <span className="ws-name">{ws.displayName || ws.rootPath}</span>
-                        {ws.pinned && <Pin size={10} className="ws-pin text-muted" />}
-                      </button>
+                      {renamingKey === ws.workspaceKey ? (
+                        <form
+                          className="ws-rename-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void commitRename(ws);
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="ws-rename-input"
+                            value={renameDraft}
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                cancelRename();
+                              }
+                            }}
+                            placeholder="留空恢复目录名"
+                            aria-label="项目显示名称"
+                            autoFocus
+                            disabled={renameBusy}
+                          />
+                          <button
+                            type="submit"
+                            className="icon-btn-xs"
+                            title="保存显示名称"
+                            aria-label="保存显示名称"
+                            disabled={renameBusy}
+                          >
+                            <Check size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn-xs"
+                            title="取消"
+                            aria-label="取消"
+                            onClick={cancelRename}
+                            disabled={renameBusy}
+                          >
+                            <X size={12} />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="ws-toggle"
+                            onClick={() => props.onToggleWorkspaceGroup(ws.workspaceKey)}
+                            onDoubleClick={(e) => {
+                              e.stopPropagation();
+                              beginRename(ws);
+                            }}
+                            title={`${ws.rootPath}\n（双击可重命名显示名）`}
+                          >
+                            {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                            <span className="ws-name">{ws.displayName || ws.rootPath}</span>
+                            {ws.pinned && <Pin size={10} className="ws-pin text-muted" />}
+                          </button>
 
-                      <div className="ws-indicators">
-                        {pendingCount > 0 && (
-                          <span className="dot-amber" title={`${pendingCount} 项待审批`} />
-                        )}
-                        {runningCount > 0 && <Loader2 size={11} className="spin text-muted" />}
-                      </div>
+                          <div className="ws-indicators">
+                            {pendingCount > 0 && (
+                              <span className="dot-amber" title={`${pendingCount} 项待审批`} />
+                            )}
+                            {runningCount > 0 && <Loader2 size={11} className="spin text-muted" />}
+                          </div>
 
-                      <div className="ws-hover-actions">
-                        <button
-                          type="button"
-                          className="icon-btn-xs"
-                          title="在此项目新建对话"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            props.onNewThreadInWorkspace(ws);
-                          }}
-                        >
-                          <Plus size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn-xs"
-                          title="查看变更"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            props.onInspectWorkspace(ws);
-                          }}
-                        >
-                          <Eye size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn-xs"
-                          title="移除项目"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            props.onRemoveWorkspace(ws);
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
+                          <div className="ws-hover-actions">
+                            <button
+                              type="button"
+                              className="icon-btn-xs"
+                              title="重命名项目（仅改显示名，不动磁盘目录）"
+                              aria-label="重命名项目"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                beginRename(ws);
+                              }}
+                            >
+                              <Pencil size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn-xs"
+                              title="在此项目新建对话"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onNewThreadInWorkspace(ws);
+                              }}
+                            >
+                              <Plus size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn-xs"
+                              title="查看变更"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onInspectWorkspace(ws);
+                              }}
+                            >
+                              <Eye size={12} />
+                            </button>
+                            <button
+                              type="button"
+                              className="icon-btn-xs"
+                              title="移除项目"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onRemoveWorkspace(ws);
+                              }}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     {!collapsed && (
@@ -517,6 +616,16 @@ export function Sidebar(props: SidebarProps) {
         </button>
 
         <div className="sidebar-footer-actions">
+          <button
+            type="button"
+            className="icon-btn update-trigger-btn"
+            onClick={props.onOpenUpdateModal}
+            title={hasUpdateAvailable ? '发现 Studio 或 CLI 新版本，点击查看' : '检查 Studio 与 CLI 更新'}
+            aria-label="检查更新"
+          >
+            <ArrowDownToLine size={15} />
+            {hasUpdateAvailable && <span className="update-dot" aria-hidden="true" />}
+          </button>
           <button
             type="button"
             className="icon-btn"

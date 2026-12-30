@@ -214,9 +214,62 @@ TEST_CASE("AssistantWorkspaceFace: add, list, git inspect, remove, and validatio
             CHECK_FALSE(entry["pinned"].get<bool>());
         }
     }
+
+    // Rename changes only displayName; rootPath and disk directory stay untouched.
+    const nlohmann::json renamed = face.HandleWorkspaceRename(
+        nlohmann::json{{"workspaceKey", plain_key}, {"displayName", "  我的演示项目  "}},
+        err_code, err_msg);
+    REQUIRE(err_code == 0);
+    CHECK(renamed["workspace"]["displayName"] == "我的演示项目");
+    CHECK(fs::exists(plain_dir));
+    CHECK(renamed["workspace"]["rootPath"].get<std::string>().find("repo_plain") !=
+          std::string::npos);
+
+    const nlohmann::json listed_renamed =
+        face.HandleWorkspaceList(nlohmann::json::object(), err_code, err_msg);
+    REQUIRE(err_code == 0);
+    bool found_renamed = false;
+    for (const auto& entry : listed_renamed["workspaces"]) {
+        if (entry["workspaceKey"] == plain_key) {
+            found_renamed = true;
+            CHECK(entry["displayName"] == "我的演示项目");
+        }
+    }
+    CHECK(found_renamed);
+
+    // Empty displayName resets to folder basename.
+    const nlohmann::json reset = face.HandleWorkspaceRename(
+        nlohmann::json{{"workspaceKey", plain_key}, {"displayName", "   "}},
+        err_code, err_msg);
+    REQUIRE(err_code == 0);
+    CHECK(reset["workspace"]["displayName"] == "repo_plain");
+
+    // Validation rejects overly long names or unknown keys.
+    CHECK(face.HandleWorkspaceRename(
+                  nlohmann::json{{"workspaceKey", plain_key},
+                                 {"displayName", std::string(121, 'a')}},
+                  err_code, err_msg)
+              .is_null());
+    CHECK(err_code != 0);
+    CHECK(face.HandleWorkspaceRename(
+                  nlohmann::json{{"workspaceKey", "no-such-workspace-key"},
+                                 {"displayName", "Valid"}},
+                  err_code, err_msg)
+              .is_null());
+    CHECK(err_code != 0);
+
     {
         std::lock_guard<std::mutex> lock(events_mutex);
-        CHECK(events.size() >= 3);
+        CHECK(events.size() >= 5);
+        bool saw_rename_event = false;
+        for (const auto& [name, payload] : events) {
+            if (name == "workspace/updated" &&
+                payload.contains("action") && payload["action"] == "rename" &&
+                payload.contains("workspace") && payload["workspace"].is_object()) {
+                saw_rename_event = true;
+            }
+        }
+        CHECK(saw_rename_event);
     }
 }
 

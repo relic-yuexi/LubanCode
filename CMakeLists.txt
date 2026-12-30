@@ -1659,6 +1659,7 @@ add_library(lubancode_app STATIC
   src/app/assistant_workspaces.cpp
   src/app/assistant_proactive.cpp
   src/app/assistant_companion.cpp
+  src/app/assistant_updates.cpp
   src/app/commands/prompt_commands.cpp
   src/app/commands/session_commands.cpp
   src/app/commands/settings_commands.cpp
