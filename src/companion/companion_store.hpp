@@ -101,6 +101,7 @@ struct CompanionPersona {
     AvatarPlaceholderConfig avatar;
     BigFiveTraits traits;
     bool memory_tools_enabled = false;
+    bool onboarding_completed = false;
     std::int64_t created_at_ms = 0;
     std::int64_t updated_at_ms = 0;
 

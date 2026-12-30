@@ -11,6 +11,32 @@ use crate::daemon::{DaemonManager, DaemonStatus};
 #[cfg(desktop)]
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(desktop)]
+static DIALOG_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(desktop)]
+struct DialogGuard;
+
+#[cfg(desktop)]
+impl DialogGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if DIALOG_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("文件选择窗口已打开，请先完成或取消当前选择".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+#[cfg(desktop)]
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        DIALOG_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalLaunch {
     pub program: String,
@@ -173,6 +199,7 @@ pub async fn pick_project_folder(app: AppHandle) -> Result<Option<String>, Strin
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
+        let _guard = DialogGuard::try_acquire()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.dialog().file().pick_folder(move |folder| {
             let selected = folder
@@ -195,6 +222,7 @@ pub async fn pick_lubancode_binary(app: AppHandle) -> Result<Option<String>, Str
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
+        let _guard = DialogGuard::try_acquire()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.dialog()
             .file()
@@ -220,6 +248,7 @@ pub async fn pick_study_file(app: AppHandle) -> Result<Option<String>, String> {
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
+        let _guard = DialogGuard::try_acquire()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.dialog()
             .file()
@@ -290,7 +319,7 @@ pub fn open_in_external(target: String, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn open_secondary_window(
+pub async fn open_secondary_window(
     app: AppHandle,
     workspace_key: Option<String>,
     thread_id: Option<String>,
@@ -549,7 +578,7 @@ pub fn load_local_avatar_asset(path: &Path) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn open_companion_pet_window(
+pub async fn open_companion_pet_window(
     app: AppHandle,
     always_on_top: Option<bool>,
 ) -> Result<bool, String> {
@@ -590,7 +619,7 @@ pub fn open_companion_pet_window(
 }
 
 #[tauri::command]
-pub fn close_companion_pet_window(app: AppHandle) -> Result<bool, String> {
+pub async fn close_companion_pet_window(app: AppHandle) -> Result<bool, String> {
     #[cfg(desktop)]
     {
         use tauri::Manager;
@@ -608,7 +637,7 @@ pub fn close_companion_pet_window(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn set_companion_pet_options(
+pub async fn set_companion_pet_options(
     app: AppHandle,
     always_on_top: Option<bool>,
     compact: Option<bool>,
@@ -642,7 +671,7 @@ pub fn set_companion_pet_options(
 }
 
 #[tauri::command]
-pub fn focus_main_companion_window(app: AppHandle) -> Result<(), String> {
+pub async fn focus_main_companion_window(app: AppHandle) -> Result<(), String> {
     #[cfg(desktop)]
     {
         use tauri::{Emitter, Manager};
@@ -651,7 +680,7 @@ pub fn focus_main_companion_window(app: AppHandle) -> Result<(), String> {
             let _ = window.unminimize();
             let _ = window.set_focus();
         } else {
-            let _ = open_secondary_window(app.clone(), None, None, None);
+            let _ = open_secondary_window(app.clone(), None, None, None).await;
         }
         let _ = app.emit("luban://companion-focus", serde_json::json!({ "mode": "companion" }));
         Ok(())
@@ -668,6 +697,7 @@ pub async fn pick_avatar_asset(app: AppHandle, kind: String) -> Result<Option<St
     #[cfg(desktop)]
     {
         use tauri_plugin_dialog::DialogExt;
+        let _guard = DialogGuard::try_acquire()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         if kind == "custom_2d_dir" {
             app.dialog()
@@ -713,11 +743,14 @@ pub async fn pick_avatar_asset(app: AppHandle, kind: String) -> Result<Option<St
 }
 
 #[tauri::command]
-pub fn read_local_avatar_asset(path: String) -> Result<Value, String> {
-    if path.trim().is_empty() || path.contains('\0') {
+pub async fn read_local_avatar_asset(path: String) -> Result<Value, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("avatar path must not be empty".to_string());
     }
-    load_local_avatar_asset(Path::new(path.trim()))
+    tokio::task::spawn_blocking(move || load_local_avatar_asset(Path::new(&trimmed)))
+        .await
+        .map_err(|err| format!("avatar loader task failed: {err}"))?
 }
 
 fn current_platform_slug() -> &'static str {
@@ -1091,5 +1124,15 @@ mod tests {
         let info = get_app_info();
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert!(!info["platform"].as_str().unwrap().is_empty());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn dialog_guard_prevents_reentrant_acquire_and_releases_on_drop() {
+        let g1 = DialogGuard::try_acquire();
+        assert!(g1.is_ok());
+        assert!(DialogGuard::try_acquire().is_err());
+        drop(g1);
+        assert!(DialogGuard::try_acquire().is_ok());
     }
 }

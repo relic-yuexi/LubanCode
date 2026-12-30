@@ -794,6 +794,7 @@ nlohmann::json CompanionPersona::ToJson() const {
                           {"avatar", avatar.ToJson()},
                           {"traits", traits.ToJson()},
                           {"memoryToolsEnabled", memory_tools_enabled},
+                          {"onboardingCompleted", onboarding_completed},
                           {"createdAtMs", created_at_ms},
                           {"updatedAtMs", updated_at_ms}};
 }
@@ -835,6 +836,8 @@ CompanionPersona CompanionPersona::FromJson(const nlohmann::json& j,
         p.traits = BigFiveTraits::FromJson(j["traits"]);
     }
     p.memory_tools_enabled = ReadJsonBool(j, "memoryToolsEnabled", false);
+    const bool inferred_onboarding = (p.revision > 1) || !p.thread_id.empty();
+    p.onboarding_completed = ReadJsonBool(j, "onboardingCompleted", inferred_onboarding);
     p.created_at_ms = ReadJsonInt64(j, "createdAtMs", 0);
     p.updated_at_ms = ReadJsonInt64(j, "updatedAtMs", 0);
     return p;
@@ -1451,6 +1454,9 @@ std::expected<CompanionSnapshot, std::string> CompanionStore::UpdatePersonaAndSo
             p.memory_tools_enabled = next;
             prompt_changed = true;
         }
+    }
+    if (patch.contains("onboardingCompleted") && patch["onboardingCompleted"].is_boolean()) {
+        p.onboarding_completed = patch["onboardingCompleted"].get<bool>();
     }
 
     if (patch.contains("soulMd") && patch["soulMd"].is_string()) {

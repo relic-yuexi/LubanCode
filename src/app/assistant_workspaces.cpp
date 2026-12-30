@@ -199,9 +199,10 @@ std::filesystem::path AssistantWorkspaceFace::RegistryPath() const {
     return options_.profile_dir / platform::Utf8ToPath(std::string(kStudioWorkspacesFileName));
 }
 
-bool AssistantWorkspaceFace::LoadRegistryLocked(std::vector<PinnedEntry>& out,
+bool AssistantWorkspaceFace::LoadRegistryLocked(RegistryData& out,
                                                 std::string& err_msg) const {
-    out.clear();
+    out.pinned.clear();
+    out.hidden.clear();
     if (options_.profile_dir.empty()) {
         return true;
     }
@@ -237,6 +238,18 @@ bool AssistantWorkspaceFace::LoadRegistryLocked(std::vector<PinnedEntry>& out,
         err_msg = "studio_workspaces.json corrupt or unsupported schema";
         return false;
     }
+    const auto hidden_it = root.find("hiddenWorkspaces");
+    if (hidden_it != root.end() && hidden_it->is_array()) {
+        for (const nlohmann::json& item : *hidden_it) {
+            if (!item.is_string()) {
+                continue;
+            }
+            const std::string key = item.get<std::string>();
+            if (!key.empty() && !HasNul(key) && platform::IsValidUtf8(key)) {
+                out.hidden.insert(key);
+            }
+        }
+    }
     const auto entries_it = root.find("workspaces");
     if (entries_it == root.end() || !entries_it->is_object()) {
         return true;
@@ -258,13 +271,13 @@ bool AssistantWorkspaceFace::LoadRegistryLocked(std::vector<PinnedEntry>& out,
             entry.last_opened_at_ms = val["lastOpenedAtMs"].get<std::int64_t>();
         }
         if (!entry.workspace_key.empty()) {
-            out.push_back(std::move(entry));
+            out.pinned.push_back(std::move(entry));
         }
     }
     return true;
 }
 
-bool AssistantWorkspaceFace::SaveRegistryLocked(const std::vector<PinnedEntry>& entries,
+bool AssistantWorkspaceFace::SaveRegistryLocked(const RegistryData& data,
                                                 std::string& err_msg) const {
     if (options_.profile_dir.empty()) {
         err_msg = "profile_dir is empty";
@@ -283,7 +296,7 @@ bool AssistantWorkspaceFace::SaveRegistryLocked(const std::vector<PinnedEntry>& 
         }
     }
     nlohmann::json ws_obj = nlohmann::json::object();
-    for (const PinnedEntry& entry : entries) {
+    for (const PinnedEntry& entry : data.pinned) {
         ws_obj[entry.workspace_key] = nlohmann::json{
             {"workspaceKey", entry.workspace_key},
             {"displayName", entry.display_name},
@@ -292,10 +305,17 @@ bool AssistantWorkspaceFace::SaveRegistryLocked(const std::vector<PinnedEntry>& 
             {"lastOpenedAtMs", entry.last_opened_at_ms},
         };
     }
-    const nlohmann::json root{
+    nlohmann::json root{
         {"schema", std::string(kStudioWorkspacesSchema)},
         {"workspaces", std::move(ws_obj)},
     };
+    if (!data.hidden.empty()) {
+        nlohmann::json hidden_arr = nlohmann::json::array();
+        for (const std::string& key : data.hidden) {
+            hidden_arr.push_back(key);
+        }
+        root["hiddenWorkspaces"] = std::move(hidden_arr);
+    }
     auto dumped = trajectory::CanonicalJsonDump(root);
     if (!dumped || dumped->size() > kMaxRegistryBytes) {
         err_msg = "studio_workspaces.json serialization failed";
@@ -385,10 +405,10 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
         return nlohmann::json();
     }
 
-    std::vector<PinnedEntry> pinned;
+    RegistryData reg;
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
-        if (!LoadRegistryLocked(pinned, err_msg)) {
+        if (!LoadRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
@@ -408,7 +428,10 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
     };
 
     std::map<std::string, CombinedEntry> combined;
-    for (const PinnedEntry& p : pinned) {
+    for (const PinnedEntry& p : reg.pinned) {
+        if (reg.hidden.count(p.workspace_key) > 0) {
+            continue;
+        }
         CombinedEntry entry;
         entry.workspace_key = p.workspace_key;
         entry.display_name = p.display_name;
@@ -422,6 +445,7 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
         combined[entry.workspace_key] = std::move(entry);
     }
 
+    std::set<std::string> hidden_paths;
     if (!options_.workspaces_root.empty()) {
         std::string companions_prefix;
         if (!options_.state_root.empty()) {
@@ -438,6 +462,12 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
                 continue;
             }
             const std::string room_root = PickRoomRootPath(manifest);
+            if (reg.hidden.count(manifest.workspace_key) > 0) {
+                if (!room_root.empty()) {
+                    hidden_paths.insert(room_root);
+                }
+                continue;
+            }
             auto it = combined.find(manifest.workspace_key);
             if (it == combined.end() && !companions_prefix.empty() && !room_root.empty()) {
                 const std::string room_key =
@@ -586,7 +616,17 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceList(const nlohmann::json&
             {"pendingApprovalCount", entry.pending_approval_count},
         });
     }
-    return nlohmann::json{{"workspaces", std::move(result_list)}};
+    nlohmann::json hidden_keys_json = nlohmann::json::array();
+    for (const std::string& key : reg.hidden) {
+        hidden_keys_json.push_back(key);
+    }
+    nlohmann::json hidden_paths_json = nlohmann::json::array();
+    for (const std::string& path : hidden_paths) {
+        hidden_paths_json.push_back(path);
+    }
+    return nlohmann::json{{"workspaces", std::move(result_list)},
+                          {"hiddenWorkspaceKeys", std::move(hidden_keys_json)},
+                          {"hiddenWorkspacePaths", std::move(hidden_paths_json)}};
 }
 
 nlohmann::json AssistantWorkspaceFace::HandleWorkspaceAdd(const nlohmann::json& params,
@@ -661,13 +701,14 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceAdd(const nlohmann::json& 
 
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
-        std::vector<PinnedEntry> entries;
-        if (!LoadRegistryLocked(entries, err_msg)) {
+        RegistryData reg;
+        if (!LoadRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
+        reg.hidden.erase(saved_entry.workspace_key);
         bool updated = false;
-        for (PinnedEntry& existing : entries) {
+        for (PinnedEntry& existing : reg.pinned) {
             if (existing.workspace_key == saved_entry.workspace_key) {
                 existing = saved_entry;
                 updated = true;
@@ -675,9 +716,9 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceAdd(const nlohmann::json& 
             }
         }
         if (!updated) {
-            entries.push_back(saved_entry);
+            reg.pinned.push_back(saved_entry);
         }
-        if (!SaveRegistryLocked(entries, err_msg)) {
+        if (!SaveRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
@@ -777,20 +818,22 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRemove(const nlohmann::jso
     bool removed = false;
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
-        std::vector<PinnedEntry> entries;
-        if (!LoadRegistryLocked(entries, err_msg)) {
+        RegistryData reg;
+        if (!LoadRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
-        const auto old_size = entries.size();
-        entries.erase(std::remove_if(entries.begin(), entries.end(),
-                                     [&workspace_key](const PinnedEntry& entry) {
-                                         return entry.workspace_key == workspace_key;
-                                     }),
-                      entries.end());
-        if (entries.size() != old_size) {
+        const auto old_size = reg.pinned.size();
+        reg.pinned.erase(std::remove_if(reg.pinned.begin(), reg.pinned.end(),
+                                        [&workspace_key](const PinnedEntry& entry) {
+                                            return entry.workspace_key == workspace_key;
+                                        }),
+                         reg.pinned.end());
+        const bool removed_pinned = (reg.pinned.size() != old_size);
+        const bool inserted_hidden = reg.hidden.insert(workspace_key).second;
+        if (removed_pinned || inserted_hidden) {
             removed = true;
-            if (!SaveRegistryLocked(entries, err_msg)) {
+            if (!SaveRegistryLocked(reg, err_msg)) {
                 err_code = app_server::kErrInternalError;
                 return nlohmann::json();
             }
@@ -801,7 +844,7 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRemove(const nlohmann::jso
         EmitEvent("workspace/updated",
                   nlohmann::json{{"action", "remove"}, {"workspaceKey", workspace_key}});
     }
-    return nlohmann::json{{"ok", true}, {"workspaceKey", workspace_key}};
+    return nlohmann::json{{"ok", true}, {"workspaceKey", workspace_key}, {"removed", removed}};
 }
 
 nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::json& params,
@@ -853,12 +896,12 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::jso
     bool found = false;
     {
         std::lock_guard<std::mutex> lock(registry_mutex_);
-        std::vector<PinnedEntry> entries;
-        if (!LoadRegistryLocked(entries, err_msg)) {
+        RegistryData reg;
+        if (!LoadRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
-        for (PinnedEntry& entry : entries) {
+        for (PinnedEntry& entry : reg.pinned) {
             if (entry.workspace_key == workspace_key) {
                 found = true;
                 if (trimmed.empty()) {
@@ -873,9 +916,12 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::jso
                 break;
             }
         }
-        if (found && !SaveRegistryLocked(entries, err_msg)) {
-            err_code = app_server::kErrInternalError;
-            return nlohmann::json();
+        if (found) {
+            reg.hidden.erase(workspace_key);
+            if (!SaveRegistryLocked(reg, err_msg)) {
+                err_code = app_server::kErrInternalError;
+                return nlohmann::json();
+            }
         }
     }
 
@@ -912,13 +958,14 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::jso
         }
 
         std::lock_guard<std::mutex> lock(registry_mutex_);
-        std::vector<PinnedEntry> entries;
-        if (!LoadRegistryLocked(entries, err_msg)) {
+        RegistryData reg;
+        if (!LoadRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
+        reg.hidden.erase(workspace_key);
         bool updated_existing = false;
-        for (PinnedEntry& entry : entries) {
+        for (PinnedEntry& entry : reg.pinned) {
             if (entry.workspace_key == workspace_key) {
                 updated_existing = true;
                 if (trimmed.empty()) {
@@ -935,9 +982,9 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::jso
         }
         if (!updated_existing) {
             saved_entry = new_entry;
-            entries.push_back(saved_entry);
+            reg.pinned.push_back(saved_entry);
         }
-        if (!SaveRegistryLocked(entries, err_msg)) {
+        if (!SaveRegistryLocked(reg, err_msg)) {
             err_code = app_server::kErrInternalError;
             return nlohmann::json();
         }
@@ -1034,15 +1081,15 @@ bool AssistantWorkspaceFace::ResolveWorkspaceRoot(const nlohmann::json& params,
 
     out_root_path.clear();
     if (!out_workspace_key.empty()) {
-        std::vector<PinnedEntry> pinned;
+        RegistryData reg;
         {
             std::lock_guard<std::mutex> lock(registry_mutex_);
-            if (!LoadRegistryLocked(pinned, err_msg)) {
+            if (!LoadRegistryLocked(reg, err_msg)) {
                 err_code = app_server::kErrInternalError;
                 return false;
             }
         }
-        for (const PinnedEntry& entry : pinned) {
+        for (const PinnedEntry& entry : reg.pinned) {
             if (entry.workspace_key == out_workspace_key) {
                 out_root_path = entry.root_path;
                 break;

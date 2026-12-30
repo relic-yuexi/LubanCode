@@ -63,17 +63,20 @@ TEST_CASE("companion_store: idempotent seeding preserves user edits and bumps re
     REQUIRE(snap1.has_value());
     CHECK(snap1->persona.name == "林汐");
     CHECK(snap1->persona.revision == 1);
+    CHECK_FALSE(snap1->persona.onboarding_completed);
     CHECK(snap1->soul_md.find("林汐") != std::string::npos);
 
     auto updated = store.UpdatePersonaAndSoul(
         {{"name", "小雨"},
          {"soulMd", "# 自定义灵魂\n保持冷静与好奇。"},
          {"worldviewMd", "# 自定义三观\n尊重事实，珍惜记忆。"},
+         {"onboardingCompleted", true},
          {"backgroundModel", {{"enabled", true}, {"provider", "fast"}, {"model", "mini"}}}},
         t0 + 1000);
     REQUIRE(updated.has_value());
     CHECK(updated->persona.name == "小雨");
     CHECK(updated->persona.revision == 2);
+    CHECK(updated->persona.onboarding_completed);
     CHECK(updated->persona.background_model.enabled);
     CHECK(updated->persona.background_model.provider == "fast");
 
@@ -84,6 +87,18 @@ TEST_CASE("companion_store: idempotent seeding preserves user edits and bumps re
     CHECK(snap2->persona.name == "小雨");
     CHECK(snap2->soul_md.find("自定义灵魂") != std::string::npos);
     CHECK(snap2->persona.revision == 2);
+    CHECK(snap2->persona.onboarding_completed);
+
+    // Legacy persona.json without onboardingCompleted infers state cleanly.
+    const auto legacy_fresh =
+        CompanionPersona::FromJson({{"id", "default"}, {"revision", 1}, {"threadId", ""}}, "default");
+    CHECK_FALSE(legacy_fresh.onboarding_completed);
+    const auto legacy_rev =
+        CompanionPersona::FromJson({{"id", "default"}, {"revision", 2}, {"threadId", ""}}, "default");
+    CHECK(legacy_rev.onboarding_completed);
+    const auto legacy_thread = CompanionPersona::FromJson(
+        {{"id", "default"}, {"revision", 1}, {"threadId", "t-123"}}, "default");
+    CHECK(legacy_thread.onboarding_completed);
 }
 
 TEST_CASE("companion_store: memories, milestones, diary traversal guard, and bounded turn context") {

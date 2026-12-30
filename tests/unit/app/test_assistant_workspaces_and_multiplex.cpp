@@ -25,6 +25,8 @@
 #include "tools/agent_tool.hpp"
 #include "tools/registry.hpp"
 #include "tools/tool.hpp"
+#include "workspace/identity.hpp"
+#include "workspace/manifest.hpp"
 
 namespace fs = std::filesystem;
 
@@ -199,21 +201,90 @@ TEST_CASE("AssistantWorkspaceFace: add, list, git inspect, remove, and validatio
     }
     CHECK(saw_hello);
 
-    // Remove unpins without deleting files.
+    // Remove unpins and hides from workspace/list without deleting files.
     const nlohmann::json removed = face.HandleWorkspaceRemove(
         nlohmann::json{{"workspaceKey", git_key}}, err_code, err_msg);
     REQUIRE(err_code == 0);
     CHECK(removed["ok"].get<bool>());
+    CHECK(removed["removed"].get<bool>());
     CHECK(fs::exists(untracked));
 
     const nlohmann::json listed_after =
         face.HandleWorkspaceList(nlohmann::json::object(), err_code, err_msg);
     REQUIRE(err_code == 0);
+    bool git_visible_after_remove = false;
     for (const auto& entry : listed_after["workspaces"]) {
         if (entry["workspaceKey"] == git_key) {
+            git_visible_after_remove = true;
+        }
+    }
+    CHECK_FALSE(git_visible_after_remove);
+    REQUIRE(listed_after["hiddenWorkspaceKeys"].is_array());
+    bool git_in_hidden_keys = false;
+    for (const auto& k : listed_after["hiddenWorkspaceKeys"]) {
+        if (k == git_key) git_in_hidden_keys = true;
+    }
+    CHECK(git_in_hidden_keys);
+    bool git_in_hidden_paths = false;
+    for (const auto& p : listed_after["hiddenWorkspacePaths"]) {
+        if (p.get<std::string>().find("repo_git") != std::string::npos) {
+            git_in_hidden_paths = true;
+        }
+    }
+    CHECK(git_in_hidden_paths);
+
+    // Re-adding a removed workspace unhides it cleanly.
+    const nlohmann::json readded = face.HandleWorkspaceAdd(
+        nlohmann::json{{"path", lubancode::platform::PathToUtf8(git_dir)}, {"displayName", "GitRepo"}},
+        err_code, err_msg);
+    REQUIRE(err_code == 0);
+    CHECK(readded["workspace"]["workspaceKey"] == git_key);
+    const nlohmann::json listed_readded =
+        face.HandleWorkspaceList(nlohmann::json::object(), err_code, err_msg);
+    REQUIRE(err_code == 0);
+    bool git_visible_again = false;
+    for (const auto& entry : listed_readded["workspaces"]) {
+        if (entry["workspaceKey"] == git_key) git_visible_again = true;
+    }
+    CHECK(git_visible_again);
+    bool git_still_hidden = false;
+    for (const auto& k : listed_readded["hiddenWorkspaceKeys"]) {
+        if (k == git_key) git_still_hidden = true;
+    }
+    CHECK_FALSE(git_still_hidden);
+
+    // Removing an unpinned discovered room also hides it from workspace/list.
+    const fs::path unpinned_dir = tmp.path() / "repo_unpinned";
+    fs::create_directories(unpinned_dir);
+    auto unpinned_id = lubancode::workspace::MakeFallbackIdentity(unpinned_dir);
+    REQUIRE(lubancode::workspace::OpenOrRegisterWorkspace(workspaces_root, unpinned_id, 1000)
+                .has_value());
+    const nlohmann::json listed_with_unpinned =
+        face.HandleWorkspaceList(nlohmann::json::object(), err_code, err_msg);
+    REQUIRE(err_code == 0);
+    bool found_unpinned_before = false;
+    for (const auto& entry : listed_with_unpinned["workspaces"]) {
+        if (entry["workspaceKey"] == unpinned_id.workspace_key) {
+            found_unpinned_before = true;
             CHECK_FALSE(entry["pinned"].get<bool>());
         }
     }
+    CHECK(found_unpinned_before);
+
+    const nlohmann::json removed_unpinned = face.HandleWorkspaceRemove(
+        nlohmann::json{{"workspaceKey", unpinned_id.workspace_key}}, err_code, err_msg);
+    REQUIRE(err_code == 0);
+    CHECK(removed_unpinned["removed"].get<bool>());
+    const nlohmann::json listed_without_unpinned =
+        face.HandleWorkspaceList(nlohmann::json::object(), err_code, err_msg);
+    REQUIRE(err_code == 0);
+    bool found_unpinned_after = false;
+    for (const auto& entry : listed_without_unpinned["workspaces"]) {
+        if (entry["workspaceKey"] == unpinned_id.workspace_key) {
+            found_unpinned_after = true;
+        }
+    }
+    CHECK_FALSE(found_unpinned_after);
 
     // Rename changes only displayName; rootPath and disk directory stay untouched.
     const nlohmann::json renamed = face.HandleWorkspaceRename(

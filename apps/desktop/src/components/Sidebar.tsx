@@ -33,6 +33,7 @@ import type {
   PendingUserAsk,
   RemoteSessionBinding,
   ThemeMode,
+  ThreadSummary,
   UnifiedApprovalItem,
   WorkspaceSummary,
 } from '../types';
@@ -78,6 +79,7 @@ interface SidebarProps {
   onInspectWorkspace: (ws: WorkspaceSummary) => void;
   onRenameWorkspace: (ws: WorkspaceSummary, displayName: string) => Promise<void>;
   onRemoveWorkspace: (ws: WorkspaceSummary) => void;
+  onDeleteThread: (thread: ThreadSummary) => Promise<void>;
   onSelectThread: (threadId: string, workspaceKey?: string) => void;
   onSelectNode: (node: NodeSummary) => void;
   onSelectRemoteSession: (rs: RemoteSessionBinding) => void;
@@ -114,6 +116,8 @@ export function Sidebar(props: SidebarProps) {
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
+  const [confirmDeleteThreadId, setConfirmDeleteThreadId] = useState<string | null>(null);
+  const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
   const [sidebarFilter, setSidebarFilter] = useState('');
 
   const normalizedFilter = sidebarFilter.trim().toLowerCase();
@@ -159,6 +163,17 @@ export function Sidebar(props: SidebarProps) {
       setRenameDraft('');
     } finally {
       setRenameBusy(false);
+    }
+  };
+
+  const confirmDeleteThread = async (thread: ThreadSummary) => {
+    if (deletingThreadId) return;
+    setDeletingThreadId(thread.threadId);
+    try {
+      await props.onDeleteThread(thread);
+      setConfirmDeleteThreadId(null);
+    } finally {
+      setDeletingThreadId(null);
     }
   };
 
@@ -517,32 +532,90 @@ export function Sidebar(props: SidebarProps) {
                           const relTime = formatRelativeTime(
                             t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
                           );
+                          const isConfirming = confirmDeleteThreadId === t.threadId;
+                          const isDeleting = deletingThreadId === t.threadId;
                           return (
-                            <button
+                            <div
                               key={t.threadId}
-                              type="button"
-                              className={`thread-row ${active ? 'thread-active' : ''}`}
-                              onClick={() =>
-                                props.onSelectThread(t.threadId, ws.workspaceKey)
-                              }
-                              title={relTime ? `${label} · ${relTime}` : label}
+                              className={`thread-item ${active ? 'thread-active' : ''} ${isConfirming ? 'thread-confirming' : ''}`}
                             >
-                              {(t.turnRunning || (t.pendingApprovals ?? 0) > 0) && (
-                                <span className="thread-status-icon">
-                                  {t.turnRunning ? (
-                                    <Loader2 size={11} className="spin text-muted" />
-                                  ) : (
-                                    <span className="dot-amber" />
-                                  )}
-                                </span>
+                              {isConfirming ? (
+                                <div className="thread-delete-confirm">
+                                  <span className="thread-delete-label">删除此对话？</span>
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-danger"
+                                    disabled={isDeleting}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void confirmDeleteThread(t);
+                                    }}
+                                    aria-label="确认删除对话"
+                                  >
+                                    {isDeleting ? (
+                                      <Loader2 size={11} className="spin" />
+                                    ) : (
+                                      <Check size={11} />
+                                    )}
+                                    <span>删除</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn-xs"
+                                    disabled={isDeleting}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setConfirmDeleteThreadId(null);
+                                    }}
+                                    title="取消删除"
+                                    aria-label="取消删除"
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </div>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="thread-row"
+                                    onClick={() =>
+                                      props.onSelectThread(t.threadId, ws.workspaceKey)
+                                    }
+                                    title={relTime ? `${label} · ${relTime}` : label}
+                                  >
+                                    {(t.turnRunning || (t.pendingApprovals ?? 0) > 0) && (
+                                      <span className="thread-status-icon">
+                                        {t.turnRunning ? (
+                                          <Loader2 size={11} className="spin text-muted" />
+                                        ) : (
+                                          <span className="dot-amber" />
+                                        )}
+                                      </span>
+                                    )}
+                                    <span className="thread-title">{label}</span>
+                                    {t.externalActive && (
+                                      <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
+                                        CLI
+                                      </span>
+                                    )}
+                                  </button>
+                                  <div className="thread-hover-actions">
+                                    <button
+                                      type="button"
+                                      className="icon-btn-xs"
+                                      title="删除对话"
+                                      aria-label={`删除对话 ${label}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setConfirmDeleteThreadId(t.threadId);
+                                      }}
+                                    >
+                                      <Trash2 size={11} />
+                                    </button>
+                                  </div>
+                                </>
                               )}
-                              <span className="thread-title">{label}</span>
-                              {t.externalActive && (
-                                <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
-                                  CLI
-                                </span>
-                              )}
-                            </button>
+                            </div>
                           );
                         })}
                       </div>
@@ -565,26 +638,84 @@ export function Sidebar(props: SidebarProps) {
                       const relTime = formatRelativeTime(
                         t.updatedAtMs ?? t.updatedAt ?? t.createdAtMs ?? t.createdAt,
                       );
+                      const isConfirming = confirmDeleteThreadId === t.threadId;
+                      const isDeleting = deletingThreadId === t.threadId;
                       return (
-                        <button
+                        <div
                           key={t.threadId}
-                          type="button"
-                          className={`thread-row ${active ? 'thread-active' : ''}`}
-                          onClick={() => props.onSelectThread(t.threadId)}
-                          title={relTime ? `${label} · ${relTime}` : label}
+                          className={`thread-item ${active ? 'thread-active' : ''} ${isConfirming ? 'thread-confirming' : ''}`}
                         >
-                          {t.turnRunning && (
-                            <span className="thread-status-icon">
-                              <Loader2 size={11} className="spin text-muted" />
-                            </span>
+                          {isConfirming ? (
+                            <div className="thread-delete-confirm">
+                              <span className="thread-delete-label">删除此对话？</span>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-danger"
+                                disabled={isDeleting}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void confirmDeleteThread(t);
+                                }}
+                                aria-label="确认删除对话"
+                              >
+                                {isDeleting ? (
+                                  <Loader2 size={11} className="spin" />
+                                ) : (
+                                  <Check size={11} />
+                                )}
+                                <span>删除</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="icon-btn-xs"
+                                disabled={isDeleting}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteThreadId(null);
+                                }}
+                                title="取消删除"
+                                aria-label="取消删除"
+                              >
+                                <X size={11} />
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="thread-row"
+                                onClick={() => props.onSelectThread(t.threadId)}
+                                title={relTime ? `${label} · ${relTime}` : label}
+                              >
+                                {t.turnRunning && (
+                                  <span className="thread-status-icon">
+                                    <Loader2 size={11} className="spin text-muted" />
+                                  </span>
+                                )}
+                                <span className="thread-title">{label}</span>
+                                {t.externalActive && (
+                                  <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
+                                    CLI
+                                  </span>
+                                )}
+                              </button>
+                              <div className="thread-hover-actions">
+                                <button
+                                  type="button"
+                                  className="icon-btn-xs"
+                                  title="删除对话"
+                                  aria-label={`删除对话 ${label}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteThreadId(t.threadId);
+                                  }}
+                                >
+                                  <Trash2 size={11} />
+                                </button>
+                              </div>
+                            </>
                           )}
-                          <span className="thread-title">{label}</span>
-                          {t.externalActive && (
-                            <span className="thread-cli-badge mono" title="正在 CLI 终端中打开">
-                              CLI
-                            </span>
-                          )}
-                        </button>
+                        </div>
                       );
                     })}
                   </div>

@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -54,8 +55,8 @@ public:
     nlohmann::json HandleWorkspaceAdd(const nlohmann::json& params, int& err_code,
                                       std::string& err_msg);
 
-    // workspace/remove: unpins workspaceKey without deleting user project
-    // files or trajectory history. Emits workspace/updated when removed.
+    // workspace/remove: unpins workspaceKey and hides discovered rooms without
+    // deleting user project files or trajectory history. Emits workspace/updated.
     nlohmann::json HandleWorkspaceRemove(const nlohmann::json& params, int& err_code,
                                          std::string& err_msg);
 
@@ -89,6 +90,11 @@ private:
         std::int64_t last_opened_at_ms = 0;
     };
 
+    struct RegistryData {
+        std::vector<PinnedEntry> pinned;
+        std::set<std::string> hidden;
+    };
+
     struct GitFileStatus {
         std::string status;
         std::string path;
@@ -106,8 +112,8 @@ private:
     };
 
     std::filesystem::path RegistryPath() const;
-    bool LoadRegistryLocked(std::vector<PinnedEntry>& out, std::string& err_msg) const;
-    bool SaveRegistryLocked(const std::vector<PinnedEntry>& entries, std::string& err_msg) const;
+    bool LoadRegistryLocked(RegistryData& out, std::string& err_msg) const;
+    bool SaveRegistryLocked(const RegistryData& data, std::string& err_msg) const;
     bool ResolveWorkspaceRoot(const nlohmann::json& params, const char* method_name,
                               std::string& out_workspace_key, std::string& out_root_path,
                               int& err_code, std::string& err_msg) const;

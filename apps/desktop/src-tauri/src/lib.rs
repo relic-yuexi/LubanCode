@@ -14,7 +14,10 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     } else {
-        let _ = commands::open_secondary_window(app.clone(), None, None, None);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = commands::open_secondary_window(handle, None, None, None).await;
+        });
     }
 }
 
@@ -58,11 +61,17 @@ fn setup_tray(app: &tauri::App) {
                 if let Some(win) = app.get_webview_window("companion-pet") {
                     let _ = win.close();
                 } else {
-                    let _ = commands::open_companion_pet_window(app.clone(), Some(true));
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::open_companion_pet_window(handle, Some(true)).await;
+                    });
                 }
             }
             "new-window" => {
-                let _ = commands::open_secondary_window(app.clone(), None, None, None);
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = commands::open_secondary_window(handle, None, None, None).await;
+                });
             }
             "quit" => app.exit(0),
             _ => {}

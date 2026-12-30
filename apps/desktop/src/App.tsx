@@ -198,7 +198,7 @@ export function App() {
   const [companionStudyDocs, setCompanionStudyDocs] = useState<CompanionStudyDoc[]>([]);
   const [selectedStudy, setSelectedStudy] = useState<CompanionStudyDetail | null>(null);
   const [companionTimeline, setCompanionTimeline] = useState<CompanionTimelineEvent[]>([]);
-  const [companionDrawerOpen, setCompanionDrawerOpen] = useState<boolean>(true);
+  const [companionDrawerOpen, setCompanionDrawerOpen] = useState<boolean>(false);
   const [companionDrawerTab, setCompanionDrawerTab] = useState<CompanionDrawerTab>('soul');
   const [companionDraft, setCompanionDraft] = useState<string>('');
   const [companionProactiveBanner, setCompanionProactiveBanner] = useState<{
@@ -213,6 +213,11 @@ export function App() {
   const [loadedAvatarAsset, setLoadedAvatarAsset] = useState<CompanionLoadedAvatarAsset | null>(
     null,
   );
+  const [avatarPreviewOverride, setAvatarPreviewOverride] = useState<{
+    kind: string;
+    modelPath: string;
+  } | null>(null);
+  const petOpeningRef = useRef<boolean>(false);
   const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
   const [mouthLevel, setMouthLevel] = useState<number>(0);
   const [voiceListening, setVoiceListening] = useState<boolean>(false);
@@ -272,17 +277,29 @@ export function App() {
   }, []);
 
   const speakCompanionMessage = useCallback(
-    (messageId: string, text: string) => {
-      const av = companionSnapshotRef.current?.persona.avatar;
-      if (!text.trim() || av?.voiceProvider === 'off') return;
+    (
+      messageId: string,
+      text: string,
+      overrideAvatar?: {
+        voiceProvider?: string;
+        voiceId?: string;
+        ttsModel?: string;
+        ttsSpeed?: number;
+      },
+    ) => {
+      const av = {
+        ...(companionSnapshotRef.current?.persona.avatar ?? {}),
+        ...(overrideAvatar ?? {}),
+      };
+      if (!text.trim() || av.voiceProvider === 'off') return;
       stopCompanionSpeaking();
       setSpeakingMessageId(messageId);
       speakHandleRef.current = speakCompanionText({
         text,
-        provider: av?.voiceProvider || 'browser',
-        voiceId: av?.voiceId,
-        model: av?.ttsModel,
-        speed: av?.ttsSpeed,
+        provider: av.voiceProvider || 'browser',
+        voiceId: av.voiceId,
+        model: av.ttsModel,
+        speed: av.ttsSpeed,
         transport,
         onMouthLevel: (lvl) => setMouthLevel(lvl),
         onDone: () => {
@@ -320,26 +337,33 @@ export function App() {
     });
   }, [showToast, transport, voiceListening]);
 
+  const activeAvatarKind =
+    avatarPreviewOverride?.kind ?? companionSnapshot?.persona.avatar?.kind ?? '';
+  const activeAvatarPath =
+    avatarPreviewOverride?.modelPath ?? companionSnapshot?.persona.avatar?.modelPath ?? '';
+
   useEffect(() => {
-    const avatar = companionSnapshot?.persona.avatar;
     if (
-      !avatar ||
-      (avatar.kind !== 'custom_2d' && avatar.kind !== 'live2d') ||
-      !avatar.modelPath.trim() ||
+      (activeAvatarKind !== 'custom_2d' && activeAvatarKind !== 'live2d') ||
+      !activeAvatarPath.trim() ||
       !transport.readLocalAvatarAsset
     ) {
       setLoadedAvatarAsset(null);
       return;
     }
+    let cancelled = false;
     void transport
-      .readLocalAvatarAsset(avatar.modelPath.trim())
-      .then((asset) => setLoadedAvatarAsset(asset))
-      .catch(() => setLoadedAvatarAsset(null));
-  }, [
-    companionSnapshot?.persona.avatar?.kind,
-    companionSnapshot?.persona.avatar?.modelPath,
-    transport,
-  ]);
+      .readLocalAvatarAsset(activeAvatarPath.trim())
+      .then((asset) => {
+        if (!cancelled) setLoadedAvatarAsset(asset);
+      })
+      .catch(() => {
+        if (!cancelled) setLoadedAvatarAsset(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeAvatarKind, activeAvatarPath, transport]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -532,7 +556,11 @@ export function App() {
       const settled = await Promise.allSettled([
         transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all', limit: 200 }),
         transport.rpc<{ threads?: ActiveThreadEntry[] }>('thread/active', {}),
-        transport.rpc<{ workspaces?: WorkspaceSummary[] }>('workspace/list', {}),
+        transport.rpc<{
+          workspaces?: WorkspaceSummary[];
+          hiddenWorkspaceKeys?: string[];
+          hiddenWorkspacePaths?: string[];
+        }>('workspace/list', {}),
       ]);
 
       const threadListSnap =
@@ -545,7 +573,19 @@ export function App() {
       if (wsSnap?.workspaces) {
         const prevWs = stateRef.current.workspaces;
         const nextWs = wsSnap.workspaces;
+        const nextHiddenKeys = wsSnap.hiddenWorkspaceKeys;
+        const nextHiddenPaths = wsSnap.hiddenWorkspacePaths;
+        const prevHiddenKeys = stateRef.current.hiddenWorkspaceKeys;
+        const prevHiddenPaths = stateRef.current.hiddenWorkspacePaths;
+        const hiddenChanged =
+          (Array.isArray(nextHiddenKeys) &&
+            (nextHiddenKeys.length !== prevHiddenKeys.length ||
+              nextHiddenKeys.some((k, i) => k !== prevHiddenKeys[i]))) ||
+          (Array.isArray(nextHiddenPaths) &&
+            (nextHiddenPaths.length !== prevHiddenPaths.length ||
+              nextHiddenPaths.some((p, i) => p !== prevHiddenPaths[i])));
         const wsChanged =
+          hiddenChanged ||
           prevWs.length !== nextWs.length ||
           prevWs.some(
             (w, idx) =>
@@ -555,7 +595,12 @@ export function App() {
               w.dirtyCount !== nextWs[idx]?.dirtyCount,
           );
         if (wsChanged) {
-          dispatch({ type: 'SET_WORKSPACES', workspaces: nextWs });
+          dispatch({
+            type: 'SET_WORKSPACES',
+            workspaces: nextWs,
+            hiddenWorkspaceKeys: nextHiddenKeys,
+            hiddenWorkspacePaths: nextHiddenPaths,
+          });
         }
       }
       if (activeSnap?.threads) {
@@ -602,7 +647,11 @@ export function App() {
   const syncAllSnapshots = useCallback(async () => {
     const settled = await Promise.allSettled([
       transport.rpc<Record<string, unknown>>('assistant/status', {}),
-      transport.rpc<{ workspaces?: WorkspaceSummary[] }>('workspace/list', {}),
+      transport.rpc<{
+        workspaces?: WorkspaceSummary[];
+        hiddenWorkspaceKeys?: string[];
+        hiddenWorkspacePaths?: string[];
+      }>('workspace/list', {}),
       transport.rpc<{ threads?: ThreadSummary[] }>('thread/list', { scope: 'all', limit: 200 }),
       transport.rpc<{ threads?: ActiveThreadEntry[] }>('thread/active', {}),
       transport.rpc<{ pending?: unknown[] }>('approval/list', {}),
@@ -625,7 +674,11 @@ export function App() {
     };
 
     const statusSnap = val<Record<string, unknown>>(0);
-    const wsSnap = val<{ workspaces?: WorkspaceSummary[] }>(1);
+    const wsSnap = val<{
+      workspaces?: WorkspaceSummary[];
+      hiddenWorkspaceKeys?: string[];
+      hiddenWorkspacePaths?: string[];
+    }>(1);
     const threadListSnap = val<{ threads?: ThreadSummary[] }>(2);
     const activeSnap = val<{ threads?: ActiveThreadEntry[] }>(3);
     const apprSnap = val<{ pending?: unknown[] }>(4);
@@ -639,7 +692,12 @@ export function App() {
     const svcSnap = val<GatewayServiceStatus>(12);
 
     if (wsSnap?.workspaces) {
-      dispatch({ type: 'SET_WORKSPACES', workspaces: wsSnap.workspaces });
+      dispatch({
+        type: 'SET_WORKSPACES',
+        workspaces: wsSnap.workspaces,
+        hiddenWorkspaceKeys: wsSnap.hiddenWorkspaceKeys,
+        hiddenWorkspacePaths: wsSnap.hiddenWorkspacePaths,
+      });
     }
     if (threadListSnap?.threads) {
       dispatch({ type: 'SET_THREADS', threads: threadListSnap.threads });
@@ -1042,8 +1100,17 @@ export function App() {
         state.threads,
         companionSnapshot?.workspaceDir,
         companionThreadId || companionSnapshot?.persona.threadId,
+        state.hiddenWorkspaceKeys,
+        state.hiddenWorkspacePaths,
       ),
-    [state.threads, companionSnapshot?.workspaceDir, companionSnapshot?.persona.threadId, companionThreadId],
+    [
+      state.threads,
+      state.hiddenWorkspaceKeys,
+      state.hiddenWorkspacePaths,
+      companionSnapshot?.workspaceDir,
+      companionSnapshot?.persona.threadId,
+      companionThreadId,
+    ],
   );
 
   // Computed sidebar groups and global inbox
@@ -1168,9 +1235,37 @@ export function App() {
     async (ws: WorkspaceSummary) => {
       try {
         await transport.rpc('workspace/remove', { workspaceKey: ws.workspaceKey });
-        dispatch({ type: 'REMOVE_WORKSPACE', workspaceKey: ws.workspaceKey });
+        dispatch({
+          type: 'REMOVE_WORKSPACE',
+          workspaceKey: ws.workspaceKey,
+          rootPath: ws.rootPath,
+        });
+        showToast(`已从列表移除「${ws.displayName || ws.rootPath}」（不会删除本地文件）`);
       } catch (err) {
         showToast(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [showToast, transport],
+  );
+
+  const handleDeleteThread = useCallback(
+    async (thread: ThreadSummary) => {
+      if (!stateRef.current.daemonStatus.connected) {
+        showToast('本地服务未连接，无法删除对话');
+        throw new Error('daemon disconnected');
+      }
+      try {
+        if (stateRef.current.activeThreads[thread.threadId]) {
+          await transport
+            .rpc('thread/stop', { threadId: thread.threadId })
+            .catch(() => undefined);
+        }
+        await transport.rpc('thread/delete', { threadId: thread.threadId, confirm: true });
+        dispatch({ type: 'REMOVE_THREAD', threadId: thread.threadId });
+        showToast('已删除对话');
+      } catch (err) {
+        showToast(`删除对话失败: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
       }
     },
     [showToast, transport],
@@ -2341,11 +2436,21 @@ export function App() {
             }
           }}
           onDeleteMemory={async (id) => {
+            if (!state.daemonStatus.connected) {
+              showToast('本地服务未连接，无法删除记忆');
+              return;
+            }
+            setCompanionBusy(`del_mem:${id}`);
             try {
-              await transport.rpc('companion/memory/delete', { id });
+              const res = await transport.rpc<{ deleted?: boolean }>('companion/memory/delete', {
+                id,
+              });
               await syncCompanionMemories('');
+              showToast(res.deleted === false ? '未找到该条记忆' : '已删除记忆');
             } catch (err) {
               showToast(`删除记忆失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
             }
           }}
           onUpdateProfile={async (md) => {
@@ -2373,11 +2478,22 @@ export function App() {
             }
           }}
           onDeleteMilestone={async (id) => {
+            if (!state.daemonStatus.connected) {
+              showToast('本地服务未连接，无法删除里程碑');
+              return;
+            }
+            setCompanionBusy(`del_ms:${id}`);
             try {
-              await transport.rpc('companion/milestone/delete', { id });
+              const res = await transport.rpc<{ deleted?: boolean }>(
+                'companion/milestone/delete',
+                { id },
+              );
               await syncCompanionMemories('');
+              showToast(res.deleted === false ? '未找到该里程碑' : '已删除里程碑');
             } catch (err) {
               showToast(`删除失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
             }
           }}
           onReadDiary={async (date) => {
@@ -2452,12 +2568,24 @@ export function App() {
             }
           }}
           onRemoveStudy={async (docId) => {
+            if (!state.daemonStatus.connected) {
+              showToast('本地服务未连接，无法移除资料');
+              return;
+            }
+            setCompanionBusy(`del_study:${docId}`);
             try {
-              await transport.rpc('companion/study/remove', { docId });
+              const res = await transport.rpc<{ removed?: boolean; deleted?: boolean }>(
+                'companion/study/remove',
+                { docId },
+              );
               if (selectedStudy?.doc.docId === docId) setSelectedStudy(null);
               await syncCompanionStudies();
+              const missing = res.removed === false || res.deleted === false;
+              showToast(missing ? '未找到该份资料' : '已移除资料');
             } catch (err) {
               showToast(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
             }
           }}
           onLifeTick={async () => {
@@ -2542,15 +2670,25 @@ export function App() {
             }
           }}
           onDeleteCard={async (id) => {
+            if (!state.daemonStatus.connected) {
+              showToast('本地服务未连接，无法删除卡片');
+              return;
+            }
+            setCompanionBusy(`del_card:${id}`);
             try {
-              await transport.rpc('companion/card/delete', { id });
+              const res = await transport.rpc<{ deleted?: boolean }>('companion/card/delete', {
+                id,
+              });
               if (selectedCompanionCard?.id === id) setSelectedCompanionCard(null);
               setCompanionCardSearchHits((cur) =>
                 cur ? cur.filter((h) => h.card.id !== id) : cur,
               );
               await syncCompanionCards();
+              showToast(res.deleted === false ? '未找到该记忆卡片' : '已删除卡片');
             } catch (err) {
               showToast(`删除卡片失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
             }
           }}
           onUpsertLexicon={async (entry) => {
@@ -2569,11 +2707,21 @@ export function App() {
             }
           }}
           onDeleteLexicon={async (id) => {
+            if (!state.daemonStatus.connected) {
+              showToast('本地服务未连接，无法删除词条');
+              return;
+            }
+            setCompanionBusy(`del_lex:${id}`);
             try {
-              await transport.rpc('companion/lexicon/delete', { id });
+              const res = await transport.rpc<{ deleted?: boolean }>('companion/lexicon/delete', {
+                id,
+              });
               await syncCompanionLexicon();
+              showToast(res.deleted === false ? '未找到该词条' : '已删除词条');
             } catch (err) {
               showToast(`删除词条失败: ${err instanceof Error ? err.message : String(err)}`);
+            } finally {
+              setCompanionBusy(null);
             }
           }}
           onMaintainLexicon={async () => {
@@ -2644,15 +2792,24 @@ export function App() {
           onToggleVoiceInput={toggleCompanionVoiceInput}
           onOpenPetWindow={() => {
             if (transport.openCompanionPetWindow) {
+              if (petOpeningRef.current) return;
+              petOpeningRef.current = true;
               const onTop = companionSnapshot?.persona.avatar?.petAlwaysOnTop ?? true;
               void transport
                 .openCompanionPetWindow(onTop)
                 .then((opened) => {
-                  if (!opened) setWebPetOpen((v) => !v);
+                  if (opened) {
+                    showToast('已打开桌宠悬浮窗');
+                  } else {
+                    setWebPetOpen((v) => !v);
+                  }
                 })
                 .catch((err) => {
                   showToast(`打开桌宠失败: ${err instanceof Error ? err.message : String(err)}`);
                   setWebPetOpen((v) => !v);
+                })
+                .finally(() => {
+                  petOpeningRef.current = false;
                 });
             } else {
               setWebPetOpen((v) => !v);
@@ -2663,6 +2820,107 @@ export function App() {
               ? (kind) => transport.pickAvatarAsset!(kind)
               : undefined
           }
+          onPreviewAvatarPath={(kind, modelPath) =>
+            setAvatarPreviewOverride(kind ? { kind, modelPath } : null)
+          }
+          onSkipOnboarding={async () => {
+            if (!state.daemonStatus.connected) return;
+            try {
+              const snap = await transport.rpc<CompanionSnapshot>('companion/update', {
+                onboardingCompleted: true,
+              });
+              setCompanionSnapshot(snap);
+            } catch {
+              // Keep local dismissal even if background persist fails.
+            }
+          }}
+          onCompleteOnboarding={async (payload) => {
+            setCompanionBusy('onboarding');
+            try {
+              const snap = await transport.rpc<CompanionSnapshot>(
+                'companion/update',
+                payload.personaPatch,
+              );
+              setCompanionSnapshot(snap);
+              setAvatarPreviewOverride(null);
+              if (payload.userProfileMd) {
+                await transport.rpc('companion/profile/update', {
+                  userProfileMd: payload.userProfileMd,
+                });
+                setCompanionProfileMd(payload.userProfileMd);
+              }
+              if (payload.boundariesNote) {
+                const relRes = await transport.rpc<{ relationship: CompanionRelationshipState }>(
+                  'companion/relationship/update',
+                  { boundariesNote: payload.boundariesNote },
+                );
+                setCompanionSnapshot((cur) =>
+                  cur ? { ...cur, relationship: relRes.relationship } : cur,
+                );
+              }
+              showToast('伴侣设定已保存');
+              if (payload.starterPrompt) {
+                try {
+                  let tid = companionThreadIdRef.current || snap.persona.threadId || '';
+                  if (!tid) {
+                    const ensure = await transport.rpc<{
+                      workspaceDir?: string;
+                      threadId?: string;
+                      needsCreate?: boolean;
+                    }>('companion/ensure_thread', {});
+                    if (ensure.threadId && !ensure.needsCreate) {
+                      tid = ensure.threadId;
+                    } else {
+                      const cwd = ensure.workspaceDir || snap.workspaceDir || '';
+                      const started = await transport.rpc<{ threadId: string; cwd?: string }>(
+                        'thread/start',
+                        {
+                          cwd,
+                          clientOperationId: makeClientOperationId('compthread'),
+                        },
+                      );
+                      tid = started.threadId;
+                      await transport
+                        .rpc('companion/update', { threadId: tid })
+                        .catch(() => undefined);
+                      dispatch({
+                        type: 'RPC_EVENT',
+                        method: 'thread/started',
+                        params: { threadId: tid, cwd: started.cwd || cwd },
+                      });
+                    }
+                    setCompanionThreadId(tid);
+                  } else {
+                    await ensureThreadResumedBeforeTurn({
+                      threadId: tid,
+                      isActive: Boolean(stateRef.current.activeThreads[tid]),
+                      rpc: (method, params) => transport.rpc(method, params),
+                    });
+                  }
+                  dispatch({
+                    type: 'APPEND_OPTIMISTIC_USER_ITEM',
+                    threadId: tid,
+                    text: payload.starterPrompt,
+                  });
+                  await transport.rpc('turn/start', {
+                    threadId: tid,
+                    text: payload.starterPrompt,
+                    clientOperationId: makeClientOperationId('compturn'),
+                  });
+                } catch (sendErr) {
+                  showToast(
+                    `设定已保存，但发送开场白失败: ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`,
+                  );
+                }
+              }
+            } catch (err) {
+              showToast(`保存伴侣设定失败: ${err instanceof Error ? err.message : String(err)}`);
+              throw err;
+            } finally {
+              setCompanionBusy(null);
+            }
+          }}
+          onShowToast={showToast}
           hasUpdateAvailable={hasAnyUpdate(updateReport)}
           onOpenUpdateModal={openUpdateModal}
           jumpRequest={companionJumpRequest}
@@ -2789,6 +3047,7 @@ export function App() {
           }}
           onRenameWorkspace={(ws, name) => handleRenameWorkspace(ws, name)}
           onRemoveWorkspace={(ws) => void handleRemoveWorkspace(ws)}
+          onDeleteThread={handleDeleteThread}
           onSelectThread={handleSelectThread}
           onSelectNode={handleSelectNode}
           onSelectRemoteSession={handleSelectRemoteSession}
@@ -2860,8 +3119,8 @@ export function App() {
                 jobs: eRes.jobs ?? [],
                 configured: Boolean(eRes.configured),
               });
-            } catch {
-              // ignore
+            } catch (err) {
+              showToast(`刷新任务失败: ${err instanceof Error ? err.message : String(err)}`);
             }
           }}
           onRefreshIdeas={() => {
@@ -2908,36 +3167,59 @@ export function App() {
             }
           }}
           onCreateTask={async (payload) => {
-            await transport.rpc('task/create', {
-              prompt: payload.prompt,
-              clientOperationId: makeClientOperationId('task'),
-              ...(payload.scheduleKind === 'interval'
-                ? { intervalSeconds: payload.intervalSeconds }
-                : { cronExpr: payload.cronExpr }),
-            });
-            const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
-            if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+            try {
+              await transport.rpc('task/create', {
+                prompt: payload.prompt,
+                clientOperationId: makeClientOperationId('task'),
+                ...(payload.scheduleKind === 'interval'
+                  ? { intervalSeconds: payload.intervalSeconds }
+                  : { cronExpr: payload.cronExpr }),
+              });
+              const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
+              if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+              showToast('已创建定时任务');
+            } catch (err) {
+              showToast(`创建任务失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }}
           onTaskAction={async (action, jobId) => {
-            const params =
-              action === 'run-now'
-                ? { jobId, clientOperationId: makeClientOperationId('runnow') }
-                : { jobId };
-            await transport.rpc(`task/${action}`, params);
-            const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
-            if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+            try {
+              const params =
+                action === 'run-now'
+                  ? { jobId, clientOperationId: makeClientOperationId('runnow') }
+                  : { jobId };
+              await transport.rpc(`task/${action}`, params);
+              const tRes = await transport.rpc<{ tasks?: TaskSummary[] }>('task/list', {});
+              if (tRes.tasks) dispatch({ type: 'SET_TASKS', tasks: tRes.tasks });
+              const label =
+                action === 'run-now'
+                  ? '已触发立即执行'
+                  : action === 'pause'
+                    ? '已暂停任务'
+                    : action === 'resume'
+                      ? '已恢复任务'
+                      : '已取消任务';
+              showToast(label);
+            } catch (err) {
+              showToast(`操作任务失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }}
           onCancelExperiment={async (jobId) => {
-            await transport.rpc('experiment/cancel', { jobId });
-            const eRes = await transport.rpc<{ jobs?: ExperimentJob[]; configured?: boolean }>(
-              'experiment/list',
-              {},
-            );
-            dispatch({
-              type: 'SET_EXPERIMENTS',
-              jobs: eRes.jobs ?? [],
-              configured: Boolean(eRes.configured),
-            });
+            try {
+              await transport.rpc('experiment/cancel', { jobId });
+              const eRes = await transport.rpc<{ jobs?: ExperimentJob[]; configured?: boolean }>(
+                'experiment/list',
+                {},
+              );
+              dispatch({
+                type: 'SET_EXPERIMENTS',
+                jobs: eRes.jobs ?? [],
+                configured: Boolean(eRes.configured),
+              });
+              showToast('已请求取消实验');
+            } catch (err) {
+              showToast(`取消实验失败: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }}
           onSaveConfig={async (payload) => {
             try {

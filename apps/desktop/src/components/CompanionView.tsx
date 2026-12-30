@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   ArrowUp,
@@ -83,8 +83,10 @@ import {
   timelineKindLabel,
   unitToMeterPercent,
 } from '../lib/companion';
+import { shouldShowCompanionOnboarding } from '../lib/companionOnboarding';
 import { formatRelativeTime } from '../lib/state';
 import { CompanionAvatarStage } from './CompanionAvatarStage';
+import { CompanionOnboarding } from './CompanionOnboarding';
 import { ChatJumpRail, ChatOutlinePopover, ChatSearchBar } from './ChatNavigator';
 import { MarkdownView } from './MarkdownView';
 
@@ -199,11 +201,29 @@ interface CompanionViewProps {
   voiceListening?: boolean;
   webPetOpen?: boolean;
   onToggleWebPet?: () => void;
-  onSpeakMessage?: (messageId: string, text: string) => void;
+  onSpeakMessage?: (
+    messageId: string,
+    text: string,
+    overrideAvatar?: {
+      voiceProvider?: string;
+      voiceId?: string;
+      ttsModel?: string;
+      ttsSpeed?: number;
+    },
+  ) => void;
   onStopSpeaking?: () => void;
   onToggleVoiceInput?: () => void;
   onOpenPetWindow?: () => void;
   onPickAvatarAsset?: (kind: 'image' | 'custom_2d_dir' | 'live2d') => Promise<string | null>;
+  onPreviewAvatarPath?: (kind: string, path: string) => void;
+  onCompleteOnboarding?: (payload: {
+    personaPatch: Record<string, unknown>;
+    userProfileMd: string;
+    boundariesNote: string;
+    starterPrompt?: string;
+  }) => Promise<void>;
+  onSkipOnboarding?: () => Promise<void> | void;
+  onShowToast?: (message: string) => void;
   hasUpdateAvailable?: boolean;
   onOpenUpdateModal?: () => void;
   jumpRequest?: { itemId: string; nonce: number } | null;
@@ -255,6 +275,8 @@ export function CompanionView(props: CompanionViewProps) {
   const highlightTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const snapshotRef = useRef<CompanionSnapshot | null>(snapshot);
+  snapshotRef.current = snapshot;
   const [dragOver, setDragOver] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<DraftImageAttachment | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -265,6 +287,9 @@ export function CompanionView(props: CompanionViewProps) {
   const [highlightedNavId, setHighlightedNavId] = useState<string | null>(null);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
   const [activeTurnIndex, setActiveTurnIndex] = useState(1);
+  const [forceOnboarding, setForceOnboarding] = useState(false);
+  const [localOnboardingSkipped, setLocalOnboardingSkipped] = useState(false);
+  const [pickingAvatar, setPickingAvatar] = useState(false);
 
   // Soul / Persona form state
   const [name, setName] = useState('');
@@ -336,14 +361,19 @@ export function CompanionView(props: CompanionViewProps) {
   const [studyPath, setStudyPath] = useState('');
   const [noteTab, setNoteTab] = useState<'facts' | 'reflections' | 'summary'>('reflections');
 
+  const personaId = snapshot?.persona.id;
+  const personaRevision = snapshot?.persona.revision;
+  const personaUpdatedAtMs = snapshot?.persona.updatedAtMs;
+
   useEffect(() => {
-    if (!snapshot) return;
-    const p = snapshot.persona;
+    const cur = snapshotRef.current;
+    if (!cur) return;
+    const p = cur.persona;
     setName(p.name);
     setUserCallName(p.userCallName);
     setRelationshipStyle(p.relationshipStyle);
-    setSoulMd(snapshot.soulMd);
-    setWorldviewMd(snapshot.worldviewMd);
+    setSoulMd(cur.soulMd);
+    setWorldviewMd(cur.worldviewMd);
     setLifeLoopEnabled(p.lifeLoopEnabled);
     setLifeTickMinutes(p.lifeTickMinutes);
     setQuietHoursStart(p.quietHoursStart);
@@ -370,7 +400,7 @@ export function CompanionView(props: CompanionViewProps) {
     setAsrModel(av?.asrModel || 'whisper-1');
     setAsrBaseUrl(av?.asrBaseUrl || '');
     setPetAlwaysOnTop(av?.petAlwaysOnTop ?? true);
-  }, [snapshot?.persona.revision, snapshot?.persona.updatedAtMs, snapshot]);
+  }, [personaId, personaRevision, personaUpdatedAtMs]);
 
   useEffect(() => {
     if (!snapshot?.relationship) return;
@@ -383,17 +413,30 @@ export function CompanionView(props: CompanionViewProps) {
   }, [userProfileMd]);
 
   const items = threadData?.items || [];
-  const visibleItems = items.filter(
-    (it) => it.kind === 'user' || it.kind === 'assistant' || it.kind === 'notice',
+  const visibleItems = useMemo(
+    () =>
+      items.filter(
+        (it) => it.kind === 'user' || it.kind === 'assistant' || it.kind === 'notice',
+      ),
+    [items],
   );
-  const turnOutline = buildTurnOutline(visibleItems);
-  const turnIndexByItemId = new Map<string, number>();
-  for (const t of turnOutline) turnIndexByItemId.set(t.itemId, t.index);
-  const searchMatches = searchPlainItems(visibleItems, searchQuery, searchRoleFilter);
-  const searchHitNavIds = new Set<string>();
-  if (searchOpen && searchQuery.trim()) {
-    for (const m of searchMatches) searchHitNavIds.add(m.navId);
-  }
+  const turnOutline = useMemo(() => buildTurnOutline(visibleItems), [visibleItems]);
+  const turnIndexByItemId = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const t of turnOutline) m.set(t.itemId, t.index);
+    return m;
+  }, [turnOutline]);
+  const searchMatches = useMemo(
+    () => searchPlainItems(visibleItems, searchQuery, searchRoleFilter),
+    [searchQuery, searchRoleFilter, visibleItems],
+  );
+  const searchHitNavIds = useMemo(() => {
+    const s = new Set<string>();
+    if (searchOpen && searchQuery.trim()) {
+      for (const m of searchMatches) s.add(m.navId);
+    }
+    return s;
+  }, [searchMatches, searchOpen, searchQuery]);
   const isRunning = Boolean(threadData?.running);
   const canSend =
     daemonStatus.connected && (draft.trim().length > 0 || draftImages.length > 0);
@@ -565,6 +608,48 @@ export function CompanionView(props: CompanionViewProps) {
     props.onAddImages(files);
   };
 
+  const buildAvatarPayload = (overrides?: Partial<{
+    kind: string;
+    modelPath: string;
+    autoSpeak: boolean;
+  }>) => ({
+    kind: overrides?.kind ?? avatarKind,
+    modelPath: (overrides?.modelPath ?? avatarModelPath).trim(),
+    voiceProvider,
+    voiceId: voiceId.trim(),
+    ttsModel: ttsModel.trim() || 'tts-1',
+    ttsBaseUrl: ttsBaseUrl.trim(),
+    ttsSpeed: Math.max(0.5, Math.min(2.0, Number(ttsSpeed) || 1.0)),
+    autoSpeak: overrides?.autoSpeak ?? autoSpeak,
+    asrProvider,
+    asrModel: asrModel.trim() || 'whisper-1',
+    asrBaseUrl: asrBaseUrl.trim(),
+    petAlwaysOnTop,
+  });
+
+  const handlePickAvatarAsset = async (pickKind: 'image' | 'custom_2d_dir' | 'live2d') => {
+    if (!props.onPickAvatarAsset || pickingAvatar) return;
+    setPickingAvatar(true);
+    try {
+      const picked = await props.onPickAvatarAsset(pickKind);
+      if (!picked) return;
+      const nextKind = pickKind === 'live2d' ? 'live2d' : 'custom_2d';
+      setAvatarKind(nextKind);
+      setAvatarModelPath(picked);
+      props.onPreviewAvatarPath?.(nextKind, picked);
+      if (daemonStatus.connected) {
+        await props.onUpdatePersona({
+          avatar: buildAvatarPayload({ kind: nextKind, modelPath: picked }),
+        });
+        props.onPreviewAvatarPath?.('', '');
+      } else {
+        props.onShowToast?.('已选择本地形象路径，连接本地服务后可保存生效');
+      }
+    } finally {
+      setPickingAvatar(false);
+    }
+  };
+
   const handleSaveSoul = async (e: React.FormEvent) => {
     e.preventDefault();
     await props.onUpdatePersona({
@@ -588,26 +673,17 @@ export function CompanionView(props: CompanionViewProps) {
         provider: bgProvider.trim(),
         model: bgModel.trim(),
       },
-      avatar: {
-        kind: avatarKind,
-        modelPath: avatarModelPath.trim(),
-        voiceProvider,
-        voiceId: voiceId.trim(),
-        ttsModel: ttsModel.trim() || 'tts-1',
-        ttsBaseUrl: ttsBaseUrl.trim(),
-        ttsSpeed: Math.max(0.5, Math.min(2.0, Number(ttsSpeed) || 1.0)),
-        autoSpeak,
-        asrProvider,
-        asrModel: asrModel.trim() || 'whisper-1',
-        asrBaseUrl: asrBaseUrl.trim(),
-        petAlwaysOnTop,
-      },
+      avatar: buildAvatarPayload(),
     });
+    props.onPreviewAvatarPath?.('', '');
   };
 
   const handleSubmitCard = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newCardTitle.trim() && !newCardRaw.trim()) return;
+    if (!newCardTitle.trim() && !newCardRaw.trim()) {
+      props.onShowToast?.('请先填写卡片标题或原始材料');
+      return;
+    }
     await props.onUpsertCard({
       kind: newCardKind,
       title: newCardTitle.trim() || newCardRaw.trim().slice(0, 24),
@@ -627,7 +703,10 @@ export function CompanionView(props: CompanionViewProps) {
 
   const handleSubmitLexicon = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!lexCanonical.trim()) return;
+    if (!lexCanonical.trim()) {
+      props.onShowToast?.('请先填写规范概念名');
+      return;
+    }
     await props.onUpsertLexicon({
       canonical: lexCanonical.trim(),
       layer: lexLayer,
@@ -662,6 +741,18 @@ export function CompanionView(props: CompanionViewProps) {
 
   const handleSubmitStudy = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (studyMode === 'text' && !studyText.trim()) {
+      props.onShowToast?.('请先粘贴要学习的正文内容');
+      return;
+    }
+    if (studyMode === 'url' && !studyUrl.trim()) {
+      props.onShowToast?.('请先填写网页链接');
+      return;
+    }
+    if ((studyMode === 'file' || studyMode === 'directory') && !studyPath.trim()) {
+      props.onShowToast?.(studyMode === 'file' ? '请先选择本地文件' : '请先选择本地文件夹');
+      return;
+    }
     await props.onAddStudy({
       sourceKind: studyMode,
       title: studyTitle.trim() || undefined,
@@ -690,6 +781,41 @@ export function CompanionView(props: CompanionViewProps) {
       setStudyPath(picked);
     }
   };
+
+  const showOnboarding =
+    Boolean(props.onCompleteOnboarding) &&
+    daemonStatus.connected &&
+    snapshot !== null &&
+    (forceOnboarding ||
+      shouldShowCompanionOnboarding(snapshot, visibleItems.length, localOnboardingSkipped));
+
+  if (showOnboarding && snapshot) {
+    return (
+      <CompanionOnboarding
+        snapshot={snapshot}
+        userProfileMd={userProfileMd}
+        loadedAvatarAsset={loadedAvatarAsset}
+        busy={busyAction === 'onboarding'}
+        onSwitchToDev={props.onSwitchToDev}
+        onSkip={() => {
+          const wasForced = forceOnboarding;
+          setLocalOnboardingSkipped(true);
+          setForceOnboarding(false);
+          props.onPreviewAvatarPath?.('', '');
+          if (!wasForced) {
+            void props.onSkipOnboarding?.();
+          }
+        }}
+        onPickAvatarAsset={props.onPickAvatarAsset}
+        onPreviewAvatarPath={props.onPreviewAvatarPath}
+        onComplete={async (payload) => {
+          await props.onCompleteOnboarding?.(payload);
+          setForceOnboarding(false);
+          setLocalOnboardingSkipped(true);
+        }}
+      />
+    );
+  }
 
   return (
     <div className={`companion-shell ${drawerOpen ? '' : 'drawer-collapsed'}`}>
@@ -1275,6 +1401,18 @@ export function CompanionView(props: CompanionViewProps) {
           <div className="companion-drawer-body">
             {drawerTab === 'soul' && (
               <div className="companion-stack">
+                <div className="companion-card-head">
+                  <span>人设与设置</span>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    disabled={!daemonStatus.connected || !snapshot}
+                    onClick={() => setForceOnboarding(true)}
+                  >
+                    <Sparkles size={12} />
+                    <span>设定向导</span>
+                  </button>
+                </div>
               <form className="companion-form" onSubmit={(e) => void handleSaveSoul(e)}>
                 <label className="companion-field">
                   <span>她的名字</span>
@@ -1526,34 +1664,28 @@ export function CompanionView(props: CompanionViewProps) {
                               <button
                                 type="button"
                                 className="btn btn-xs btn-ghost"
-                                onClick={async () => {
-                                  const picked = await props.onPickAvatarAsset?.('image');
-                                  if (picked) setAvatarModelPath(picked);
-                                }}
+                                disabled={pickingAvatar}
+                                onClick={() => void handlePickAvatarAsset('image')}
                               >
-                                选择单张图片
+                                {pickingAvatar ? '选择中…' : '选择单张图片'}
                               </button>
                               <button
                                 type="button"
                                 className="btn btn-xs btn-ghost"
-                                onClick={async () => {
-                                  const picked = await props.onPickAvatarAsset?.('custom_2d_dir');
-                                  if (picked) setAvatarModelPath(picked);
-                                }}
+                                disabled={pickingAvatar}
+                                onClick={() => void handlePickAvatarAsset('custom_2d_dir')}
                               >
-                                选择差分目录
+                                {pickingAvatar ? '选择中…' : '选择差分目录'}
                               </button>
                             </>
                           ) : (
                             <button
                               type="button"
                               className="btn btn-xs btn-ghost"
-                              onClick={async () => {
-                                const picked = await props.onPickAvatarAsset?.('live2d');
-                                if (picked) setAvatarModelPath(picked);
-                              }}
+                              disabled={pickingAvatar}
+                              onClick={() => void handlePickAvatarAsset('live2d')}
                             >
-                              选择 .model3.json
+                              {pickingAvatar ? '选择中…' : '选择 .model3.json'}
                             </button>
                           )}
                         </div>
@@ -1638,6 +1770,12 @@ export function CompanionView(props: CompanionViewProps) {
                               props.onSpeakMessage?.(
                                 'preview',
                                 `你好，我是${name || companionName}，很高兴陪在你身边。`,
+                                {
+                                  voiceProvider,
+                                  voiceId: voiceId.trim(),
+                                  ttsModel: ttsModel.trim() || 'tts-1',
+                                  ttsSpeed: Math.max(0.5, Math.min(2.0, Number(ttsSpeed) || 1.0)),
+                                },
                               )
                             }
                           >
@@ -1704,6 +1842,14 @@ export function CompanionView(props: CompanionViewProps) {
                       <span>打开桌宠悬浮窗</span>
                     </button>
                   </div>
+
+                  <button
+                    type="submit"
+                    className="btn btn-sm btn-primary"
+                    disabled={!daemonStatus.connected || busyAction === 'save_soul'}
+                  >
+                    {busyAction === 'save_soul' ? '保存中…' : '保存形象与语音'}
+                  </button>
                 </div>
               </form>
               {snapshot?.relationship && (
@@ -2038,6 +2184,7 @@ export function CompanionView(props: CompanionViewProps) {
                                 <button
                                   type="button"
                                   className="icon-btn"
+                                  disabled={!daemonStatus.connected || Boolean(busyAction)}
                                   onClick={() => void props.onDeleteCard(card.id)}
                                   title="删除卡片"
                                   aria-label="删除卡片"
@@ -2238,6 +2385,7 @@ export function CompanionView(props: CompanionViewProps) {
                                 <button
                                   type="button"
                                   className="icon-btn"
+                                  disabled={!daemonStatus.connected || Boolean(busyAction)}
                                   onClick={() => void props.onDeleteLexicon(entry.id)}
                                   aria-label="删除词条"
                                 >
@@ -2340,7 +2488,10 @@ export function CompanionView(props: CompanionViewProps) {
                           type="button"
                           className="btn btn-xs btn-primary"
                           onClick={() => {
-                            if (!newMemSummary.trim()) return;
+                            if (!newMemSummary.trim()) {
+                              props.onShowToast?.('请先输入记忆内容');
+                              return;
+                            }
                             void props
                               .onUpsertMemory({ kind: newMemKind, summary: newMemSummary.trim() })
                               .then(() => setNewMemSummary(''));
@@ -2382,6 +2533,7 @@ export function CompanionView(props: CompanionViewProps) {
                                 <button
                                   type="button"
                                   className="icon-btn"
+                                  disabled={!daemonStatus.connected || Boolean(busyAction)}
                                   onClick={() => void props.onDeleteMemory(ep.id)}
                                   title="删除记忆"
                                   aria-label="删除记忆"
@@ -2426,7 +2578,10 @@ export function CompanionView(props: CompanionViewProps) {
                           type="button"
                           className="btn btn-xs btn-primary"
                           onClick={() => {
-                            if (!msTitle.trim()) return;
+                            if (!msTitle.trim()) {
+                              props.onShowToast?.('请先填写里程碑标题');
+                              return;
+                            }
                             void props
                               .onUpsertMilestone({
                                 title: msTitle.trim(),
@@ -2453,6 +2608,7 @@ export function CompanionView(props: CompanionViewProps) {
                             <button
                               type="button"
                               className="icon-btn"
+                              disabled={!daemonStatus.connected || Boolean(busyAction)}
                               onClick={() => void props.onDeleteMilestone(m.id)}
                               aria-label="删除里程碑"
                             >
@@ -2646,6 +2802,7 @@ export function CompanionView(props: CompanionViewProps) {
                             <button
                               type="button"
                               className="icon-btn"
+                              disabled={!daemonStatus.connected || Boolean(busyAction)}
                               onClick={() => void props.onRemoveStudy(doc.docId)}
                               aria-label="移除资料"
                             >

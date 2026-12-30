@@ -144,16 +144,33 @@ function speakWithBrowser(
   }
 
   let phase = 0;
+  let finished = false;
+  let safetyTimer: number | null = null;
   const clearCadence = () => {
     if (timer !== null) {
       window.clearInterval(timer);
       timer = null;
     }
+    if (safetyTimer !== null) {
+      window.clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
     opts.onMouthLevel?.(0);
   };
+  const finishOnce = () => {
+    if (finished) return;
+    finished = true;
+    clearCadence();
+    if (!stopped) opts.onDone?.();
+  };
+
+  const maxMs = Math.min(60000, Math.max(8000, cleanText.length * 450));
+  safetyTimer = window.setTimeout(() => {
+    finishOnce();
+  }, maxMs);
 
   utter.onstart = () => {
-    if (stopped) return;
+    if (stopped || finished) return;
     timer = window.setInterval(() => {
       phase += 0.55;
       const lvl = 0.28 + Math.abs(Math.sin(phase)) * 0.62;
@@ -161,18 +178,21 @@ function speakWithBrowser(
     }, 85);
   };
   utter.onend = () => {
-    clearCadence();
-    if (!stopped) opts.onDone?.();
+    finishOnce();
   };
-  utter.onerror = () => {
-    clearCadence();
-    if (!stopped) opts.onDone?.();
+  utter.onerror = (ev) => {
+    const errCode = (ev as { error?: string } | undefined)?.error;
+    if (!stopped && errCode && errCode !== 'canceled' && errCode !== 'interrupted') {
+      opts.onError?.(`浏览器语音朗读失败 (${errCode})`);
+    }
+    finishOnce();
   };
   synth.speak(utter);
 
   return {
     stop: () => {
       stopped = true;
+      finished = true;
       clearCadence();
       try {
         synth.cancel();

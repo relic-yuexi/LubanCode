@@ -774,6 +774,8 @@ export function createInitialStudioState(
     },
     daemonStatus: { connected: false },
     workspaces: [],
+    hiddenWorkspaceKeys: [],
+    hiddenWorkspacePaths: [],
     workspaceInspects: {},
     threads: [],
     activeThreads: {},
@@ -839,11 +841,17 @@ export type StudioAction =
   | { type: 'SET_COMPOSER_REASONING_EFFORT'; paneId?: PaneId; effort: string }
   | { type: 'SET_DAEMON_STATUS'; status: DaemonStatus }
   | { type: 'SET_ERROR'; error: string | null }
-  | { type: 'SET_WORKSPACES'; workspaces: WorkspaceSummary[] }
+  | {
+      type: 'SET_WORKSPACES';
+      workspaces: WorkspaceSummary[];
+      hiddenWorkspaceKeys?: string[];
+      hiddenWorkspacePaths?: string[];
+    }
   | { type: 'UPSERT_WORKSPACE'; workspace: WorkspaceSummary }
-  | { type: 'REMOVE_WORKSPACE'; workspaceKey: string }
+  | { type: 'REMOVE_WORKSPACE'; workspaceKey: string; rootPath?: string }
   | { type: 'SET_WORKSPACE_INSPECT'; workspaceKey: string; inspect: WorkspaceInspectResult }
   | { type: 'SET_THREADS'; threads: ThreadSummary[] }
+  | { type: 'REMOVE_THREAD'; threadId: string }
   | { type: 'SET_ACTIVE_THREADS'; active: ActiveThreadEntry[] }
   | {
       type: 'HYDRATE_THREAD_HISTORY';
@@ -1171,26 +1179,57 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
     case 'SET_ERROR':
       return { ...state, lastError: action.error };
     case 'SET_WORKSPACES':
-      return { ...state, workspaces: action.workspaces };
+      return {
+        ...state,
+        workspaces: action.workspaces,
+        hiddenWorkspaceKeys: action.hiddenWorkspaceKeys ?? state.hiddenWorkspaceKeys,
+        hiddenWorkspacePaths: action.hiddenWorkspacePaths ?? state.hiddenWorkspacePaths,
+      };
     case 'UPSERT_WORKSPACE': {
       const idx = state.workspaces.findIndex((w) => w.workspaceKey === action.workspace.workspaceKey);
       const next = state.workspaces.slice();
       if (idx >= 0) next[idx] = { ...next[idx], ...action.workspace };
       else next.unshift(action.workspace);
-      return { ...state, workspaces: next };
+      const normRoot = normalizePath(action.workspace.rootPath).toLowerCase();
+      return {
+        ...state,
+        workspaces: next,
+        hiddenWorkspaceKeys: state.hiddenWorkspaceKeys.filter(
+          (k) => k !== action.workspace.workspaceKey,
+        ),
+        hiddenWorkspacePaths: normRoot
+          ? state.hiddenWorkspacePaths.filter((p) => normalizePath(p).toLowerCase() !== normRoot)
+          : state.hiddenWorkspacePaths,
+      };
     }
-    case 'REMOVE_WORKSPACE':
+    case 'REMOVE_WORKSPACE': {
+      const existing = state.workspaces.find((w) => w.workspaceKey === action.workspaceKey);
+      const rootPath = action.rootPath || existing?.rootPath;
+      const nextHiddenKeys = state.hiddenWorkspaceKeys.includes(action.workspaceKey)
+        ? state.hiddenWorkspaceKeys
+        : [...state.hiddenWorkspaceKeys, action.workspaceKey];
+      const normRoot = normalizePath(rootPath).toLowerCase();
+      const nextHiddenPaths =
+        rootPath &&
+        !state.hiddenWorkspacePaths.some((p) => normalizePath(p).toLowerCase() === normRoot)
+          ? [...state.hiddenWorkspacePaths, rootPath]
+          : state.hiddenWorkspacePaths;
       return {
         ...state,
         workspaces: state.workspaces.filter((w) => w.workspaceKey !== action.workspaceKey),
+        hiddenWorkspaceKeys: nextHiddenKeys,
+        hiddenWorkspacePaths: nextHiddenPaths,
         selectedWorkspaceKey:
           state.selectedWorkspaceKey === action.workspaceKey ? undefined : state.selectedWorkspaceKey,
       };
+    }
     case 'SET_WORKSPACE_INSPECT':
       return {
         ...state,
         workspaceInspects: { ...state.workspaceInspects, [action.workspaceKey]: action.inspect },
       };
+    case 'REMOVE_THREAD':
+      return removeThreadFromState(state, action.threadId);
     case 'SET_THREADS': {
       if (state.threads.length === action.threads.length) {
         let same = true;
@@ -1425,6 +1464,32 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
   }
 }
 
+function removeThreadFromState(state: StudioState, threadId: string): StudioState {
+  if (!threadId) return state;
+  const nextActive = { ...state.activeThreads };
+  delete nextActive[threadId];
+  const nextThreadData = { ...state.threadData };
+  delete nextThreadData[threadId];
+  const nextPrimary =
+    state.panes.primary.targetType === 'local' && state.panes.primary.threadId === threadId
+      ? { targetType: 'empty' as const }
+      : state.panes.primary;
+  const nextSecondary =
+    state.panes.secondary.targetType === 'local' && state.panes.secondary.threadId === threadId
+      ? { targetType: 'empty' as const }
+      : state.panes.secondary;
+  return {
+    ...state,
+    threads: state.threads.filter((t) => t.threadId !== threadId),
+    activeThreads: nextActive,
+    threadData: nextThreadData,
+    panes: {
+      primary: nextPrimary,
+      secondary: nextSecondary,
+    },
+  };
+}
+
 function reduceRpcEvent(
   state: StudioState,
   method: string,
@@ -1493,14 +1558,7 @@ function reduceRpcEvent(
 
     case 'thread/deleted': {
       const threadId = String(params.threadId ?? '');
-      if (!threadId) return state;
-      const nextActive = { ...state.activeThreads };
-      delete nextActive[threadId];
-      return {
-        ...state,
-        threads: state.threads.filter((t) => t.threadId !== threadId),
-        activeThreads: nextActive,
-      };
+      return removeThreadFromState(state, threadId);
     }
 
     case 'thread/stopped': {

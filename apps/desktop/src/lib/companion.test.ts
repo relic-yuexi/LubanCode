@@ -61,8 +61,14 @@ describe('companion helpers', () => {
       { threadId: 't-dev', cwd: '/home/alice/repo' },
       { threadId: 't-comp', cwd: dir },
       { threadId: 't-comp-id', cwd: '/other' },
+      { threadId: 't-hidden-key', workspaceKey: 'ws-removed', cwd: '/some/dir' },
+      { threadId: 't-hidden-path', cwd: '/home/alice/removed/sub' },
     ];
-    expect(filterDevThreads(threads, dir, 't-comp-id').map((t) => t.threadId)).toEqual(['t-dev']);
+    expect(
+      filterDevThreads(threads, dir, 't-comp-id', ['ws-removed'], ['/home/alice/removed']).map(
+        (t) => t.threadId,
+      ),
+    ).toEqual(['t-dev']);
   });
 
   it('maps cognitive meters, card metadata, lexicon layers, and relationship labels', () => {
