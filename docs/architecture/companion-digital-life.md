@@ -1,6 +1,6 @@
 # 数字生命伴侣（Companion Mode）
 
-[文档首页](../README.md) · [架构总览](README.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md)
+[文档首页](../README.md) · [架构总览](README.md) · [认知、情感与记忆演进设计](companion-cognitive-affective-design.md) · [多项目 Studio 与 Tauri v2](multi-project-studio-tauri.md) · [Context 信号与 Idea Inbox](context-signal-and-ideas.md)
 
 Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之上，提供一个**专一、持久、可自主学习与拥有生活节律**的数字生命伴侣空间。开发模式（Dev Mode）与伴侣模式（Companion Mode）在工作区、工具面、人格提示词与记忆账本上严格隔离。
 
@@ -9,13 +9,13 @@ Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之�
 - **专一伴侣交互**：Studio 界面面向单一专属伴侣（默认 `id = "default"`），不引入多角色花名册噪音；底层存储仍采用 `<state_root>/companions/<id>/` 目录结构，保留扩展空间。
 - **可选独立轻量后台模型**：支持为记忆蒸馏、章节研读、日记撰述与生活节律单独指定 Provider / Model（并受 `dailyBackgroundCallLimit` 约束）；未配置或不可用时自动回退至主模型。
 - **严格隔离开发模式**：伴侣会话使用独立的 `workspace/` 目录与空 `ToolRegistry`（无文件写入或命令执行工具），并从开发模式的 `workspace/list` 与会话列表过滤。
-- **分期演进**：当前交付 Phase 1 + Phase 2 核心底座（灵魂/三观、四层记忆与日记、主动研读书架、Life Loop 与 Studio 伴侣视图）；Phase 3 预留 2D/Live2D 渲染、桌宠窗口与 TTS/ASR 语音字段。
+- **分期演进**：已完成 Phase 1 + Phase 2 核心底座（灵魂/三观、四层记忆与日记、主动研读书架、Life Loop 与 Studio 伴侣视图）、Phase 2.5–2.7（认知情感、卡片盒记忆、中英受控词表、关系阶段与记忆只读工具）以及 Phase 3（内置 2D 动态立绘、自定义 2D/差分目录、Live2D 模型描述桥接、Tauri v2 无边框置顶桌宠悬浮窗与浏览器/OpenAI 兼容 TTS/ASR 语音）。
 
 ## 2. 目录布局
 
 ```text
 <state_root>/companions/<id>/
-  persona.json                    # 身份、节奏、静音时段、主动打招呼预算、后台模型与 avatar 预留字段
+  persona.json                    # 身份、节奏、静音时段、主动打招呼预算、后台模型与 avatar/voice/pet 配置
   soul.md                         # 人格特质、口吻、边界与相处方式
   worldview.md                    # 三观、价值取向、思考视角
   memories/
@@ -41,7 +41,7 @@ Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之�
 
 ## 3. 前缀缓存友好的提示词注入与隔离
 
-1. **会话装配隔离**：`assistant_host.cpp` 的 `assembly_factory` 在检测到 `cwd_utf8` 等于伴侣 `workspace/` 目录时，注入空 `ToolRegistry` 与 `BuildBaseSystemPrompt()`（由 `persona.json`、`soul.md`、`worldview.md` 生成）。
+1. **会话装配隔离**：`assistant_host.cpp` 的 `assembly_factory` 在检测到 `cwd_utf8` 等于伴侣 `workspace/` 目录时，注入空 `ToolRegistry`（开启 `memoryToolsEnabled` 时仅挂载只读记忆检索工具 `memory_grep` / `memory_open`）与 `BuildBaseSystemPrompt()`（由 `persona.json`、`soul.md`、`worldview.md` 生成）。
 2. **System Prompt 低频刷新**：通过 `app_server::ServerOptions::before_turn_hook`，仅当 `persona.revision` 变化时才调用 `Agent::SetSystemPrompt(...)`，避免普通聊天回合破坏前缀缓存。
 3. **动态上下文按轮追加**：每轮通过 `Agent::SetTurnContext(...)` 注入有界（`<= 6 KiB` UTF-8 安全）的动态上下文，包括本地时间、当前生活状态、`user_profile.md`、里程碑、最新日记摘录、Top-K 相关情景记忆与 Top-K 研读笔记。
 4. **回合后非阻塞蒸馏**：`app_server::ServerOptions::after_turn_hook` 在 `turn/completed` 发布后触发，更新 `lastUserInteractionMs` 并将蒸馏任务投递至 `AssistantCompanionFace` 后台线程，不阻塞前端流式体验。
@@ -78,13 +78,17 @@ Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之�
 
 | 分组 | 方法 | 说明 |
 | --- | --- | --- |
-| 档案 | `companion/get` / `companion/update` / `companion/ensure_thread` | 读取/更新人设、三观、节律、后台模型配置；校验并复用伴侣专属 thread |
+| 档案 | `companion/get` / `companion/update` / `companion/ensure_thread` | 读取/更新人设、三观、节律、后台模型、形象与语音配置；校验并复用伴侣专属 thread |
 | 记忆 | `companion/memory/{list,upsert,delete}` | 情景记忆检索与维护 |
+| 卡片盒 | `companion/card/{list,read,upsert,delete,search}` | 纯文本记忆卡片盒（原始材料、当时思考、双语关键词与 1 跳关联扩散检索） |
+| 词表 | `companion/lexicon/{list,upsert,delete,maintain,rollback}` | 中英双语受控词表增删查、维护与版本回滚 |
+| 关系 | `companion/relationship/{get,update}` | 关系阶段、信任度、共同约定与边界上限 |
 | 画像 | `companion/profile/update` | 更新 `user_profile.md` |
 | 里程碑 | `companion/milestone/{upsert,delete}` | 共同里程碑维护 |
 | 日记 | `companion/diary/{list,read,generate}` | 列表、阅读（校验 `YYYY-MM-DD` 防越界）、生成 |
 | 书架 | `companion/study/{add,list,read,step,remove}` | 入库、进度列表、阅读笔记、推进一章、移除 |
 | 生活 | `companion/life/{state,tick,timeline}` | 查询状态、手动推进一拍、查看轨迹 |
+| 语音 | `companion/voice/{speak,transcribe}` | OpenAI 兼容 TTS（`<= 4 MiB`）与 Whisper 兼容 ASR（`<= 10 MiB`）代理 |
 
 ### 推送事件（经 `AssistantEventHub`）
 
@@ -94,10 +98,18 @@ Companion Mode 在 LubanCode 既有的 `app_server` 与 Studio 桌面宿主之�
 - `companion/study/progress`：书架章节研读完成或进度变更。
 - `companion/proactive`：符合护栏条件的主动问候消息。
 
-## 8. Phase 3 扩展预留（2D/Live2D、桌宠与语音）
+## 8. Phase 3：2D/Live2D 形象、桌宠悬浮窗与语音
 
-`persona.json` 与 `life/state.json` 已预留以下字段，后续无需破坏数据目录结构：
+Phase 3 已在原有目录结构上向后兼容落地（旧 `persona.json` 缺省字段自动补全）：
 
-- `persona.avatar`：`{ kind: "none" | "2d" | "live2d", modelPath, voiceProvider, voiceId }`。
-- `lifeState.mood` 与 `lifeState.expressionTag`：可直接驱动 2D 立绘差分或 Live2D 表情/动作参数。
-- Studio `CompanionView` 右上角头像圆环、桌宠独立窗口（复用 Tauri 多窗口机制）以及 TTS/ASR 插件接入，均可在同一条 `companion/*` 事件流上叠加。
+- **形象配置（`persona.avatar`）**：支持 `kind`（`2d` | `custom_2d` | `live2d` | `none`）、`modelPath`、`runtimePath`、TTS 字段（`voiceProvider`: `browser` | `openai` | `off`、`voiceId`、`ttsModel`、`ttsBaseUrl`、`ttsSpeed` `[0.5, 2.0]`、`autoSpeak`）、ASR 字段（`asrProvider`、`asrModel`、`asrBaseUrl`）及桌宠字段（`petEnabled`、`petAlwaysOnTop`、`petOpacity`）。
+- **渲染舞台（`CompanionAvatarStage`）**：
+  - `2d`：内置高 DPI Canvas 动态立绘，支持自然呼吸、眨眼、鼠标视线跟随、PAD 情绪光环与表情变化、语音口型同步与点击摸头互动。
+  - `custom_2d`：通过 Tauri 原生选择单张立绘图片或表情差分目录（按情绪/说话状态匹配最多 12 张本地图片）。
+  - `live2d`：安全读取本地 `.model3.json` 描述符（父目录 canonical 越界校验，拒绝 `..` 与绝对路径引用），提取纹理预览、表情与动作分组切换芯片。
+- **桌宠悬浮窗**：桌面端通过 Tauri v2 `open_companion_pet_window` 启动无边框、可拖拽、默认置顶的 `companion-pet` 独立窗口（`?mode=pet`），共享后台守护进程单例，支持系统托盘「Toggle Companion Pet」快捷开关、迷你/展开切换、快速语音/文字对话与「回到主窗口」（`luban://companion-focus`）；纯浏览器环境自动降级为右下角浮动迷你桌宠卡片。
+- **TTS / ASR 语音**：默认使用浏览器 Web Speech API（零额外网络依赖）；配置为 `openai` 时经引擎端 `companion/voice/speak`（`cpr::Post` JSON，4 MiB 上限）与 `companion/voice/transcribe`（手动 RFC 2046 multipart，10 MiB 上限）代理，并配合 Web Audio `AnalyserNode` 驱动口型振幅。
+
+## 后续演进
+
+Phase 2.5 – Phase 2.7 的跨学科理论依据（社会学关系动力学、ALMA 三层情感与 ESConv 策略、五维内驱力稳态）、纯文本卡片盒记忆（原始材料 + 当时的思考 + `rg` 搜索与显式关联）以及中英双语受控词表定期维护方案与 H1–H4 猜想，见[伴侣认知、情感、社会学与卡片盒记忆架构设计](companion-cognitive-affective-design.md)。

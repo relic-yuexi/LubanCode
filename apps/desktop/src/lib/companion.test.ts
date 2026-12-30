@@ -1,13 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bigFiveLabel,
+  cardKindLabel,
+  cardLinkRelLabel,
+  driveLabel,
   filterDevThreads,
   filterDevWorkspaces,
   formatBackgroundModelBadge,
   formatQuietHours,
   isCompanionWorkspacePath,
+  lexiconLayerLabel,
+  matchKindLabel,
   moodMeta,
+  padToMeterPercent,
+  relationshipStageLabel,
   studyProgressPercent,
   studyStatusLabel,
+  supportModeLabel,
+  unitToMeterPercent,
 } from './companion';
 
 describe('companion helpers', () => {
@@ -53,5 +63,30 @@ describe('companion helpers', () => {
       { threadId: 't-comp-id', cwd: '/other' },
     ];
     expect(filterDevThreads(threads, dir, 't-comp-id').map((t) => t.threadId)).toEqual(['t-dev']);
+  });
+
+  it('maps cognitive meters, card metadata, lexicon layers, and relationship labels', () => {
+    expect(padToMeterPercent(-1)).toBe(0);
+    expect(padToMeterPercent(0)).toBe(50);
+    expect(padToMeterPercent(1)).toBe(100);
+    expect(padToMeterPercent(2.5)).toBe(100);
+    expect(padToMeterPercent(undefined)).toBe(50);
+    expect(unitToMeterPercent(-0.2)).toBe(0);
+    expect(unitToMeterPercent(0.68)).toBe(68);
+    expect(unitToMeterPercent(1.4)).toBe(100);
+
+    expect(bigFiveLabel('openness')).toBe('开放性');
+    expect(bigFiveLabel('stability')).toBe('情绪稳定');
+    expect(driveLabel('curiosity')).toBe('好奇心');
+    expect(driveLabel('relatedness')).toBe('联结感');
+    expect(cardKindLabel('insight')).toBe('洞见');
+    expect(cardKindLabel('shared_symbol')).toBe('私密词');
+    expect(cardLinkRelLabel('supersedes')).toBe('更新替代');
+    expect(cardLinkRelLabel('inspired_by')).toBe('启发自');
+    expect(lexiconLayerLabel('core')).toBe('核心');
+    expect(lexiconLayerLabel('personal')).toBe('私密');
+    expect(relationshipStageLabel('stable_companion')).toBe('稳定陪伴');
+    expect(supportModeLabel('validation')).toBe('共情安抚');
+    expect(matchKindLabel('spread')).toBe('关联扩散');
   });
 });

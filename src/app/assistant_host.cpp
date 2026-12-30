@@ -1759,9 +1759,11 @@ int RunAssistantMode(const AssistantCliArgs& args) {
                 return std::make_unique<SharedBackendProxy>(chat_backend);
             };
             if (companion_face->IsCompanionWorkspace(cwd_utf8)) {
-                request.registry_factory = []() { return std::make_unique<tools::ToolRegistry>(); };
+                request.registry_factory = [companion_face]() {
+                    return companion_face->BuildCompanionToolRegistry();
+                };
                 request.system_prompt = companion_face->BuildBaseSystemPrompt();
-                request.max_steps_per_turn = 4;
+                request.max_steps_per_turn = 6;
             } else {
                 request.registry_factory = [cwd_utf8, chat_backend, subagent_pool, snapshot,
                                             full_snap]() {

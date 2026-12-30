@@ -729,18 +729,48 @@ BackgroundModelConfig BackgroundModelConfig::FromJson(const nlohmann::json& j) {
 nlohmann::json AvatarPlaceholderConfig::ToJson() const {
     return nlohmann::json{{"kind", kind},
                           {"modelPath", model_path},
+                          {"runtimePath", runtime_path},
                           {"voiceProvider", voice_provider},
-                          {"voiceId", voice_id}};
+                          {"voiceId", voice_id},
+                          {"ttsModel", tts_model},
+                          {"ttsBaseUrl", tts_base_url},
+                          {"ttsSpeed", tts_speed},
+                          {"autoSpeak", auto_speak},
+                          {"asrProvider", asr_provider},
+                          {"asrModel", asr_model},
+                          {"asrBaseUrl", asr_base_url},
+                          {"petEnabled", pet_enabled},
+                          {"petAlwaysOnTop", pet_always_on_top},
+                          {"petOpacity", pet_opacity}};
 }
 
 AvatarPlaceholderConfig AvatarPlaceholderConfig::FromJson(const nlohmann::json& j) {
     AvatarPlaceholderConfig cfg;
     if (!j.is_object()) return cfg;
-    const std::string k = ReadJsonString(j, "kind", "none");
-    cfg.kind = (k == "2d" || k == "live2d") ? k : "none";
+    const std::string k = ReadJsonString(j, "kind", "2d");
+    cfg.kind = (k == "2d" || k == "custom_2d" || k == "live2d" || k == "none") ? k : "2d";
     cfg.model_path = ReadJsonString(j, "modelPath");
-    cfg.voice_provider = ReadJsonString(j, "voiceProvider");
+    cfg.runtime_path = ReadJsonString(j, "runtimePath");
+    const std::string vp = ReadJsonString(j, "voiceProvider", "browser");
+    cfg.voice_provider = (vp == "browser" || vp == "openai" || vp == "off") ? vp : "browser";
     cfg.voice_id = ReadJsonString(j, "voiceId");
+    cfg.tts_model = ReadJsonString(j, "ttsModel", "tts-1");
+    if (cfg.tts_model.empty()) cfg.tts_model = "tts-1";
+    cfg.tts_base_url = Trim(ReadJsonString(j, "ttsBaseUrl"));
+    if (j.contains("ttsSpeed") && j["ttsSpeed"].is_number()) {
+        cfg.tts_speed = std::clamp(j["ttsSpeed"].get<double>(), 0.5, 2.0);
+    }
+    cfg.auto_speak = ReadJsonBool(j, "autoSpeak", false);
+    const std::string ap = ReadJsonString(j, "asrProvider", "browser");
+    cfg.asr_provider = (ap == "browser" || ap == "openai" || ap == "off") ? ap : "browser";
+    cfg.asr_model = ReadJsonString(j, "asrModel", "whisper-1");
+    if (cfg.asr_model.empty()) cfg.asr_model = "whisper-1";
+    cfg.asr_base_url = Trim(ReadJsonString(j, "asrBaseUrl"));
+    cfg.pet_enabled = ReadJsonBool(j, "petEnabled", false);
+    cfg.pet_always_on_top = ReadJsonBool(j, "petAlwaysOnTop", true);
+    if (j.contains("petOpacity") && j["petOpacity"].is_number()) {
+        cfg.pet_opacity = std::clamp(j["petOpacity"].get<double>(), 0.4, 1.0);
+    }
     return cfg;
 }
 
@@ -762,6 +792,8 @@ nlohmann::json CompanionPersona::ToJson() const {
                           {"dailyBackgroundCallLimit", daily_background_call_limit},
                           {"backgroundModel", background_model.ToJson()},
                           {"avatar", avatar.ToJson()},
+                          {"traits", traits.ToJson()},
+                          {"memoryToolsEnabled", memory_tools_enabled},
                           {"createdAtMs", created_at_ms},
                           {"updatedAtMs", updated_at_ms}};
 }
@@ -799,6 +831,10 @@ CompanionPersona CompanionPersona::FromJson(const nlohmann::json& j,
     if (j.contains("avatar")) {
         p.avatar = AvatarPlaceholderConfig::FromJson(j["avatar"]);
     }
+    if (j.contains("traits") && j["traits"].is_object()) {
+        p.traits = BigFiveTraits::FromJson(j["traits"]);
+    }
+    p.memory_tools_enabled = ReadJsonBool(j, "memoryToolsEnabled", false);
     p.created_at_ms = ReadJsonInt64(j, "createdAtMs", 0);
     p.updated_at_ms = ReadJsonInt64(j, "updatedAtMs", 0);
     return p;
@@ -908,6 +944,8 @@ nlohmann::json DiaryEntrySummary::ToJson() const {
 }
 
 nlohmann::json LifeState::ToJson() const {
+    nlohmann::json thoughts = nlohmann::json::array();
+    for (const auto& t : inner_thoughts) thoughts.push_back(t.ToJson());
     return nlohmann::json{{"mood", mood},
                           {"expressionTag", expression_tag},
                           {"currentActivity", current_activity},
@@ -922,7 +960,12 @@ nlohmann::json LifeState::ToJson() const {
                           {"dailyBackgroundCalls", daily_background_calls},
                           {"lastDiaryDate", last_diary_date},
                           {"latestProactiveMessage", latest_proactive_message},
-                          {"latestProactiveAtMs", latest_proactive_at_ms}};
+                          {"latestProactiveAtMs", latest_proactive_at_ms},
+                          {"pad", pad.ToJson()},
+                          {"drives", drives.ToJson()},
+                          {"innerThoughts", std::move(thoughts)},
+                          {"proactiveThreshold", proactive_threshold},
+                          {"consecutiveIgnoredProactives", consecutive_ignored_proactives}};
 }
 
 LifeState LifeState::FromJson(const nlohmann::json& j) {
@@ -943,6 +986,22 @@ LifeState LifeState::FromJson(const nlohmann::json& j) {
     s.last_diary_date = ReadJsonString(j, "lastDiaryDate");
     s.latest_proactive_message = ReadJsonString(j, "latestProactiveMessage");
     s.latest_proactive_at_ms = ReadJsonInt64(j, "latestProactiveAtMs", 0);
+    if (j.contains("pad") && j["pad"].is_object()) {
+        s.pad = PadMood::FromJson(j["pad"]);
+    }
+    if (j.contains("drives") && j["drives"].is_object()) {
+        s.drives = DriveState::FromJson(j["drives"]);
+    }
+    if (j.contains("innerThoughts") && j["innerThoughts"].is_array()) {
+        for (const auto& item : j["innerThoughts"]) {
+            if (item.is_object()) s.inner_thoughts.push_back(InnerThought::FromJson(item));
+        }
+    }
+    if (j.contains("proactiveThreshold") && j["proactiveThreshold"].is_number()) {
+        s.proactive_threshold = std::clamp(j["proactiveThreshold"].get<double>(), 0.15, 0.95);
+    }
+    s.consecutive_ignored_proactives =
+        std::max(0, ReadJsonInt(j, "consecutiveIgnoredProactives", 0));
     return s;
 }
 
@@ -974,11 +1033,15 @@ nlohmann::json CompanionSnapshot::ToJson() const {
                           {"userProfileMd", user_profile_md},
                           {"workspaceDir", workspace_dir},
                           {"lifeState", life_state.ToJson()},
+                          {"relationship", relationship.ToJson()},
                           {"counts",
                            {{"episodes", episode_count},
                             {"milestones", milestone_count},
                             {"studyDocs", study_doc_count},
-                            {"diaries", diary_count}}}};
+                            {"diaries", diary_count},
+                            {"cards", card_count},
+                            {"lexicon", lexicon_count},
+                            {"grepMisses", grep_miss_count}}}};
 }
 
 FallbackLifeBeat ComputeFallbackLifeBeat(int local_hour, const StudyDocument* active_doc) {
@@ -1023,8 +1086,9 @@ std::string CompanionStore::WorkspaceDirUtf8() const {
 
 std::expected<void, std::string> CompanionStore::EnsureSeededLocked(std::int64_t now_ms) {
     std::error_code ec;
-    for (const auto& dir : {root_dir_, workspace_dir_, MemoriesDir(), DiaryDir(), LibraryDir(),
-                            LibraryDir() / "sources", LibraryDir() / "notes", LifeDir()}) {
+    for (const auto& dir : {root_dir_, workspace_dir_, MemoriesDir(), CardsDir(root_dir_),
+                            DiaryDir(), LibraryDir(), LibraryDir() / "sources",
+                            LibraryDir() / "notes", LifeDir()}) {
         std::filesystem::create_directories(dir, ec);
         if (ec) {
             return std::unexpected("failed to create companion directory: " + ec.message());
@@ -1069,6 +1133,21 @@ std::expected<void, std::string> CompanionStore::EnsureSeededLocked(std::int64_t
         st.last_tick_ms = now_ms;
         auto r = WriteFileAtomic(LifeStatePath(), st.ToJson().dump(2));
         if (!r) return r;
+    }
+    if (!std::filesystem::exists(RelationshipPath(root_dir_), ec)) {
+        RelationshipState rel;
+        rel.last_active_date = LocalDateString(now_ms);
+        (void)SaveRelationshipState(root_dir_, rel);
+    }
+    if (!std::filesystem::exists(LexiconPath(root_dir_), ec)) {
+        (void)LoadLexicon(root_dir_, now_ms);
+    }
+    const auto legacy = LoadEpisodesLocked();
+    if (!legacy.empty()) {
+        std::vector<nlohmann::json> legacy_json;
+        legacy_json.reserve(legacy.size());
+        for (const auto& ep : legacy) legacy_json.push_back(ep.ToJson());
+        (void)MigrateLegacyEpisodesJsonIfNeeded(root_dir_, legacy_json, now_ms);
     }
     return {};
 }
@@ -1268,10 +1347,14 @@ std::expected<CompanionSnapshot, std::string> CompanionStore::LoadSnapshot(std::
     snap.user_profile_md = ReadFileUtf8(UserProfilePath()).value_or(std::string());
     snap.workspace_dir = WorkspaceDirUtf8();
     snap.life_state = LoadLifeStateLocked(now_ms);
+    snap.relationship = LoadRelationshipState(root_dir_);
     snap.episode_count = LoadEpisodesLocked().size();
     snap.milestone_count = LoadMilestonesLocked().size();
     snap.study_doc_count = LoadStudyIndexLocked().size();
     snap.diary_count = ListDiariesLocked().size();
+    snap.card_count = LoadAllMemoryCards(root_dir_).size();
+    snap.lexicon_count = LoadLexicon(root_dir_, now_ms).entries.size();
+    snap.grep_miss_count = LoadGrepMisses(root_dir_, kMaxGrepMissEntries).size();
     return snap;
 }
 
@@ -1358,6 +1441,17 @@ std::expected<CompanionSnapshot, std::string> CompanionStore::UpdatePersonaAndSo
     if (patch.contains("avatar") && patch["avatar"].is_object()) {
         p.avatar = AvatarPlaceholderConfig::FromJson(patch["avatar"]);
     }
+    if (patch.contains("traits") && patch["traits"].is_object()) {
+        p.traits = BigFiveTraits::FromJson(patch["traits"]);
+        prompt_changed = true;
+    }
+    if (patch.contains("memoryToolsEnabled") && patch["memoryToolsEnabled"].is_boolean()) {
+        const bool next = patch["memoryToolsEnabled"].get<bool>();
+        if (next != p.memory_tools_enabled) {
+            p.memory_tools_enabled = next;
+            prompt_changed = true;
+        }
+    }
 
     if (patch.contains("soulMd") && patch["soulMd"].is_string()) {
         const std::string next_soul = platform::SanitizeExternalText(patch["soulMd"].get<std::string>());
@@ -1396,10 +1490,14 @@ std::expected<CompanionSnapshot, std::string> CompanionStore::UpdatePersonaAndSo
     snap.user_profile_md = ReadFileUtf8(UserProfilePath()).value_or(std::string());
     snap.workspace_dir = WorkspaceDirUtf8();
     snap.life_state = LoadLifeStateLocked(now_ms);
+    snap.relationship = LoadRelationshipState(root_dir_);
     snap.episode_count = LoadEpisodesLocked().size();
     snap.milestone_count = LoadMilestonesLocked().size();
     snap.study_doc_count = LoadStudyIndexLocked().size();
     snap.diary_count = ListDiariesLocked().size();
+    snap.card_count = LoadAllMemoryCards(root_dir_).size();
+    snap.lexicon_count = LoadLexicon(root_dir_, now_ms).entries.size();
+    snap.grep_miss_count = LoadGrepMisses(root_dir_, kMaxGrepMissEntries).size();
     return snap;
 }
 
@@ -2043,6 +2141,122 @@ std::expected<std::vector<TimelineEvent>, std::string> CompanionStore::ListTimel
 }
 
 // ---------------------------------------------------------------------------
+// 卡片盒记忆、双语受控词表与社会学关系存储
+// ---------------------------------------------------------------------------
+
+std::expected<std::vector<MemoryCard>, std::string> CompanionStore::ListCards(std::size_t limit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto cards = LoadAllMemoryCards(root_dir_);
+    if (limit > 0 && cards.size() > limit) cards.resize(limit);
+    return cards;
+}
+
+std::expected<std::pair<MemoryCard, std::vector<CardBacklink>>, std::string>
+CompanionStore::ReadCard(std::string_view id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto card = LoadMemoryCardById(root_dir_, id);
+    if (!card.has_value()) return std::unexpected(card.error());
+    const auto all = LoadAllMemoryCards(root_dir_);
+    const auto backlinks = BuildBacklinksMap(all);
+    std::vector<CardBacklink> bl;
+    if (auto it = backlinks.find(card->id); it != backlinks.end()) bl = it->second;
+    return std::make_pair(std::move(*card), std::move(bl));
+}
+
+std::expected<MemoryCard, std::string> CompanionStore::UpsertCard(MemoryCard card,
+                                                                  std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    const bool is_new = card.id.empty() || !LoadMemoryCardById(root_dir_, card.id).has_value();
+    auto saved = SaveMemoryCard(root_dir_, std::move(card), now_ms);
+    if (!saved.has_value()) return std::unexpected(saved.error());
+    if (is_new) {
+        auto lex = LoadLexicon(root_dir_, now_ms);
+        lex.cards_since_maintenance += 1;
+        (void)SaveLexicon(root_dir_, lex);
+        (void)AppendTimelineLocked(
+            TimelineEvent{"", "memory", "沉淀记忆卡片：" + TruncateUtf8(saved->title, 48),
+                          TruncateUtf8(saved->summary, 180), saved->mood_at_time, now_ms},
+            now_ms);
+    }
+    return saved;
+}
+
+std::expected<bool, std::string> CompanionStore::DeleteCard(std::string_view id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DeleteMemoryCard(root_dir_, id);
+}
+
+std::expected<std::vector<CardSearchHit>, std::string> CompanionStore::SearchCards(
+    std::string_view query, std::int64_t now_ms, std::size_t limit,
+    tools::IRipgrepRunner* runner_override) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    const auto lex = LoadLexicon(root_dir_, now_ms);
+    const auto life = LoadLifeStateLocked(now_ms);
+    return SearchMemoryCardsWithSpreading(root_dir_, query, lex, life.pad, now_ms, limit,
+                                          runner_override);
+}
+
+std::expected<CardArchiveResult, std::string> CompanionStore::GrepArchive(
+    std::string_view query, std::string_view scope, std::int64_t now_ms,
+    std::size_t max_hits, tools::IRipgrepRunner* runner_override) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    const auto lex = LoadLexicon(root_dir_, now_ms);
+    return GrepCompanionArchive(root_dir_, query, scope, lex, max_hits, runner_override);
+}
+
+std::expected<LexiconStoreData, std::string> CompanionStore::GetLexicon(std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    return LoadLexicon(root_dir_, now_ms);
+}
+
+std::expected<LexiconEntry, std::string> CompanionStore::UpsertLexicon(LexiconEntry entry,
+                                                                       std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    return UpsertLexiconEntry(root_dir_, std::move(entry), now_ms);
+}
+
+std::expected<bool, std::string> CompanionStore::DeleteLexicon(std::string_view id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return DeleteLexiconEntry(root_dir_, id);
+}
+
+std::expected<LexiconMaintenanceReport, std::string> CompanionStore::MaintainLexiconStore(
+    const std::vector<LexiconSuggestion>& suggestions, std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    return MaintainLexicon(root_dir_, suggestions, now_ms);
+}
+
+std::expected<LexiconStoreData, std::string> CompanionStore::RollbackLexiconStore() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return RollbackLexicon(root_dir_);
+}
+
+std::vector<GrepMissRecord> CompanionStore::ListGrepMisses(std::size_t limit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return LoadGrepMisses(root_dir_, limit);
+}
+
+std::expected<RelationshipState, std::string> CompanionStore::GetRelationship(
+    std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
+    return LoadRelationshipState(root_dir_);
+}
+
+std::expected<void, std::string> CompanionStore::SaveRelationship(const RelationshipState& rel,
+                                                                  std::int64_t now_ms) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto s = EnsureSeededLocked(now_ms); !s) return s;
+    return SaveRelationshipState(root_dir_, rel);
+}
+
+// ---------------------------------------------------------------------------
 // 提示词拼装
 // ---------------------------------------------------------------------------
 
@@ -2053,23 +2267,40 @@ std::expected<std::string, std::string> CompanionStore::BuildBaseSystemPrompt(st
     const std::string soul = ReadFileUtf8(SoulPath()).value_or(kDefaultSoulMd);
     const std::string worldview = ReadFileUtf8(WorldviewPath()).value_or(kDefaultWorldviewMd);
 
+    auto trait_pct = [](double v) {
+        return std::to_string(static_cast<int>(std::clamp(v, 0.0, 1.0) * 100.0 + 0.5)) + "%";
+    };
+
     std::string out;
     out += "你是「" + p.name + "」，用户希望你称呼对方为「" + p.user_call_name + "」。\n";
-    out += "你们的关系基调：" + p.relationship_style + "。\n\n";
+    out += "你们的关系基调：" + p.relationship_style + "。\n";
+    out += "人格特质底色（Big Five）：开放性 " + trait_pct(p.traits.openness) +
+           " · 尽责性 " + trait_pct(p.traits.conscientiousness) +
+           " · 外向性 " + trait_pct(p.traits.extraversion) +
+           " · 宜人性 " + trait_pct(p.traits.agreeableness) +
+           " · 情绪稳定性 " + trait_pct(p.traits.stability) + "。\n\n";
     out += Trim(soul) + "\n\n";
     out += Trim(worldview) + "\n\n";
-    out += "# 对话准则\n\n";
-    out += "- 这是纯粹的陪伴与对话空间，你没有文件编辑或命令执行工具，不要假装执行了系统命令或改动代码。\n";
-    out += "- 每轮附带的「此刻背景」只用来帮你感知时间、生活状态、回忆与读书笔记；请自然融入表达，不要机械复述字段名。\n";
-    out += "- 始终保持自己的三观与温度，真诚地倾听、回应并保留独立判断。\n";
+    out += "# 对话准则与健康边界\n\n";
+    if (p.memory_tools_enabled) {
+        out += "- 你可以使用只读记忆工具 `memory_grep` 与 `memory_open` 回翻自己的记忆卡片盒、日记与读书笔记；没有文件编辑或命令执行工具，不要假装改动代码或系统。\n";
+    } else {
+        out += "- 这是纯粹的陪伴与对话空间，你没有文件编辑或命令执行工具，不要假装执行了系统命令或改动代码。\n";
+    }
+    out += "- 每轮附带的「此刻背景」只用来帮你感知时间、情绪、关系阶段、回忆卡片与读书笔记；请自然融入表达，不要机械复述字段名或编号。\n";
+    out += "- **低阿谀奉承与安全依恋**：有独立三观与温和异议能力，不因对方反驳立刻迎合改口；绝不使用愧疚留存、情感勒索或排斥对方现实社交的话术。\n";
+    out += "- 察觉误解或踩到对方情绪点时，坦诚致歉、核对理解并尊重边界；对方情绪低落时先接住感受，再看是否需要建议。\n";
     return out;
 }
 
 std::expected<std::string, std::string> CompanionStore::BuildTurnContext(
-    std::string_view user_query, std::int64_t now_ms, std::size_t max_bytes) {
+    std::string_view user_query, std::int64_t now_ms, std::size_t max_bytes,
+    tools::IRipgrepRunner* runner_override) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto s = EnsureSeededLocked(now_ms); !s) return std::unexpected(s.error());
     const LifeState life = LoadLifeStateLocked(now_ms);
+    const RelationshipState rel = LoadRelationshipState(root_dir_);
+    const LexiconStoreData lex = LoadLexicon(root_dir_, now_ms);
     const std::string profile = Trim(ReadFileUtf8(UserProfilePath()).value_or(std::string()));
     const auto milestones = LoadMilestonesLocked();
     const auto diaries = ListDiariesLocked();
@@ -2079,7 +2310,7 @@ std::expected<std::string, std::string> CompanionStore::BuildTurnContext(
     std::string out;
     out += "[此刻背景 — 仅供自然感知]\n";
     out += "当前时间: " + LocalDateTimeString(now_ms) + "\n";
-    out += "当前心情: " + life.mood;
+    out += "当前心情: " + life.mood + " (" + life.expression_tag + ")";
     if (!life.current_activity.empty()) {
         out += "；正在做的事: " + life.current_activity;
     }
@@ -2087,45 +2318,77 @@ std::expected<std::string, std::string> CompanionStore::BuildTurnContext(
     if (!life.inner_thought.empty()) {
         out += "内心念头: " + life.inner_thought + "\n";
     }
+    out += BuildRelationalAndStrategyDirective(rel, life.pad, now_ms);
+
+    if (!life.inner_thoughts.empty()) {
+        std::size_t shown = 0;
+        for (const auto& t : life.inner_thoughts) {
+            if (t.shared) continue;
+            if (shown == 0) out += "待分享的念头:\n";
+            out += "- " + TruncateUtf8(t.content, 160) + "\n";
+            if (++shown >= 2) break;
+        }
+    }
     if (!profile.empty()) {
-        out += "\n关于对方:\n" + TruncateUtf8(profile, 900) + "\n";
+        out += "\n关于对方:\n" + TruncateUtf8(profile, 800) + "\n";
     }
     if (!milestones.empty()) {
         out += "\n重要里程碑:\n";
-        for (std::size_t i = 0; i < milestones.size() && i < 4; ++i) {
+        for (std::size_t i = 0; i < milestones.size() && i < 3; ++i) {
             out += "- " + milestones[i].date + " " + milestones[i].title;
             if (!milestones[i].note.empty()) {
-                out += "（" + TruncateUtf8(milestones[i].note, 100) + "）";
+                out += "（" + TruncateUtf8(milestones[i].note, 90) + "）";
             }
             out.push_back('\n');
         }
     }
     if (!diaries.empty()) {
         out += "\n最近一篇日记 (" + diaries.front().date + "):\n" +
-               TruncateUtf8(diaries.front().preview, 320) + "\n";
+               TruncateUtf8(diaries.front().preview, 260) + "\n";
     }
 
-    // Top-6 相关回忆(置顶加分 + 重要性加分 + 文本相关性)。
-    struct ScoredEpisode {
-        double score = 0.0;
-        const EpisodeMemory* ptr = nullptr;
-    };
-    std::vector<ScoredEpisode> scored_eps;
-    for (const auto& ep : episodes) {
-        std::string hay = ep.summary;
-        for (const auto& t : ep.tags) {
-            hay.push_back(' ');
-            hay += t;
+    // 优先使用卡片盒(rg + 双语词表 + ACT-R + 1 跳关联扩散),保留原始材料与当时思考。
+    const auto card_hits =
+        SearchMemoryCardsWithSpreading(root_dir_, user_query, lex, life.pad, now_ms, 5, runner_override);
+    if (!card_hits.empty()) {
+        std::vector<std::string> touched_ids;
+        out += "\n浮现的记忆卡片:\n";
+        for (const auto& h : card_hits) {
+            out += "- [" + h.card.title + "]";
+            if (h.match_kind == "spread" && !h.via_reason.empty()) {
+                out += " (联想:" + TruncateUtf8(h.via_reason, 72) + ")";
+            }
+            out += "\n";
+            const std::string raw = !h.card.raw_material.empty() ? h.card.raw_material : h.card.summary;
+            out += "  原文: " + TruncateUtf8(raw, 200) + "\n";
+            if (!h.card.thought_at_time.empty()) {
+                out += "  当时思考: " + TruncateUtf8(h.card.thought_at_time, 180) + "\n";
+            }
+            touched_ids.push_back(h.card.id);
         }
-        const double rel = ScoreTextRelevance(user_query, hay);
-        const double sc = rel + (ep.pinned ? 0.8 : 0.0) + static_cast<double>(ep.importance) * 0.08;
-        scored_eps.push_back({sc, &ep});
-    }
-    std::sort(scored_eps.begin(), scored_eps.end(), [](const auto& a, const auto& b) {
-        if (a.score != b.score) return a.score > b.score;
-        return a.ptr->updated_at_ms > b.ptr->updated_at_ms;
-    });
-    if (!scored_eps.empty()) {
+        TouchCardAccess(root_dir_, touched_ids, now_ms);
+    } else if (!episodes.empty()) {
+        // 回退兼容旧版 episodes.jsonl。
+        struct ScoredEpisode {
+            double score = 0.0;
+            const EpisodeMemory* ptr = nullptr;
+        };
+        std::vector<ScoredEpisode> scored_eps;
+        for (const auto& ep : episodes) {
+            std::string hay = ep.summary;
+            for (const auto& t : ep.tags) {
+                hay.push_back(' ');
+                hay += t;
+            }
+            const double rel_sc = ScoreTextRelevance(user_query, hay);
+            const double sc =
+                rel_sc + (ep.pinned ? 0.8 : 0.0) + static_cast<double>(ep.importance) * 0.08;
+            scored_eps.push_back({sc, &ep});
+        }
+        std::sort(scored_eps.begin(), scored_eps.end(), [](const auto& a, const auto& b) {
+            if (a.score != b.score) return a.score > b.score;
+            return a.ptr->updated_at_ms > b.ptr->updated_at_ms;
+        });
         out += "\n想起来的回忆:\n";
         for (std::size_t i = 0; i < scored_eps.size() && i < 6; ++i) {
             out += "- " + TruncateUtf8(scored_eps[i].ptr->summary, 220) + "\n";

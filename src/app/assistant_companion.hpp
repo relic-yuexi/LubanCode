@@ -34,6 +34,10 @@ namespace lubancode::app_server {
 class Dispatcher;
 }
 
+namespace lubancode::tools {
+class ToolRegistry;
+}
+
 namespace lubancode::app {
 
 class AssistantCompanionFace {
@@ -43,6 +47,11 @@ public:
     using ConfigProviderFn = std::function<config::ConfigResult()>;
     using BackendFactoryFn = std::function<std::unique_ptr<api::Backend>(const config::Config&)>;
     using UrlFetcherFn = std::function<std::expected<std::string, std::string>(const std::string& url)>;
+    using TtsSpeakFn = std::function<std::expected<std::pair<std::string, std::string>, std::string>(
+        const std::string& url, const std::string& api_key, const nlohmann::json& body)>;
+    using AsrTranscribeFn = std::function<std::expected<std::string, std::string>(
+        const std::string& url, const std::string& api_key, const std::string& audio_bytes,
+        const std::string& mime_type, const std::string& model, const std::string& language)>;
 
     struct Options {
         std::filesystem::path state_root;
@@ -51,6 +60,8 @@ public:
         ConfigProviderFn config_provider;
         BackendFactoryFn backend_factory;
         UrlFetcherFn url_fetcher;
+        TtsSpeakFn tts_speak;
+        AsrTranscribeFn asr_transcribe;
         EventSink event_sink;
         ClockMsFn now_ms;
         bool start_background_worker = true;
@@ -73,6 +84,9 @@ public:
     bool IsCompanionWorkspace(const std::string& cwd_utf8) const;
     std::string WorkspaceDirUtf8() const { return store_.WorkspaceDirUtf8(); }
     std::string BuildBaseSystemPrompt();
+
+    // 构建伴侣专属隔离工具表:禁用时为空注册表,启用时仅包含只读沙箱记忆检索工具。
+    std::unique_ptr<tools::ToolRegistry> BuildCompanionToolRegistry();
 
     // AppServer 回合钩子:仅在伴侣工作区生效,开发模式会话零干扰。
     void OnBeforeTurn(const std::string& thread_id, const std::string& cwd_utf8,
@@ -131,6 +145,40 @@ public:
                                   std::string& err_msg);
     nlohmann::json HandleLifeTimeline(const nlohmann::json& params, int& err_code,
                                       std::string& err_msg);
+
+    // Phase 2.5-2.7:卡片盒记忆、双语受控词表、关系状态机
+    nlohmann::json HandleCardList(const nlohmann::json& params, int& err_code,
+                                  std::string& err_msg);
+    nlohmann::json HandleCardRead(const nlohmann::json& params, int& err_code,
+                                  std::string& err_msg);
+    nlohmann::json HandleCardUpsert(const nlohmann::json& params, int& err_code,
+                                    std::string& err_msg);
+    nlohmann::json HandleCardDelete(const nlohmann::json& params, int& err_code,
+                                    std::string& err_msg);
+    nlohmann::json HandleCardSearch(const nlohmann::json& params, int& err_code,
+                                    std::string& err_msg);
+
+    nlohmann::json HandleLexiconList(const nlohmann::json& params, int& err_code,
+                                     std::string& err_msg);
+    nlohmann::json HandleLexiconUpsert(const nlohmann::json& params, int& err_code,
+                                       std::string& err_msg);
+    nlohmann::json HandleLexiconDelete(const nlohmann::json& params, int& err_code,
+                                       std::string& err_msg);
+    nlohmann::json HandleLexiconMaintain(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
+    nlohmann::json HandleLexiconRollback(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
+
+    nlohmann::json HandleRelationshipGet(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
+    nlohmann::json HandleRelationshipUpdate(const nlohmann::json& params, int& err_code,
+                                            std::string& err_msg);
+
+    // Phase 3:OpenAI 兼容 TTS / ASR 代理(默认零网络依赖浏览器 Web Speech API)。
+    nlohmann::json HandleVoiceSpeak(const nlohmann::json& params, int& err_code,
+                                    std::string& err_msg);
+    nlohmann::json HandleVoiceTranscribe(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
 
 private:
     struct DistillJob {

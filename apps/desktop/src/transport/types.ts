@@ -1,4 +1,9 @@
-import type { DaemonStatus, ExternalTarget, TransportEventPayload } from '../types';
+import type {
+  CompanionLoadedAvatarAsset,
+  DaemonStatus,
+  ExternalTarget,
+  TransportEventPayload,
+} from '../types';
 
 export type TransportEventListener = (event: TransportEventPayload) => void;
 
@@ -24,4 +29,10 @@ export interface StudioTransport {
   notifyCompanion?(title: string, body: string): Promise<void>;
   openInExternal?(target: ExternalTarget, path: string): Promise<void>;
   openSecondaryWindow?(opts: { workspaceKey?: string; threadId?: string; title?: string }): Promise<void>;
+  openCompanionPetWindow?(alwaysOnTop?: boolean): Promise<boolean>;
+  closeCompanionPetWindow?(): Promise<boolean>;
+  setCompanionPetOptions?(opts: { alwaysOnTop?: boolean; compact?: boolean }): Promise<void>;
+  focusMainCompanionWindow?(): Promise<void>;
+  pickAvatarAsset?(kind: 'image' | 'custom_2d_dir' | 'live2d'): Promise<string | null>;
+  readLocalAvatarAsset?(path: string): Promise<CompanionLoadedAvatarAsset>;
 }
