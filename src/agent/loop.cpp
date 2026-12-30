@@ -17,6 +17,7 @@
 #include <variant>
 
 #include "agent/agent.hpp"
+#include "agent/btw_snapshot.hpp"
 #include "agent/compact.hpp"  // TakeStandaloneArchiveHead:存档头收编进 system(§〇.4)
 #include "agent/context.hpp"
 #include "agent/context_events.hpp"
@@ -1628,16 +1629,23 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
         (user_message.role != api::Role::User || user_message.content.empty())) {
         return std::unexpected("用户消息为空，无法发送。");
     }
+    agent.PublishBypassBaseRequest(
+        agent.BuildForkedPrefixRequest(ClosedPrefixMessageCount(context_.request_history())));
+    agent.bypass_run_in_flight_.store(true, std::memory_order_release);
     run_active_ = true;
     active_turn_context_ = agent.turn_context_;
     struct RunStateGuard {
+        Agent& owner;
         bool& active;
         std::string& context;
         ~RunStateGuard() {
             active = false;
             context.clear();
+            owner.PublishBypassBaseRequest(owner.BuildForkedPrefixRequest(
+                ClosedPrefixMessageCount(owner.context_.request_history())));
+            owner.bypass_run_in_flight_.store(false, std::memory_order_release);
         }
-    } run_state_guard{run_active_, active_turn_context_};
+    } run_state_guard{agent, run_active_, active_turn_context_};
 
     // 一轮用户输入落双账:durable 是真输入;动态上下文(记忆召回/任务
     // 名册)只随本轮 user 进请求视图——发过即钉住,不再每回合改 system
@@ -2382,6 +2390,7 @@ std::expected<RunOutcome, std::string> AgentLoop::Run(Agent& agent, api::Message
                 }
             }
             step_prefix_account = context_.AccountRequest(request, wire_dump_ptr);
+            agent.PublishBypassBaseRequest(request);
             step_prefix_append_only = step_prefix_account.append_only;
             step_epoch_break_reason = step_prefix_account.break_reason;
             if (step_prefix_account.had_previous && PrefixDebugEnabled()) {

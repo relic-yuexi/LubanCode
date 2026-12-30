@@ -36,9 +36,81 @@ void PlanSessionWiring::SwitchMode(lubancode::runtime::CollaborationMode mode, c
     const std::string permission_now =
         lubancode::cli::ConfirmModeMachineName(lubancode::cli::CurrentConfirmMode());
     host_.session_runtime->SetCollaborationMode(mode, reason, permission_now);
-    // 模式段在系统提示末尾,换档即重拼(Default 模板明说旧 Plan 已结束)。
+    // 模式段在系统提示末尾,换档即重拼(Default 模板明说旧 Plan 已结束;
+    // Plan 与 Persistent 互斥)。
     host_.prompt_options->plan_mode = mode == CollaborationMode::Plan;
+    host_.prompt_options->persistent_mode = mode == CollaborationMode::Persistent;
     host_.rebuild_preserving();
+}
+
+lubancode::app::CommandFlow PlanSessionWiring::HandlePersistentCommand(const std::string& args) {
+    using lubancode::cli::PersistentCommandAction;
+    using lubancode::runtime::CollaborationMode;
+    const lubancode::cli::ParsedPersistentCommand parsed = lubancode::cli::ParsePersistentCommand(args);
+    const CollaborationMode current = host_.session_runtime->collaboration_mode();
+
+    if (parsed.action == PersistentCommandAction::Invalid) {
+        TermOut() << host_.theme->error << tr("persistent.bad_sub") << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+    if (parsed.action == PersistentCommandAction::Status) {
+        TermOut() << host_.theme->stats
+                  << trf("persistent.status", lubancode::runtime::ToString(current), max_persistent_nudges_)
+                  << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+    if (parsed.action == PersistentCommandAction::Configure) {
+        max_persistent_nudges_ = *parsed.max_nudges;
+        TermOut() << host_.theme->stats << trf("persistent.nudges_updated", max_persistent_nudges_)
+                  << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+
+    const bool busy =
+        lubancode::cli::SessionSteeringQueue().HasDeliverable(lubancode::cli::MessageTarget::Main()) ||
+        (host_.agent_tool != nullptr && host_.agent_tool() != nullptr &&
+         host_.agent_tool()->HasRunningTasks());
+    if (busy) {
+        TermOut() << host_.theme->error << tr("persistent.busy") << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+
+    if (parsed.max_nudges.has_value()) {
+        max_persistent_nudges_ = *parsed.max_nudges;
+    }
+
+    if (parsed.action == PersistentCommandAction::Off) {
+        if (current != CollaborationMode::Persistent) {
+            TermOut() << host_.theme->stats << tr("persistent.not_in") << host_.theme->reset << "\n";
+            return CommandFlow::Continue;
+        }
+        SwitchMode(CollaborationMode::Default, "off");
+        TermOut() << host_.theme->stats << tr("persistent.exited") << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+
+    // Toggle 或 On
+    if (parsed.action == PersistentCommandAction::Toggle && current == CollaborationMode::Persistent) {
+        SwitchMode(CollaborationMode::Default, "toggle_off");
+        TermOut() << host_.theme->stats << tr("persistent.exited") << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+    if (current == CollaborationMode::Persistent) {
+        TermOut() << host_.theme->stats << trf("persistent.already_in", max_persistent_nudges_)
+                  << host_.theme->reset << "\n";
+        return CommandFlow::Continue;
+    }
+    const bool was_plan = current == CollaborationMode::Plan;
+    SwitchMode(CollaborationMode::Persistent, "slash");
+    if (was_plan) {
+        review_pending_.reset();
+        TermOut() << host_.theme->stats << trf("persistent.entered_from_plan", max_persistent_nudges_)
+                  << host_.theme->reset << "\n";
+    } else {
+        TermOut() << host_.theme->stats << trf("persistent.entered", max_persistent_nudges_)
+                  << host_.theme->reset << "\n";
+    }
+    return CommandFlow::Continue;
 }
 
 lubancode::app::CommandFlow PlanSessionWiring::HandleCommand(const std::string& args) {

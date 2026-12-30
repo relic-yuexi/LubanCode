@@ -882,7 +882,8 @@ std::expected<std::string, std::string> SessionManager::RunLifecycleOp(
 // ---------------------------------------------------------------------------
 
 std::expected<ActiveSession, std::string> SessionManager::OpenV3SessionLocked(
-    const std::string& start_reason, const std::optional<std::string>& previous_session_id) {
+    const std::string& start_reason, const std::optional<std::string>& previous_session_id,
+    const std::string& launch_cwd_override) {
     SessionManifest manifest;
     // manifest 在 v3 场只住内存(身份/审批档/前驱),不落 session.json——
     // 盘上身份由账首行携带,多落一枚 v2 manifest 会把这场从 resume 候选
@@ -890,7 +891,7 @@ std::expected<ActiveSession, std::string> SessionManager::OpenV3SessionLocked(
     manifest.schema_version = 2;
     manifest.workspace_key = workspace_key_;
     manifest.session_id = NewStampId();
-    manifest.launch_cwd = options_.launch_cwd;
+    manifest.launch_cwd = launch_cwd_override.empty() ? options_.launch_cwd : launch_cwd_override;
     manifest.main_run_id = NextMainRunId();
     manifest.run_kind = RunKindName(options_.main_run_kind);
     manifest.start_reason = start_reason;
@@ -2815,6 +2816,579 @@ ResumeOutcome SessionManager::ResumeAsNewV3Locked(const ResumeRequest& request,
     }
     active_ = std::move(*session);
     outcome.new_session_running = true;
+    outcome.active_switched = true;
+    return outcome;
+}
+
+namespace {
+
+bool IsCanonicalMainTurnId(std::string_view turn_id) {
+    if (turn_id.size() <= 5 || turn_id.substr(0, 5) != "turn-") {
+        return false;
+    }
+    for (std::size_t i = 5; i < turn_id.size(); ++i) {
+        if (turn_id[i] < '0' || turn_id[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct V3MainTurnSpan {
+    std::string turn_id;
+    std::uint64_t first_seq = 0;
+    std::uint64_t last_seq = 0;
+    bool has_assistant = false;
+    std::set<std::string> open_requests;
+    std::set<std::string> open_actions;
+};
+
+struct V3ForkCutPlan {
+    std::uint64_t cut_seq = 0;
+    std::string cut_turn_id;
+    std::size_t closed_turns_total = 0;
+    std::size_t turns_kept = 0;
+};
+
+std::expected<V3ForkCutPlan, std::pair<std::string, std::string>> ResolveV3ForkCutPlan(
+    const v3::V3Ledger& full, std::string_view cut_turn_spec, std::string_view in_flight_turn_id) {
+    std::vector<V3MainTurnSpan> turns;
+    std::map<std::string, std::size_t> turn_idx;
+    for (const auto& entry : full.timeline) {
+        std::optional<std::string> tid;
+        if (entry.is_message) {
+            tid = full.messages[entry.index].turn_id;
+        } else {
+            tid = full.events[entry.index].turn_id;
+        }
+        if (!tid.has_value() || !IsCanonicalMainTurnId(*tid)) {
+            continue;
+        }
+        auto it = turn_idx.find(*tid);
+        if (it == turn_idx.end()) {
+            turn_idx.emplace(*tid, turns.size());
+            turns.push_back(V3MainTurnSpan{*tid, entry.seq, entry.seq});
+            it = turn_idx.find(*tid);
+        }
+        V3MainTurnSpan& span = turns[it->second];
+        span.last_seq = entry.seq;
+        if (entry.is_message) {
+            const auto& msg = full.messages[entry.index];
+            if (msg.message.value("role", "") == "assistant") {
+                span.has_assistant = true;
+            }
+        } else {
+            const auto& ev = full.events[entry.index];
+            const std::string req_id = ev.request_id.value_or("");
+            const std::string act_id = ev.action_id.value_or("");
+            switch (ev.kind) {
+                case v3::EventKindV3::ModelRequestSent:
+                    if (!req_id.empty()) span.open_requests.insert(req_id);
+                    break;
+                case v3::EventKindV3::ModelResponseCompleted:
+                case v3::EventKindV3::ModelResponseFailed:
+                case v3::EventKindV3::ModelResponseCancelled:
+                case v3::EventKindV3::ModelRequestFailed:
+                    if (!req_id.empty()) span.open_requests.erase(req_id);
+                    break;
+                case v3::EventKindV3::ToolExecutionPending:
+                case v3::EventKindV3::ToolExecutionStarted:
+                case v3::EventKindV3::ToolExecutionWaiting:
+                case v3::EventKindV3::ToolExecutionResumed:
+                    if (!act_id.empty()) span.open_actions.insert(act_id);
+                    break;
+                case v3::EventKindV3::ToolExecutionFinished:
+                case v3::EventKindV3::ToolExecutionFailed:
+                case v3::EventKindV3::ToolExecutionCancelled:
+                case v3::EventKindV3::ToolExecutionRejected:
+                case v3::EventKindV3::ToolExecutionUnknown:
+                    if (!act_id.empty()) span.open_actions.erase(act_id);
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    // 若尾轮正处于运行中(显式 in_flight_turn_id 命中,或请求/工具未收口且无回复),
+    // 将其视为未收口尾轮排除在已收口回合表之外。
+    std::optional<std::uint64_t> trailing_open_first_seq;
+    if (!turns.empty()) {
+        const V3MainTurnSpan& last = turns.back();
+        const bool explicitly_in_flight =
+            !in_flight_turn_id.empty() && last.turn_id == in_flight_turn_id;
+        const bool structurally_open =
+            !last.open_requests.empty() || !last.open_actions.empty() || !last.has_assistant;
+        if (explicitly_in_flight || structurally_open) {
+            trailing_open_first_seq = last.first_seq;
+            turns.pop_back();
+        }
+    }
+
+    // 若文件尾已有 session.ended 且无需包含封场行(防新链误引用旧封场后的空尾巴),
+    // 默认全量上限仍可取到封场前或末行(sourceRef 指任意有效行均合法)。
+    std::uint64_t default_eof_seq = full.lines;
+    for (auto it = full.events.rbegin(); it != full.events.rend(); ++it) {
+        if (it->kind == v3::EventKindV3::SessionEnded && it->seq == default_eof_seq &&
+            default_eof_seq > 2) {
+            default_eof_seq = it->seq - 1;
+            break;
+        }
+    }
+
+    const std::uint64_t default_cut_seq =
+        trailing_open_first_seq.has_value()
+            ? (*trailing_open_first_seq > 1 ? *trailing_open_first_seq - 1 : 1)
+            : default_eof_seq;
+
+    V3ForkCutPlan plan;
+    plan.closed_turns_total = turns.size();
+    if (cut_turn_spec.empty()) {
+        plan.cut_seq = default_cut_seq;
+        plan.turns_kept = turns.size();
+        plan.cut_turn_id = turns.empty() ? std::string() : turns.back().turn_id;
+        return plan;
+    }
+
+    if (cut_turn_spec.front() == '-') {
+        if (cut_turn_spec.size() < 2) {
+            return std::unexpected(std::make_pair(
+                std::string("fork.invalid_cut_turn"),
+                std::string("--at 相对回退须为 -<正整数>(如 -1 表示丢弃最后 1 轮)")));
+        }
+        std::size_t drop_count = 0;
+        for (std::size_t i = 1; i < cut_turn_spec.size(); ++i) {
+            const char c = cut_turn_spec[i];
+            if (c < '0' || c > '9') {
+                return std::unexpected(std::make_pair(
+                    std::string("fork.invalid_cut_turn"),
+                    "非法回退轮数: " + std::string(cut_turn_spec)));
+            }
+            drop_count = drop_count * 10 + static_cast<std::size_t>(c - '0');
+        }
+        if (drop_count == 0) {
+            return std::unexpected(std::make_pair(
+                std::string("fork.invalid_cut_turn"),
+                std::string("--at -0 无意义;使用 --at -1 回退 1 轮或省略 --at 分叉当前最新轮")));
+        }
+        if (drop_count > turns.size()) {
+            return std::unexpected(std::make_pair(
+                std::string("fork.turn_out_of_range"),
+                "源会话仅包含 " + std::to_string(turns.size()) +
+                    " 轮已收口对话,无法回退 " + std::to_string(drop_count) + " 轮"));
+        }
+        const std::size_t first_dropped = turns.size() - drop_count;
+        plan.cut_seq = turns[first_dropped].first_seq > 1 ? turns[first_dropped].first_seq - 1 : 1;
+        plan.turns_kept = first_dropped;
+        plan.cut_turn_id = first_dropped == 0 ? std::string() : turns[first_dropped - 1].turn_id;
+        return plan;
+    }
+
+    if (!IsCanonicalMainTurnId(cut_turn_spec)) {
+        return std::unexpected(std::make_pair(
+            std::string("fork.invalid_cut_turn"),
+            "--at 只接受 turn-<正整数> 或 -<正整数>,收到: " + std::string(cut_turn_spec)));
+    }
+    std::optional<std::size_t> matched;
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        if (turns[i].turn_id == cut_turn_spec) {
+            matched = i;
+            break;
+        }
+    }
+    if (!matched.has_value()) {
+        return std::unexpected(std::make_pair(
+            std::string("fork.turn_not_found"),
+            "源会话中未找到已收口回合: " + std::string(cut_turn_spec)));
+    }
+    if (*matched + 1 < turns.size()) {
+        plan.cut_seq = turns[*matched + 1].first_seq - 1;
+    } else {
+        plan.cut_seq = default_cut_seq;
+    }
+    plan.turns_kept = *matched + 1;
+    plan.cut_turn_id = turns[*matched].turn_id;
+    return plan;
+}
+
+}  // namespace
+
+SessionManager::ForkOutcome SessionManager::ForkV3(const ForkRequest& request,
+                                                   ForkBeforeSealHook before_seal) {
+    ForkOutcome outcome;
+    const auto fail_unlocked = [&outcome](std::string code, std::string message) {
+        outcome.error_code = std::move(code);
+        outcome.message = std::move(message);
+        return outcome;
+    };
+    if (request.switch_active) {
+        bool expected = false;
+        if (!boundary_in_progress_.compare_exchange_strong(expected, true)) {
+            return fail_unlocked("fork.busy", "会话换账操作进行中,请稍后再试");
+        }
+    }
+    struct BoundaryGuard {
+        std::atomic<bool>& flag;
+        bool armed = false;
+        ~BoundaryGuard() {
+            if (armed) {
+                flag.store(false);
+            }
+        }
+    } guard{boundary_in_progress_, request.switch_active};
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (managed_mode_) {
+        return fail_unlocked(kManagedOperationUnavailable, "managed session does not support local fork");
+    }
+    if (options_.named_result_factory) {
+        return fail_unlocked("named_result.cross_session_unsupported",
+                             "external named storage requires same-ID continuation");
+    }
+
+    std::string source_id = request.source_session_id;
+    if (source_id.empty()) {
+        if (!active_.has_value()) {
+            return fail_unlocked("fork.no_active_session", "当前没有活动会话可供分叉");
+        }
+        source_id = active_->session_id();
+    }
+    if (!IsSafeSingleSegment(source_id)) {
+        return fail_unlocked("fork.source_invalid_ref", "非法源会话 ID: " + source_id);
+    }
+    outcome.source_session_id = source_id;
+
+    const std::filesystem::path source_dir = SessionDirOf(source_id);
+    if (!std::filesystem::is_directory(source_dir)) {
+        return fail_unlocked("fork.source_not_found", "源会话目录不存在: " + source_id);
+    }
+    const auto v3_probe = v3::ProbeV3SessionStream(source_dir);
+    if (v3_probe.status != v3::V3StreamProbe::Status::V3Stream) {
+        return fail_unlocked("fork.source_not_v3",
+                             "仅支持从 V3 会话流执行显式分叉: " + v3_probe.detail);
+    }
+    const std::filesystem::path v3_stream = v3_probe.stream;
+
+    // 1. 捕获源账行集:若源即本 manager 正在写的 active_,走 V3Writer::CaptureJournal
+    //    兼容 Windows 共享句柄;否则走只读 JournalFileAnchor(不因外部活锁拒绝分叉)。
+    std::vector<std::string> raw_lines;
+    if (active_.has_value() && active_->session_id() == source_id && active_->v3_main.has_value()) {
+        auto captured = active_->v3_main->CaptureJournal();
+        if (!captured.has_value()) {
+            return fail_unlocked("fork.source_corrupt", captured.error());
+        }
+        auto parsed_lines = RecoveryStreamLines(captured->bytes(), std::nullopt, true);
+        (void)captured->Close();
+        if (!parsed_lines.has_value()) {
+            return fail_unlocked("fork.source_corrupt", parsed_lines.error());
+        }
+        raw_lines = std::move(*parsed_lines);
+    } else {
+        auto captured = JournalFileAnchor::ReadExisting(v3_stream, std::nullopt);
+        if (!captured.has_value()) {
+            return fail_unlocked("fork.source_corrupt", captured.error());
+        }
+        auto parsed_lines = RecoveryStreamLines(captured->bytes, std::nullopt, true);
+        (void)captured->anchor->Close();
+        if (!parsed_lines.has_value()) {
+            return fail_unlocked("fork.source_corrupt", parsed_lines.error());
+        }
+        raw_lines = std::move(*parsed_lines);
+    }
+
+    auto full_ledger = v3::ReadV3LedgerOwned(v3_stream, raw_lines);
+    if (!full_ledger.has_value()) {
+        return fail_unlocked("fork.source_corrupt", full_ledger.error());
+    }
+    for (const auto& event : full_ledger->events) {
+        if (event.kind != v3::EventKindV3::SessionStarted) {
+            continue;
+        }
+        if (event.payload.value("runKind", std::string()) == RunKindName(RunKind::OneShot)) {
+            return fail_unlocked("fork.source_not_forkable", "one_shot 单发场不支持交互分叉");
+        }
+        if (outcome.effective_cwd.empty()) {
+            outcome.effective_cwd = event.payload.value("launchCwd", options_.launch_cwd);
+        }
+        break;
+    }
+    if (!request.launch_cwd_override.empty()) {
+        outcome.effective_cwd = request.launch_cwd_override;
+    } else if (outcome.effective_cwd.empty()) {
+        outcome.effective_cwd = options_.launch_cwd;
+    }
+
+    // 2. 解析切点并在必要时裁剪行集重放,精确还原切点时刻的上下文链与控制态。
+    const auto cut_plan =
+        ResolveV3ForkCutPlan(*full_ledger, request.cut_turn_spec, request.in_flight_turn_id);
+    if (!cut_plan.has_value()) {
+        return fail_unlocked(cut_plan.error().first, cut_plan.error().second);
+    }
+    outcome.cut_seq = cut_plan->cut_seq;
+    outcome.cut_turn_id = cut_plan->cut_turn_id;
+    outcome.closed_turns_in_source = cut_plan->closed_turns_total;
+    outcome.turns_kept = cut_plan->turns_kept;
+
+    v3::V3Ledger cut_ledger;
+    if (cut_plan->cut_seq < raw_lines.size()) {
+        raw_lines.resize(static_cast<std::size_t>(cut_plan->cut_seq));
+        auto sliced = v3::ReadV3LedgerOwned(v3_stream, raw_lines);
+        if (!sliced.has_value()) {
+            return fail_unlocked("fork.cut_corrupt", sliced.error());
+        }
+        cut_ledger = std::move(*sliced);
+    } else {
+        cut_ledger = std::move(*full_ledger);
+    }
+
+    const auto last_entry = cut_ledger.LastEntry();
+    if (!last_entry.has_value()) {
+        return fail_unlocked("fork.source_corrupt", "源会话切点为空");
+    }
+    const std::string source_last_id = last_entry->is_message
+                                           ? cut_ledger.messages[last_entry->index].message_id
+                                           : cut_ledger.events[last_entry->index].event_id;
+    const std::string source_last_hash = last_entry->is_message
+                                             ? cut_ledger.messages[last_entry->index].line_hash
+                                             : cut_ledger.events[last_entry->index].line_hash;
+
+    auto folded = FoldV3ResumeChain(cut_ledger, v3_stream);
+    if (!folded.has_value()) {
+        return fail_unlocked(folded.error().code == "chain" ? "fork.source_chain_broken"
+                                                            : "fork.source_corrupt",
+                             folded.error().message);
+    }
+    outcome.effective_conversation = folded->conversation;
+
+    ReplayState projection;
+    projection.session_id = cut_ledger.session_id;
+    projection.run_id = cut_ledger.run_id;
+    projection.effective_conversation = outcome.effective_conversation;
+    const std::string replay_version = "v3-context-chain-2";
+    const std::string imported_state_hash = ComputeReplayStateHash(projection);
+
+    std::optional<std::string> source_title;
+    std::string source_title_event_id;
+    std::uint64_t source_title_seq = 0;
+    std::string source_title_hash;
+    std::optional<ApprovalMode> source_approval_mode;
+    for (const auto& event : cut_ledger.events) {
+        if (event.kind == v3::EventKindV3::SessionTitleApplied) {
+            const std::string t = event.payload.value("title", std::string());
+            if (!t.empty()) {
+                outcome.control.title = t;
+                source_title = t;
+                source_title_event_id = event.event_id;
+                source_title_seq = event.seq;
+                source_title_hash = event.line_hash;
+            }
+        } else if (event.kind == v3::EventKindV3::ApprovalModeApplied) {
+            if (event.payload.contains("mode") && event.payload["mode"].is_string()) {
+                source_approval_mode =
+                    ParseApprovalModeOrDefault(event.payload["mode"].get<std::string>());
+            }
+        } else if (event.kind == v3::EventKindV3::SessionContextWindowApplied) {
+            const auto window = event.payload.find("contextWindow");
+            if (window != event.payload.end() &&
+                ((window->is_number_unsigned() && window->get<std::uint64_t>() > 0) ||
+                 (window->is_number_integer() && window->get<std::int64_t>() > 0))) {
+                outcome.control.context_window = window->get<std::uint64_t>();
+                outcome.control.context_window_provider =
+                    event.payload.value("provider", std::string());
+                outcome.control.context_window_model =
+                    event.payload.value("model", std::string());
+                outcome.control.context_window_source =
+                    event.payload.value("source", std::string());
+            }
+        }
+    }
+
+    // 3. 创建新分叉场(start_reason="fork",旧场未封前先建稳新场)。
+    auto session = OpenV3SessionLocked("fork", source_id, request.launch_cwd_override);
+    if (!session.has_value()) {
+        return fail_unlocked("fork.open_failed", session.error());
+    }
+    outcome.new_session_id = session->session_id();
+    outcome.new_main_run_id = session->manifest.main_run_id;
+    outcome.new_v3_stream = session->directory.v3_stream_path();
+
+    const std::string create_op = NewStampId();
+    LifecycleIntent intent;
+    intent.operation_id = create_op;
+    intent.operation = LifecycleOperationName(LifecycleOperation::CreateSession);
+    intent.workspace_key = workspace_key_;
+    intent.session_id = session->session_id();
+    intent.requested_at_ms = clock_->WallMs();
+    intent.parameters["start_reason"] = "fork";
+    intent.parameters["resumed_from_session_id"] = source_id;
+    intent.parameters["forked_from_session_id"] = source_id;
+    if (!outcome.cut_turn_id.empty()) {
+        intent.parameters["cut_turn_id"] = outcome.cut_turn_id;
+    }
+    intent.parameters["cut_seq"] = outcome.cut_seq;
+    intent.parameters["trajectory_format"] = "v3";
+    if (const auto intent_dir = lifecycle().WriteIntent(intent); !intent_dir.has_value()) {
+        return fail_unlocked("fork.lifecycle_failed", intent_dir.error());
+    }
+
+    // 4. 落 resume.source.attached(五键精确指向切点行 seq/id/hash)。
+    nlohmann::json source_ref = nlohmann::json::object(
+        {{"sessionId", source_id},
+         {"runId", cut_ledger.run_id},
+         {"seq", last_entry->seq},
+         {"id", source_last_id},
+         {"hash", source_last_hash}});
+    v3::EventDraft attached;
+    attached.kind = v3::EventKindV3::ResumeSourceAttached;
+    attached.payload = nlohmann::json{{"sourceRef", std::move(source_ref)},
+                                      {"replayVersion", replay_version},
+                                      {"importedStateHash", imported_state_hash}};
+    const auto attached_receipt =
+        session->v3_main->AppendEvent(std::move(attached), Durability::PowerLoss);
+    if (attached_receipt.status != v3::WriteReceipt::Status::Committed) {
+        return fail_unlocked("fork.attach_failed",
+                             "resume.source.attached 落盘失败: " + attached_receipt.error_code);
+    }
+    outcome.resume_attached_event_id = attached_receipt.id;
+
+    // 5. 标题与审批档重申。
+    if (!request.title_override.empty()) {
+        outcome.effective_title = request.title_override;
+        outcome.control.title = outcome.effective_title;
+        v3::EventDraft manual_title;
+        manual_title.kind = v3::EventKindV3::SessionTitleApplied;
+        manual_title.payload =
+            nlohmann::json{{"title", outcome.effective_title}, {"source", "manual"}};
+        const auto title_receipt =
+            session->v3_main->AppendEvent(std::move(manual_title), Durability::PowerLoss);
+        if (title_receipt.status != v3::WriteReceipt::Status::Committed) {
+            return fail_unlocked("fork.title_failed", title_receipt.error_code);
+        }
+    } else if (source_title.has_value()) {
+        outcome.effective_title = *source_title + " (fork)";
+        outcome.control.title = outcome.effective_title;
+        v3::EventDraft inherited;
+        inherited.kind = v3::EventKindV3::SessionTitleApplied;
+        inherited.payload = nlohmann::json{
+            {"title", outcome.effective_title},
+            {"source", "inherited"},
+            {"inheritedFrom",
+             nlohmann::json{{"sessionId", source_id},
+                            {"runId", cut_ledger.run_id},
+                            {"seq", source_title_seq},
+                            {"id", source_title_event_id},
+                            {"hash", source_title_hash}}}};
+        const auto title_receipt =
+            session->v3_main->AppendEvent(std::move(inherited), Durability::PowerLoss);
+        if (title_receipt.status != v3::WriteReceipt::Status::Committed) {
+            return fail_unlocked("fork.title_failed", title_receipt.error_code);
+        }
+    }
+
+    {
+        const ApprovalMode effective = StricterApprovalMode(
+            source_approval_mode.value_or(options_.approval_mode), options_.approval_mode);
+        v3::EventDraft recomputed;
+        recomputed.kind = v3::EventKindV3::ApprovalModeApplied;
+        recomputed.payload = nlohmann::json{
+            {"mode", ApprovalModeMachineName(effective)},
+            {"source", "resume_recomputed"},
+            {"policyVersion", std::string(kApprovalPolicyVersion)}};
+        if (source_approval_mode.has_value()) {
+            recomputed.payload["oldMode"] = ApprovalModeMachineName(*source_approval_mode);
+        }
+        const auto mode_receipt =
+            session->v3_main->AppendEvent(std::move(recomputed), Durability::PowerLoss);
+        if (mode_receipt.status != v3::WriteReceipt::Status::Committed) {
+            return fail_unlocked("fork.approval_failed", mode_receipt.error_code);
+        }
+        outcome.approval_mode = effective;
+    }
+
+    // 6. 抄入截至切点的有效对话并一次 AdmitMessages 进链。
+    if (!folded->imports.empty()) {
+        std::vector<std::string> import_ids;
+        import_ids.reserve(folded->imports.size());
+        for (const v3::MessageDraft& draft : folded->imports) {
+            const auto receipt =
+                session->v3_main->AppendMessage(draft, Durability::ProcessCrash);
+            if (receipt.status != v3::WriteReceipt::Status::Committed) {
+                return fail_unlocked("fork.import_failed",
+                                     "消息抄本落盘失败: " + receipt.error_code);
+            }
+            import_ids.push_back(receipt.id);
+        }
+        const auto admitted =
+            session->v3_main->AdmitMessages(std::move(import_ids), Durability::PowerLoss);
+        if (admitted.status != v3::WriteReceipt::Status::Committed) {
+            return fail_unlocked("fork.admit_failed",
+                                 "上下文链提交失败: " + admitted.error_code);
+        }
+    }
+
+    // 7. 领域层封口前钩子(继承切点 system、拷贝 Soul 快照、分叉 Goal 并强制置 Paused)。
+    if (before_seal) {
+        auto hooked = before_seal(*session->v3_main, session->session_dir(), source_dir,
+                                  cut_ledger, outcome.resume_attached_event_id);
+        if (!hooked.has_value()) {
+            (void)session->v3_main->Close();
+            session->memory_capability.CloseWrites();
+            session->named_result_capability.CloseWrites();
+            session->lock.Release();
+            return fail_unlocked("fork.domain_hook_failed", hooked.error());
+        }
+    }
+
+    LifecycleResult result;
+    result.operation_id = create_op;
+    result.status = "completed";
+    result.completed_at_ms = clock_->WallMs();
+    result.outcome["session_dir"] = platform::PathToUtf8(session->session_dir());
+    result.outcome["resumed_from_session_id"] = source_id;
+    result.outcome["forked_from_session_id"] = source_id;
+    result.outcome["imported_state_hash"] = imported_state_hash;
+    result.outcome["trajectory_format"] = "v3";
+    if (const auto written = lifecycle().WriteResult(result); !written.has_value()) {
+        return fail_unlocked("fork.lifecycle_failed", written.error());
+    }
+
+    // 8. 落点分流:--stay / thread/fork 封存新场并保留当前 active_;默认切换则封旧场并接管新场。
+    if (!request.switch_active) {
+        v3::EventDraft ended;
+        ended.kind = v3::EventKindV3::SessionEnded;
+        ended.payload = nlohmann::json{{"reason", "fork_created"}, {"closeQuality", "clean"}};
+        const auto ended_receipt =
+            session->v3_main->AppendEvent(std::move(ended), Durability::PowerLoss);
+        if (ended_receipt.status != v3::WriteReceipt::Status::Committed) {
+            return fail_unlocked("fork.seal_failed", ended_receipt.error_code);
+        }
+        if (const auto closed = session->v3_main->Close(); !closed.has_value()) {
+            return fail_unlocked("fork.seal_failed", closed.error());
+        }
+        session->memory_capability.CloseWrites();
+        session->named_result_capability.CloseWrites();
+        session->lock.Release();
+        outcome.active_switched = false;
+        return outcome;
+    }
+
+    if (active_.has_value()) {
+        CloseRequest close_req;
+        close_req.reason = "switch_to_fork";
+        NullClearParticipant null_participant;
+        const CloseOutcome closed = CloseV3Locked(close_req, &null_participant);
+        if (!closed.error_code.empty()) {
+            (void)session->v3_main->Close();
+            session->memory_capability.CloseWrites();
+            session->named_result_capability.CloseWrites();
+            session->lock.Release();
+            return fail_unlocked("fork." + closed.error_code, "封旧场失败: " + closed.message);
+        }
+        active_->memory_capability.CloseWrites();
+        active_->named_result_capability.CloseWrites();
+        active_->lock.Release();
+    }
+    active_ = std::move(*session);
     outcome.active_switched = true;
     return outcome;
 }

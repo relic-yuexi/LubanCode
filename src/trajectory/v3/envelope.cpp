@@ -144,6 +144,7 @@ const char* MessagePurposeName(MessagePurpose value) {
         case MessagePurpose::GoalEvaluation: return "goal_evaluation";
         case MessagePurpose::ActionSummary: return "action_summary";
         case MessagePurpose::MemoryExtract: return "memory_extract";
+        case MessagePurpose::SideQuestion: return "side_question";
     }
     return "unknown";
 }
@@ -156,6 +157,7 @@ std::optional<MessagePurpose> MessagePurposeFromName(std::string_view name) {
     if (name == "goal_evaluation") return MessagePurpose::GoalEvaluation;
     if (name == "action_summary") return MessagePurpose::ActionSummary;
     if (name == "memory_extract") return MessagePurpose::MemoryExtract;
+    if (name == "side_question") return MessagePurpose::SideQuestion;
     return std::nullopt;
 }
 

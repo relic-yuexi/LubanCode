@@ -848,6 +848,199 @@ ParsedPlanCommand ParsePlanCommand(const std::string& args) {
     return parsed;
 }
 
+namespace {
+
+std::optional<int> ParseSmallPositiveInt(std::string_view text, int min_val, int max_val) {
+    if (text.empty()) {
+        return std::nullopt;
+    }
+    long long acc = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return std::nullopt;
+        }
+        acc = acc * 10 + (ch - '0');
+        if (acc > max_val) {
+            return std::nullopt;
+        }
+    }
+    if (acc < min_val || acc > max_val) {
+        return std::nullopt;
+    }
+    return static_cast<int>(acc);
+}
+
+bool IsValidForkCutTurnSpec(std::string_view spec) {
+    if (spec.empty()) {
+        return false;
+    }
+    if (spec[0] == '-') {
+        return ParseSmallPositiveInt(spec.substr(1), 1, 1000000).has_value();
+    }
+    constexpr std::string_view kTurnPrefix = "turn-";
+    if (spec.size() > kTurnPrefix.size() && spec.substr(0, kTurnPrefix.size()) == kTurnPrefix) {
+        return ParseSmallPositiveInt(spec.substr(kTurnPrefix.size()), 1, 100000000).has_value();
+    }
+    return false;
+}
+
+}  // namespace
+
+ParsedPersistentCommand ParsePersistentCommand(const std::string& args) {
+    ParsedPersistentCommand parsed;
+    const std::string trimmed = Trim(args);
+    if (trimmed.empty()) {
+        parsed.action = PersistentCommandAction::Toggle;
+        return parsed;
+    }
+    std::vector<std::string> words;
+    std::size_t pos = 0;
+    while (const auto tok = NextToken(trimmed, pos)) {
+        words.push_back(*tok);
+    }
+    if (words.empty()) {
+        parsed.action = PersistentCommandAction::Toggle;
+        return parsed;
+    }
+
+    const std::string first = ToLower(words[0]);
+    parsed.bad_word = words[0];
+    if (first == "off") {
+        if (words.size() == 1) {
+            parsed.action = PersistentCommandAction::Off;
+        }
+        return parsed;
+    }
+    if (first == "status") {
+        if (words.size() == 1) {
+            parsed.action = PersistentCommandAction::Status;
+        }
+        return parsed;
+    }
+    if (first == "on") {
+        if (words.size() == 1) {
+            parsed.action = PersistentCommandAction::On;
+            return parsed;
+        }
+        if (words.size() == 3 && ToLower(words[1]) == "--max-nudges") {
+            if (const auto val = ParseSmallPositiveInt(words[2], 1, 10)) {
+                parsed.action = PersistentCommandAction::On;
+                parsed.max_nudges = *val;
+            }
+            return parsed;
+        }
+        return parsed;
+    }
+    if (first == "--max-nudges") {
+        if (words.size() == 2) {
+            if (const auto val = ParseSmallPositiveInt(words[1], 1, 10)) {
+                parsed.action = PersistentCommandAction::Configure;
+                parsed.max_nudges = *val;
+            }
+        }
+        return parsed;
+    }
+    return parsed;
+}
+
+ParsedBtwCommand ParseBtwCommand(const std::string& args) {
+    ParsedBtwCommand parsed;
+    const std::string trimmed = Trim(args);
+    if (trimmed.empty()) {
+        return parsed;
+    }
+    std::size_t pos = 0;
+    const auto first = NextToken(trimmed, pos);
+    if (!first.has_value()) {
+        return parsed;
+    }
+    if (*first == "--") {
+        parsed.dashdash = true;
+        const std::string rest = Trim(trimmed.substr(pos));
+        if (!rest.empty()) {
+            parsed.action = BtwCommandAction::Ask;
+            parsed.prompt = rest;
+        }
+        return parsed;
+    }
+    const std::string rest = Trim(trimmed.substr(pos));
+    if (ToLower(*first) == "cancel" && rest.empty()) {
+        parsed.action = BtwCommandAction::Cancel;
+        return parsed;
+    }
+    parsed.action = BtwCommandAction::Ask;
+    parsed.prompt = trimmed;
+    return parsed;
+}
+
+ParsedForkCommand ParseForkCommand(const std::string& args) {
+    ParsedForkCommand parsed;
+    const std::string trimmed = Trim(args);
+    if (trimmed.empty()) {
+        parsed.valid = true;
+        return parsed;
+    }
+    std::vector<std::string> title_words;
+    std::size_t pos = 0;
+    while (const auto tok = NextToken(trimmed, pos)) {
+        if (*tok == "--") {
+            const std::string rest = Trim(trimmed.substr(pos));
+            if (!rest.empty()) {
+                title_words.push_back(rest);
+            }
+            break;
+        }
+        const std::string lower = ToLower(*tok);
+        if (lower == "--worktree") {
+            parsed.use_worktree = true;
+            continue;
+        }
+        if (lower == "--stay") {
+            parsed.stay = true;
+            continue;
+        }
+        if (lower == "--at") {
+            const auto spec = NextToken(trimmed, pos);
+            if (!spec.has_value()) {
+                parsed.error_hint = "--at 需要紧跟回合切点(如 turn-12 或 -1)";
+                return parsed;
+            }
+            const std::string lower_spec = ToLower(*spec);
+            if (!IsValidForkCutTurnSpec(lower_spec)) {
+                parsed.error_hint = "非法切点 \"" + *spec + "\"(支持 turn-<N> 或 -<K>)";
+                return parsed;
+            }
+            parsed.cut_turn_spec = lower_spec;
+            continue;
+        }
+        if (tok->size() >= 2 && (*tok)[0] == '-' && (*tok)[1] == '-') {
+            parsed.error_hint = "未知选项 \"" + *tok + "\"";
+            return parsed;
+        }
+        title_words.push_back(*tok);
+    }
+    for (std::size_t i = 0; i < title_words.size(); ++i) {
+        if (i > 0) {
+            parsed.title += ' ';
+        }
+        parsed.title += title_words[i];
+    }
+    parsed.valid = true;
+    return parsed;
+}
+
+bool IsBusyImmediateSlashCommand(const std::string& input) {
+    const ParsedSlashCommand slash = ParseSlashCommand(input);
+    if (slash.command == SlashCommand::Btw) {
+        return true;
+    }
+    if (slash.command == SlashCommand::Fork) {
+        const ParsedForkCommand fork_cmd = ParseForkCommand(slash.args);
+        return fork_cmd.valid && fork_cmd.stay;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // 命令词汇表(HC-05)
 // ---------------------------------------------------------------------------
@@ -942,6 +1135,10 @@ const std::vector<SlashCommandDescriptor>& SlashCommandDescriptors() {
         {SlashCommand::Loop, "loop", "slash.desc.loop", true},
         // Plan 模式单:裸敲/status/off/review/带正文。
         {SlashCommand::Plan, "plan", "slash.desc.plan", true},
+        // Persistent/Btw/Fork 会话控制单:持续实施档、旁路无痕问答与时间线分叉。
+        {SlashCommand::Persistent, "persistent", "slash.desc.persistent", true},
+        {SlashCommand::Btw, "btw", "slash.desc.btw", true},
+        {SlashCommand::Fork, "fork", "slash.desc.fork", true},
         // 统一 Package 封装单阶段 1:只读面(list/show/doctor,二级解析在
         // ParsePackageCommand)。
         {SlashCommand::Package, "package", "slash.desc.package", true},
@@ -1047,6 +1244,12 @@ const std::vector<SlashSubcommandDescriptor>& SlashSubcommandDescriptors() {
         {"/plan", "status", "slash.sub.plan.status"},
         {"/plan", "off", "slash.sub.plan.off"},
         {"/plan", "review", "slash.sub.plan.review"},
+
+        // /persistent 与 /btw 的二级词。
+        {"/persistent", "on", "slash.sub.persistent.on"},
+        {"/persistent", "off", "slash.sub.persistent.off"},
+        {"/persistent", "status", "slash.sub.persistent.status"},
+        {"/btw", "cancel", "slash.sub.btw.cancel"},
 
         // /record:ParseRecordCommand 的十个子命令词。
         {"/record", "status", "slash.sub.record.status"},

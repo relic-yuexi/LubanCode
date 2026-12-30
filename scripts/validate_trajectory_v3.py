@@ -171,7 +171,7 @@ GOAL_LIFECYCLES = {
 
 ROLES = {"system", "user", "assistant", "tool"}
 PURPOSES = {"conversation", "compact", "context_summary", "session_title", "capability",
-            "goal_evaluation", "action_summary", "memory_extract"}
+            "goal_evaluation", "action_summary", "memory_extract", "side_question"}
 ORIGINS = {
     "human", "soul", "session_runtime", "compact_runtime", "context_runtime",
     "hook", "skill", "subagent", "parent_agent",
@@ -339,8 +339,9 @@ def validate_line(obj: object, expect_seq: int) -> dict:
                 raise ValidationError("system 消息 turnId 恒为 null")
             if not isinstance(obj.get("systemMeta"), dict):
                 raise ValidationError("system 消息必带 systemMeta")
-            if purpose not in ("conversation", "compact", "goal_evaluation", "action_summary"):
-                raise ValidationError("system purpose 只能 conversation/compact/goal_evaluation/action_summary")
+            if purpose not in ("conversation", "compact", "goal_evaluation", "action_summary",
+                               "memory_extract", "session_title", "side_question"):
+                raise ValidationError("system purpose 只能 conversation/compact/goal_evaluation/action_summary/memory_extract/session_title/side_question")
         elif role == "user":
             if purpose == "context_summary":
                 if turn is not None:

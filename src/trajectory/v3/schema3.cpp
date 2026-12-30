@@ -668,12 +668,13 @@ std::optional<Schema3Error> ValidateMessageLine(const MessageLine& line) {
                 line.purpose != MessagePurpose::GoalEvaluation &&
                 line.purpose != MessagePurpose::ActionSummary &&
                 line.purpose != MessagePurpose::MemoryExtract &&
+                line.purpose != MessagePurpose::SideQuestion &&
                 // T11-A(§4.34):自动起名的旁路 system(标题精炼提示词),
                 // schema 纯追加放行;归首问主回合,不进 main 链。
                 line.purpose != MessagePurpose::SessionTitle) {
                 return Err("schema3.bad_purpose",
                            "system 消息 purpose 只能是 conversation/compact/goal_evaluation/action_summary/"
-                           "memory_extract 或 session_title");
+                           "memory_extract/side_question 或 session_title");
             }
             break;
         }

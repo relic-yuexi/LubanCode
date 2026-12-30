@@ -578,11 +578,14 @@ std::string AssembleSystemPrompt(const PromptOptions& options, PromptSourceLedge
     // 模板里明说"旧 Plan 指令已结束",防模型带着上一档的规矩跑(单子:
     // Codex 公开 issue 出过这类残留)。minimal_host_framing 下的非 Plan 极简
     // 基线省去这段切换铺垫(Plan 模式仍必注只读硬合同)。
-    if (!options.minimal_host_framing || options.plan_mode) {
-        const std::string mode_segment = ModeInstructionSegment(options.plan_mode);
+    if (!options.minimal_host_framing || options.plan_mode || options.persistent_mode) {
+        const std::string mode_segment =
+            ModeInstructionSegment(options.plan_mode, options.persistent_mode);
         append(mode_segment);
         PromptSourceLedgerEntry entry;
-        entry.rel_path = options.plan_mode ? "modes/plan.md" : "modes/default.md";
+        entry.rel_path = options.plan_mode         ? "modes/plan.md"
+                         : options.persistent_mode ? "modes/persistent.md"
+                                                   : "modes/default.md";
         entry.origin = PromptModuleOrigin::EmbeddedHostPolicy;
         LedgerAdd(ledger, std::move(entry), mode_segment, ledger_order++);
     }
@@ -622,12 +625,17 @@ PromptSourceLedger BuildPromptProfileLedger(const std::string& profile, const st
     return ledger;
 }
 
-std::string ModeInstructionSegment(bool plan_mode) {
+std::string ModeInstructionSegment(bool plan_mode, bool persistent_mode) {
     // modes/ 组不走 kAllModules 的"用户文件优先"回路——嵌入版即真值
     //(单子:mode instructions 宿主内置,不给项目覆盖)。embed 脚本按文件名
-    // 生成 kMode_<stem>(plan/default),这里按名字直取;构建期 GLOB 保证
-    // 在,防御分支返回空串,拼装侧空段不 append。
-    return std::string(plan_mode ? embedded::kMode_plan : embedded::kMode_default);
+    // 生成 kMode_<stem>(plan/persistent/default),这里按名字直取。
+    if (plan_mode) {
+        return std::string(embedded::kMode_plan);
+    }
+    if (persistent_mode) {
+        return std::string(embedded::kMode_persistent);
+    }
+    return std::string(embedded::kMode_default);
 }
 
 std::string UnattendedInstructionSegment(const std::string& language, std::optional<int> time_budget_secs) {

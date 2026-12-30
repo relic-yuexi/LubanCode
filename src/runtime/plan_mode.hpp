@@ -29,8 +29,8 @@ namespace lubancode::runtime {
 // 两根轴
 // ---------------------------------------------------------------------------
 
-// 协作模式:研究与设计(Plan)还是实施(Default)。与审批档(ApprovalMode)正交。
-enum class CollaborationMode { Default, Plan };
+// 协作模式:研究与设计(Plan)、标准实施(Default)、持续实施(Persistent)。与审批档(ApprovalMode)正交。
+enum class CollaborationMode { Default, Plan, Persistent };
 
 // ModePolicy 拒绝的稳定错误码(分层错误码风格,不拿中文正文作机器判断)。
 inline constexpr const char* kErrModeDenied = "mode.denied";

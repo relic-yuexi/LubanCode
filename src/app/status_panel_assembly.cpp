@@ -74,9 +74,13 @@ lubancode::cli::StatusPanelData BuildStatusPanelData(const StatusPanelInputs& in
     }
     // Plan 模式标记(只读研究硬闸单):与 confirm/auto/yolo 并列(规格
     // "plan · confirm"),不重置确认档。
-    if (inputs.session_runtime != nullptr &&
-        inputs.session_runtime->collaboration_mode() == lubancode::runtime::CollaborationMode::Plan) {
-        status_data.plan_mode = lubancode::cli::tr("plan.mode_label");
+    if (inputs.session_runtime != nullptr) {
+        if (inputs.session_runtime->collaboration_mode() == lubancode::runtime::CollaborationMode::Plan) {
+            status_data.plan_mode = lubancode::cli::tr("plan.mode_label");
+        } else if (inputs.session_runtime->collaboration_mode() ==
+                   lubancode::runtime::CollaborationMode::Persistent) {
+            status_data.plan_mode = lubancode::cli::tr("persistent.mode_label");
+        }
     }
     // goal/loop 会话状态段(goal 单合流):有常驻自动工作在跑才挂。v3
     // 快照在场吃 v3(§4.67 G3 跨壳统一投影),否则 v1 老折法。

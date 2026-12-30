@@ -84,6 +84,7 @@ struct TrajectorySessionLedger::Impl {
     };
     mutable std::optional<TranscriptCache> transcript_cache;
     std::uint64_t v2_bypass_binding_sequence = 0;
+    std::unique_ptr<std::mutex> bypass_bind_mutex = std::make_unique<std::mutex>();
     // Lazy scene owner; declared last so its destructor revokes before manager teardown.
     std::shared_ptr<TrajectoryBypassLeaseOwner> bypass_leases;
 };

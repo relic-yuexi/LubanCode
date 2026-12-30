@@ -25,6 +25,7 @@ enum class RequestPurpose {
     GoalContinue,       // 持久目标续跑
     LoopIteration,      // 循环迭代
     InsightsModelReview,  // /insights --model-review 的评议请求
+    SideQuestion,       // /btw 旁路无痕顺带一问
     OtherHostRequest,   // 宿主旁路请求(以上都不是)
 };
 

@@ -345,6 +345,7 @@ public:
     std::string NewMemoryTurnId();    // memory-turn-<n>,记忆抽取旁路内部
                                      // 回合(取消误报 ESC 单 Bug 2;同池同
                                      // 纪律,前缀互不撞名)
+    std::string NewBtwTurnId();       // btw-turn-<n>,/btw 旁路无痕问答内部回合
     std::string NewStepId();          // step-<n>
     std::string NewRequestId();  // request-<n>
     std::string NewStreamId();   // stream-<n>

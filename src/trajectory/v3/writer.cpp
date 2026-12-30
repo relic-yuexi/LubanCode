@@ -1456,6 +1456,10 @@ std::string V3Writer::NewMemoryTurnId() {
     // compact-turn/goaleval-turn 共用号池,前缀互不撞名(§4.6 同款纪律)。
     return impl_->NextId("memory-turn", 2);
 }
+std::string V3Writer::NewBtwTurnId() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->NextId("btw-turn", 2);
+}
 std::string V3Writer::NewStepId() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->NextId("step", 3);

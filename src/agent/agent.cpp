@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 
+#include "agent/btw_snapshot.hpp"
 #include "agent/compact.hpp"
 #include "agent/prompts.hpp"
 #include "agent/resolved_prompt_builder.hpp"
@@ -17,7 +18,9 @@ Agent::Agent(api::Backend& backend, tools::ToolRegistry& registry, AgentProfile 
     : backend_(backend),
       registry_(registry),
       profile_(std::move(profile)),
-      system_prompt_(profile_.system_prompt) {}
+      system_prompt_(profile_.system_prompt) {
+    PublishBypassBaseRequest(BuildForkedPrefixRequest(0, /*preserve_committed_previews=*/true));
+}
 
 std::vector<api::ToolDefinition> Agent::BuildToolDefinitions() const {
     std::vector<api::ToolDefinition> defs;
@@ -120,6 +123,31 @@ api::Request Agent::BuildForkedPrefixRequest(std::size_t prefix_durable_messages
         RehydrateToolResultImages(request, tool_artifact_dir);
     }
     return request;
+}
+
+void Agent::PublishBypassBaseRequest(api::Request snapshot) {
+    const std::size_t closed_count = ClosedPrefixMessageCount(snapshot.messages);
+    if (closed_count < snapshot.messages.size()) {
+        snapshot.messages.erase(
+            snapshot.messages.begin() + static_cast<std::ptrdiff_t>(closed_count),
+            snapshot.messages.end());
+    }
+    std::lock_guard<std::mutex> lock(bypass_snapshot_mutex_);
+    published_bypass_base_ = std::move(snapshot);
+}
+
+api::Request Agent::SnapshotBypassBaseRequest(const std::string& tool_artifact_dir,
+                                              bool host_turn_busy) const {
+    if (host_turn_busy || bypass_run_in_flight_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lock(bypass_snapshot_mutex_);
+        if (published_bypass_base_.has_value()) {
+            return *published_bypass_base_;
+        }
+        return api::Request{};
+    }
+    const std::size_t closed_count = ClosedPrefixMessageCount(context_.request_history());
+    return BuildForkedPrefixRequest(closed_count, /*preserve_committed_previews=*/true,
+                                    tool_artifact_dir);
 }
 
 }  // namespace lubancode::agent

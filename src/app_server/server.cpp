@@ -22,8 +22,12 @@
 #include <vector>
 
 #include "agent/agent.hpp"  // Agent/AgentProfile/AgentWiring(批四自立门户)
+#include "agent/btw_snapshot.hpp"
 #include "agent/context.hpp"  // ContextPressure:压力通报的形状
+#include "agent/persistent_stop_gate.hpp"
+#include "agent/prompt_assembler.hpp"
 #include "agent/token_calibrator.hpp"  // DefaultTokenCalibrator:token 估算校准的进程级实例
+#include "agent/turn_harness.hpp"
 #include "config/config.hpp"  // HomeLubancodeDir:P0-1 身份裁决的全局件止步
 #include "runtime/id_authority.hpp"
 #include "runtime/async_tool_runtime.hpp"  // 异步工具 P2:AppServer/Detached 面接线(dormant)
@@ -32,6 +36,7 @@
 #include "runtime/tool_trace_hub.hpp"
 #include "runtime/scoped_turn_bindings.hpp"
 #include "runtime/trajectory_session.hpp"  // P0-2:app-server 同一口接 Trajectory
+#include "runtime/worktree.hpp"
 #include "trajectory/session_index.hpp"    // P0-2:trace/query 冷回放的索引定位
 #include "runtime/turn_event_adapter.hpp"
 #include "runtime/turn_item.hpp"
@@ -40,6 +45,7 @@
 #include "tools/ask_user.hpp"
 #include "tools/path_utils.hpp"
 #include "tools/registry.hpp"
+#include "tools/todo_tool.hpp"
 #include "trajectory/session_manager.hpp"
 #include "workspace/identity.hpp"  // P0-1:thread 面 workspace 身份裁决
 #include "workspace/index.hpp"
@@ -1412,6 +1418,20 @@ void Server::RegisterMethods(Dispatcher& dispatcher) {
                     return MakeError(request.id, kErrInvalidParams, "turn/start 失败: " + policy_err);
                 }
             }
+            if (request.params.contains("collaborationMode") &&
+                request.params["collaborationMode"].is_string()) {
+                runtime::CollaborationMode parsed_mode = runtime::CollaborationMode::Default;
+                if (runtime::ParseCollaborationMode(
+                        request.params["collaborationMode"].get<std::string>(), parsed_mode)) {
+                    if (const auto rec = FindThread(thread_id);
+                        rec != nullptr && rec->session_service != nullptr &&
+                        rec->session_service->runtime() != nullptr &&
+                        !rec->turn_running.load()) {
+                        rec->session_service->runtime()->SetCollaborationMode(parsed_mode,
+                                                                              "turn_start");
+                    }
+                }
+            }
             std::string error_code;
             const nlohmann::json accepted =
                 AcceptTurnStart(thread_id, text, images, error_code, client_operation_id);
@@ -1483,6 +1503,84 @@ void Server::RegisterMethods(Dispatcher& dispatcher) {
                                      "回合不在跑,打断不受理: " + thread_id + " " + turn_id);
                 }
                 return MakeError(request.id, kErrInvalidParams, "turn/interrupt 失败: " + error_code);
+            }
+            return MakeResult(request.id, result);
+        });
+
+    // thread/fork(会话控制三原语单 §7.3):按切点派生新 V3 会话分支,支持忙态源无阻塞分叉。
+    dispatcher.RegisterMethod(
+        kMethodThreadFork,
+        [this](const IncomingRequest& request, DispatchContext& context)
+            -> std::optional<nlohmann::json> {
+            std::string source_thread_id;
+            std::string cut_turn_spec;
+            std::string title;
+            bool use_worktree = false;
+            const ParamsCheck base = CheckThreadForkParams(
+                request.params, source_thread_id, cut_turn_spec, title, use_worktree);
+            if (!base.ok) {
+                return MakeError(request.id, base.code, base.message);
+            }
+            std::string error_code;
+            std::string error_message;
+            const nlohmann::json result = HandleThreadFork(
+                source_thread_id, cut_turn_spec, title, use_worktree, error_code, error_message);
+            if (!error_code.empty()) {
+                return MakeError(
+                    request.id, kErrInvalidParams,
+                    error_message.empty() ? "thread/fork 失败: " + error_code : error_message,
+                    nlohmann::json{{"code", error_code}});
+            }
+            context.emit_event(
+                kEventThreadStarted,
+                MakeThreadStartedParams(result.value("threadId", std::string()),
+                                        result.value("cwd", std::string())),
+                false);
+            return MakeResult(request.id, result);
+        });
+
+    // turn/btw 与 turn/btw/cancel(会话控制三原语单 §7.3):豁免主轮单飞锁的旁路无痕问答。
+    dispatcher.RegisterMethod(
+        kMethodTurnBtw,
+        [this](const IncomingRequest& request, DispatchContext&)
+            -> std::optional<nlohmann::json> {
+            std::string thread_id;
+            std::string prompt;
+            int timeout_secs = 90;
+            const ParamsCheck base =
+                CheckTurnBtwParams(request.params, thread_id, prompt, timeout_secs);
+            if (!base.ok) {
+                return MakeError(request.id, base.code, base.message);
+            }
+            std::string error_code;
+            std::string error_message;
+            const nlohmann::json result =
+                HandleTurnBtw(thread_id, prompt, timeout_secs, error_code, error_message);
+            if (!error_code.empty()) {
+                return MakeError(
+                    request.id, kErrInvalidParams,
+                    error_message.empty() ? "turn/btw 失败: " + error_code : error_message,
+                    nlohmann::json{{"code", error_code}});
+            }
+            return MakeResult(request.id, result);
+        });
+
+    dispatcher.RegisterMethod(
+        kMethodTurnBtwCancel,
+        [this](const IncomingRequest& request, DispatchContext&)
+            -> std::optional<nlohmann::json> {
+            std::string thread_id;
+            std::string btw_id;
+            const ParamsCheck base = CheckTurnBtwCancelParams(request.params, thread_id, btw_id);
+            if (!base.ok) {
+                return MakeError(request.id, base.code, base.message);
+            }
+            std::string error_code;
+            const nlohmann::json result = HandleTurnBtwCancel(thread_id, btw_id, error_code);
+            if (!error_code.empty()) {
+                return MakeError(request.id, kErrInvalidParams,
+                                 "turn/btw/cancel 失败: " + error_code,
+                                 nlohmann::json{{"code", error_code}});
             }
             return MakeResult(request.id, result);
         });
@@ -1724,6 +1822,14 @@ nlohmann::json Server::HandleThreadStart(const nlohmann::json& params, std::stri
         threads_[record->thread_id] = record;
     }
     record->interactions = std::make_unique<InteractionLedger>(record->thread_id);
+    if (params.contains("collaborationMode") && params["collaborationMode"].is_string()) {
+        runtime::CollaborationMode parsed_mode = runtime::CollaborationMode::Default;
+        if (runtime::ParseCollaborationMode(params["collaborationMode"].get<std::string>(),
+                                            parsed_mode) &&
+            record->session_service != nullptr && record->session_service->runtime() != nullptr) {
+            record->session_service->runtime()->SetCollaborationMode(parsed_mode, "thread_start");
+        }
+    }
     Diagnose("thread 已建: " + record->thread_id);
     // 创建台账收尾(P3):场已建成,completed 行落稳才回成功回执——同键
     // 重发靠它找回原身份。落不稳如实报错(场已建、completed 无:重发会
@@ -1737,6 +1843,11 @@ nlohmann::json Server::HandleThreadStart(const nlohmann::json& params, std::stri
         return nlohmann::json();
     }
     nlohmann::json result{{"threadId", record->thread_id}, {"cwd", record->cwd}};
+    if (params.contains("collaborationMode") && record->session_service != nullptr &&
+        record->session_service->runtime() != nullptr) {
+        result["collaborationMode"] =
+            runtime::ToString(record->session_service->runtime()->collaboration_mode());
+    }
     // 应用Worker接入单 §八:启动冻结的连接快照随首场回执带回(additive
     // 字段;未冻结(老注入路/单测直设)不带,老前端零感知)。快照是
     // ServerOptions 里的冻结合同——同一 Worker 进程内的每一场都拿同一份,
@@ -1909,6 +2020,378 @@ nlohmann::json Server::HandleThreadResumeExecution(
     return nlohmann::json{{"threadId", record->thread_id}, {"cwd", record->cwd}, {"active", true}};
 }
 
+nlohmann::json Server::HandleThreadFork(const std::string& source_thread_id,
+                                        const std::string& cut_turn_spec,
+                                        const std::string& title, bool use_worktree,
+                                        std::string& out_error_code,
+                                        std::string& out_error_message) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+    out_error_code.clear();
+    out_error_message.clear();
+
+    const std::shared_ptr<ThreadRecord> live_source = FindThread(source_thread_id);
+    std::string source_cwd;
+    std::optional<workspace::WorkspaceIdentity> source_identity;
+
+    if (live_source != nullptr) {
+        if (live_source->stop_requested.load()) {
+            out_error_code = "thread.stopping";
+            out_error_message = "源 thread 正在停场";
+            return nlohmann::json();
+        }
+        if (live_source->session_service == nullptr ||
+            live_source->session_service->trajectory() == nullptr) {
+            out_error_code = "fork.no_ledger";
+            out_error_message = "源 thread 没有会话账";
+            return nlohmann::json();
+        }
+        source_cwd = live_source->cwd.empty() ? options_.cwd : live_source->cwd;
+    } else {
+        if (workspaces_dir_.empty()) {
+            out_error_code = "not_found";
+            out_error_message = "不认识的源 threadId(未配置 workspaces 根): " + source_thread_id;
+            return nlohmann::json();
+        }
+        const std::filesystem::path workspaces_root = tools::Utf8ToPath(workspaces_dir_);
+        std::optional<trajectory::WorkspaceSessionSummary> located_summary;
+        {
+            trajectory::SessionIndexQuery index_query;
+            index_query.all_workspaces = true;
+            index_query.include_archived = true;
+            const auto page = trajectory::QueryWorkspaceSessions(workspaces_root, index_query);
+            for (const auto& summary : page.entries) {
+                if (summary.session_id == source_thread_id) {
+                    located_summary = summary;
+                    break;
+                }
+            }
+        }
+        if (!located_summary.has_value()) {
+            out_error_code = "not_found";
+            out_error_message = "找不到源 thread 会话账: " + source_thread_id;
+            return nlohmann::json();
+        }
+        const auto room_dir = workspace::index::ResolveDirByWorkspaceKey(
+            workspaces_root, located_summary->workspace_key);
+        source_cwd = located_summary->cwd;
+        std::optional<workspace::WorkspaceManifest> room_manifest;
+        if (room_dir.has_value()) {
+            const auto manifest_read = workspace::ReadWorkspaceManifest(*room_dir);
+            if (manifest_read.status == workspace::ManifestRead::Status::Ok) {
+                room_manifest = manifest_read.manifest;
+            }
+        }
+        auto dir_exists = [](const std::string& path_utf8) {
+            if (path_utf8.empty()) return false;
+            std::error_code ec;
+            return std::filesystem::is_directory(tools::Utf8ToPath(path_utf8), ec) && !ec;
+        };
+        if (!dir_exists(source_cwd) && room_manifest.has_value()) {
+            for (auto it = room_manifest->checkouts.rbegin();
+                 it != room_manifest->checkouts.rend(); ++it) {
+                if (dir_exists(it->root)) {
+                    source_cwd = it->root;
+                    break;
+                }
+            }
+            if (!dir_exists(source_cwd) && dir_exists(room_manifest->identity_root)) {
+                source_cwd = room_manifest->identity_root;
+            }
+        }
+        if (source_cwd.empty()) {
+            source_cwd = options_.cwd;
+        }
+        if (!located_summary->workspace_key.empty()) {
+            const auto state_home = config::StateRootDir();
+            const std::filesystem::path home_path =
+                state_home.has_value() ? tools::Utf8ToPath(*state_home) : std::filesystem::path();
+            if (!source_cwd.empty()) {
+                auto resolved = workspace::ResolveWorkspaceIdentity(
+                    tools::Utf8ToPath(source_cwd), home_path);
+                if (resolved.has_value() &&
+                    resolved->workspace_key == located_summary->workspace_key) {
+                    source_identity = std::move(*resolved);
+                }
+            }
+            if (!source_identity.has_value() && room_manifest.has_value() &&
+                !room_manifest->identity_root.empty()) {
+                workspace::WorkspaceIdentity pinned;
+                pinned.workspace_key = room_manifest->workspace_key;
+                pinned.display_name = room_manifest->display_name;
+                pinned.identity_kind = room_manifest->identity_kind;
+                pinned.identity_root = tools::Utf8ToPath(room_manifest->identity_root);
+                const std::string fallback_root =
+                    !source_cwd.empty()
+                        ? source_cwd
+                        : (!room_manifest->checkouts.empty() ? room_manifest->checkouts.back().root
+                                                             : room_manifest->identity_root);
+                pinned.checkout_root = tools::Utf8ToPath(fallback_root);
+                pinned.project_root = pinned.checkout_root;
+                pinned.launch_cwd = pinned.checkout_root;
+                if (pinned.identity_kind == workspace::contracts::kIdentityKindGitCommon) {
+                    pinned.git_common_dir = pinned.identity_root;
+                }
+                source_identity = std::move(pinned);
+            }
+        }
+    }
+
+    cli::ForkWorktree wt;
+    if (use_worktree) {
+        wt = cli::CreateDetachedForkWorktree(tools::Utf8ToPath(source_cwd));
+        if (!wt.ok) {
+            out_error_code = "fork.worktree_failed";
+            out_error_message = wt.error.empty() ? "无法创建独立 git worktree" : wt.error;
+            return nlohmann::json();
+        }
+    }
+
+    const std::string target_cwd =
+        use_worktree ? wt.room_path.generic_string() : source_cwd;
+
+    trajectory::SessionManager::ForkRequest fork_req;
+    fork_req.source_session_id = source_thread_id;
+    fork_req.cut_turn_spec = cut_turn_spec;
+    fork_req.title_override = title;
+    fork_req.launch_cwd_override = use_worktree ? target_cwd : std::string();
+    fork_req.switch_active = false;
+
+    runtime::TrajectoryForkSummary summary;
+    if (live_source != nullptr) {
+        summary = live_source->session_service->trajectory()->ForkSession(std::move(fork_req));
+    } else {
+        runtime::TrajectorySessionLedger::Options cold_opts;
+        if (!workspaces_dir_.empty()) {
+            cold_opts.workspaces_root = tools::Utf8ToPath(workspaces_dir_);
+        }
+        if (source_identity.has_value()) {
+            cold_opts.workspace_identity = *source_identity;
+        }
+        cold_opts.workspace_root = tools::Utf8ToPath(source_cwd);
+        cold_opts.launch_cwd = target_cwd;
+        cold_opts.lubancode_version = options_.lubancode_version;
+        cold_opts.approval_mode = options_.permission_mode;
+        summary = runtime::TrajectorySessionLedger::ForkColdSession(std::move(cold_opts),
+                                                                    std::move(fork_req));
+    }
+
+    if (!summary.outcome.ok()) {
+        if (use_worktree) {
+            cli::RollbackDetachedForkWorktree(wt);
+        }
+        out_error_code = summary.outcome.error_code;
+        out_error_message = summary.outcome.message;
+        return nlohmann::json();
+    }
+
+    std::string resume_err;
+    std::string reject_reason;
+    std::string reject_detail;
+    bool unused_forked = false;
+    const nlohmann::json activated = HandleThreadResumeExecution(
+        summary.outcome.new_session_id, target_cwd, source_identity, /*fork_if_locked=*/false,
+        resume_err, reject_reason, reject_detail, unused_forked);
+    if (!resume_err.empty()) {
+        if (use_worktree) {
+            cli::RollbackDetachedForkWorktree(wt);
+        }
+        out_error_code = resume_err;
+        out_error_message =
+            reject_detail.empty() ? ("分叉新场激活失败: " + resume_err) : reject_detail;
+        return nlohmann::json();
+    }
+
+    const std::string forked_thread_id = activated.value("threadId", summary.outcome.new_session_id);
+    if (live_source != nullptr) {
+        if (const auto forked_rec = FindThread(forked_thread_id); forked_rec != nullptr) {
+            {
+                std::lock_guard<std::mutex> src_lock(live_source->policy_mutex);
+                std::lock_guard<std::mutex> dst_lock(forked_rec->policy_mutex);
+                forked_rec->model_override = live_source->model_override;
+                forked_rec->reasoning_effort_override = live_source->reasoning_effort_override;
+                forked_rec->approval_mode_override = live_source->approval_mode_override;
+            }
+            if (live_source->session_service != nullptr &&
+                live_source->session_service->runtime() != nullptr &&
+                forked_rec->session_service != nullptr &&
+                forked_rec->session_service->runtime() != nullptr) {
+                const auto src_mode = live_source->session_service->runtime()->collaboration_mode();
+                if (src_mode != runtime::CollaborationMode::Default) {
+                    forked_rec->session_service->runtime()->SetCollaborationMode(src_mode,
+                                                                                 "thread_fork");
+                }
+            }
+        }
+    }
+
+    nlohmann::json result{
+        {"threadId", forked_thread_id},
+        {"sourceThreadId", source_thread_id},
+        {"cutTurnId", summary.outcome.cut_turn_id},
+        {"turnsKept", summary.outcome.turns_kept},
+        {"cwd", target_cwd},
+        {"active", true},
+        {"forkedGoalPaused", !summary.forked_goal_id.empty()},
+    };
+    if (!summary.forked_goal_id.empty()) {
+        result["forkedGoalId"] = summary.forked_goal_id;
+    }
+    if (use_worktree) {
+        result["worktreeBranch"] = wt.branch;
+    }
+    return result;
+}
+
+nlohmann::json Server::HandleTurnBtw(const std::string& thread_id, const std::string& prompt,
+                                     int timeout_secs, std::string& out_error_code,
+                                     std::string& out_error_message) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+    out_error_code.clear();
+    out_error_message.clear();
+
+    const std::shared_ptr<ThreadRecord> record = FindThread(thread_id);
+    if (record == nullptr) {
+        out_error_code = "not_found";
+        out_error_message = "不认识的 threadId: " + thread_id;
+        return nlohmann::json();
+    }
+    if (record->stop_requested.load()) {
+        out_error_code = "thread.stopping";
+        out_error_message = "thread 正在停场";
+        return nlohmann::json();
+    }
+    if (record->btw_runner.Busy()) {
+        out_error_code = "btw.busy";
+        out_error_message = "该 thread 已有一条 /btw 旁路请求正在处理";
+        return nlohmann::json();
+    }
+    if (!backend_factory_) {
+        out_error_code = "backend_unavailable";
+        out_error_message = "服务未配置独立采样后端工厂";
+        return nlohmann::json();
+    }
+    std::unique_ptr<api::Backend> detached_backend = backend_factory_();
+    if (detached_backend == nullptr) {
+        out_error_code = "backend_unavailable";
+        out_error_message = "独立采样后端构造失败";
+        return nlohmann::json();
+    }
+
+    std::string model_override;
+    std::optional<std::string> effort_override;
+    {
+        std::lock_guard<std::mutex> plock(record->policy_mutex);
+        model_override = record->model_override;
+        effort_override = record->reasoning_effort_override;
+    }
+    std::string effective_provider = options_.session_provider;
+    std::string effective_wire = options_.session_wire;
+    std::string effective_model = !model_override.empty() ? model_override : options_.session_model;
+    if (options_.live_turn_policy) {
+        const ServerOptions::LiveTurnPolicy live =
+            options_.live_turn_policy(model_override, effort_override);
+        if (!live.provider.empty()) effective_provider = live.provider;
+        if (!live.wire.empty()) effective_wire = live.wire;
+        if (!live.model.empty()) effective_model = live.model;
+    }
+    if (effective_model.empty()) {
+        effective_model = "default";
+    }
+
+    api::Request base_req;
+    {
+        std::lock_guard<std::mutex> elock(record->execution_init_mutex);
+        if (record->session_service != nullptr && record->session_service->execution() != nullptr) {
+            std::string artifact_dir;
+            if (record->session_service->trajectory() != nullptr) {
+                artifact_dir = (record->session_service->trajectory()->session_dir() / "artifacts" /
+                                "sha256")
+                                   .generic_string();
+            }
+            base_req = record->session_service->execution()->agent().SnapshotBypassBaseRequest(
+                artifact_dir, record->turn_running.load());
+        } else {
+            base_req.system = (record->assembly != nullptr &&
+                               !record->assembly->agent_profile.system_prompt.empty())
+                                  ? record->assembly->agent_profile.system_prompt
+                                  : std::string(kAppServerDefaultSystemPrompt);
+            if (record->session_service != nullptr &&
+                record->session_service->trajectory() != nullptr) {
+                base_req.prompt_cache_key =
+                    "lubancode-" + record->session_service->trajectory()->session_id();
+            }
+        }
+    }
+    if (base_req.model.empty()) {
+        base_req.model = effective_model;
+    } else if (!model_override.empty()) {
+        base_req.model = effective_model;
+    }
+
+    api::Request wire_req =
+        agent::BuildBtwRequestFromBase(std::move(base_req), effective_wire, prompt);
+
+    app::BtwRunner::Inputs inputs;
+    inputs.backend = std::move(detached_backend);
+    inputs.wire_request = std::move(wire_req);
+    inputs.question = prompt;
+    inputs.model = effective_model;
+    inputs.provider = effective_provider;
+    inputs.trajectory_wire = effective_wire;
+    inputs.trajectory =
+        record->session_service != nullptr ? record->session_service->trajectory() : nullptr;
+    inputs.timeout_secs = timeout_secs > 0 ? timeout_secs : 90;
+    inputs.max_tokens = 2048;
+    inputs.on_finished = [this, thread_id](const app::BtwRunner::Outcome& outcome) {
+        nlohmann::json payload{
+            {"threadId", thread_id},
+            {"btwId", outcome.btw_id},
+            {"ok", outcome.ok},
+            {"cancelled", outcome.cancelled},
+            {"text", outcome.answer},
+            {"cacheHit", outcome.cache_hit},
+            {"durationMs", outcome.duration_ms},
+            {"usageReported", outcome.usage_reported},
+        };
+        if (!outcome.error_message.empty()) {
+            payload["error"] = outcome.error_message;
+        }
+        if (outcome.usage_reported) {
+            payload["usage"] = UsageToJson(outcome.usage);
+        }
+        EmitEventSafe(kEventTurnBtwCompleted, payload);
+    };
+
+    const auto started = record->btw_runner.Start(std::move(inputs));
+    if (!started.has_value()) {
+        out_error_code = started.error();
+        out_error_message = "turn/btw 启动失败: " + started.error();
+        return nlohmann::json();
+    }
+
+    EmitEventSafe(kEventTurnBtwStarted,
+                  nlohmann::json{{"threadId", thread_id}, {"btwId", *started}, {"prompt", prompt}});
+    return nlohmann::json{{"threadId", thread_id}, {"btwId", *started}};
+}
+
+nlohmann::json Server::HandleTurnBtwCancel(const std::string& thread_id, const std::string& btw_id,
+                                           std::string& out_error_code) {
+    std::lock_guard<std::recursive_mutex> dispatch_lock(rpc_dispatch_mutex_);
+    out_error_code.clear();
+
+    const std::shared_ptr<ThreadRecord> record = FindThread(thread_id);
+    if (record == nullptr) {
+        out_error_code = "not_found";
+        return nlohmann::json();
+    }
+    const auto cancelled_id = record->btw_runner.RequestCancel();
+    return nlohmann::json{
+        {"threadId", thread_id},
+        {"cancelled", cancelled_id.has_value()},
+        {"btwId", cancelled_id.value_or(btw_id)},
+    };
+}
+
 // 测试直驱:一场 thread 的主账路径(V3-GAP-04 两代兼容断言用)。
 std::string Server::ThreadMainPathForTest(const std::string& thread_id) {
     const std::shared_ptr<ThreadRecord> record = FindThread(thread_id);
@@ -2079,6 +2562,7 @@ nlohmann::json Server::HandleThreadStop(const std::string& thread_id, std::strin
         record->stop_requested.store(true);
         record->interrupt_requested.store(true);
         record->interactions->CancelPending();
+        (void)record->btw_runner.RequestCancel();
         if (record->session_service != nullptr) record->session_service->RequestExecutionShutdown();
         need_wait = record->turn_worker.joinable();
     }
@@ -2088,6 +2572,7 @@ nlohmann::json Server::HandleThreadStop(const std::string& thread_id, std::strin
         // Do NOT hold rpc_dispatch_mutex_ while waiting/joining.
         record->interrupt_requested.store(true);
         record->interactions->CancelPending();
+        (void)record->btw_runner.RequestCancel();
         if (!WaitForTurnCompletion(*record, options_.interrupt_hard_deadline_ms)) {
             Diagnose("thread 停场待回合退出,保留会话账: " + thread_id);
             out_error_code = "thread.stop_pending";
@@ -2352,44 +2837,47 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
         // Keep the actual ContextManager across turns. On process/session
         // recovery, seed it once from the existing V3 resume projection; do not
         // mistake a populated trajectory ledger for model-visible history.
-        if (record->session_service->execution() == nullptr) {
-            // An explicit per-session assembly profile wins. Legacy injected
-            // factories have no Config input, so use the host's supplied model.
-            if (record->assembly->agent_profile.request.model.empty()) {
-                record->assembly->agent_profile.request.model = options_.session_model;
-            }
-            // 会话级 prompt_cache_key:取该线程的轨迹场 id,同线程多轮恒定。
-            if (record->session_service != nullptr && record->session_service->trajectory() != nullptr &&
-                !record->assembly->agent_profile.prompt_cache_key_provider) {
-                record->assembly->agent_profile.prompt_cache_key_provider =
-                    [key = "lubancode-" + record->session_service->trajectory()->session_id()]() { return key; };
-            }
-            try {
-                std::optional<std::vector<api::Message>> restored_history;
-                auto* trajectory = record->session_service->trajectory();
-                if (trajectory != nullptr && trajectory->resumed_at_launch()) {
-                    restored_history = trajectory->LaunchResumeHistory();
+        {
+            std::lock_guard<std::mutex> elock(record->execution_init_mutex);
+            if (record->session_service->execution() == nullptr) {
+                // An explicit per-session assembly profile wins. Legacy injected
+                // factories have no Config input, so use the host's supplied model.
+                if (record->assembly->agent_profile.request.model.empty()) {
+                    record->assembly->agent_profile.request.model = options_.session_model;
                 }
-                record->session_service->InitializeExecution(std::move(record->assembly->resources),
-                    std::move(record->assembly->agent_profile), std::move(restored_history));
-                // The consuming boundary clears template callbacks/resolver on
-                // success or failure, while retaining model metadata for turns.
-            } catch (const std::exception& error) {
-                // Initialization can race a stop request. Never publish a new
-                // execution into a stopping session or escape its worker thread.
-                const std::string status = record->interrupt_requested.load()
-                    ? std::string(kTurnStatusInterrupted) : std::string(kTurnStatusError);
-                record->stop_requested.store(true);
-                bool persisted = true;
-                if (!operation_id.empty()) {
-                    persisted = record->session_service->RecordTurnFinal(
-                        {operation_id, turn_id, status, {}, false});
+                // 会话级 prompt_cache_key:取该线程的轨迹场 id,同线程多轮恒定。
+                if (record->session_service != nullptr && record->session_service->trajectory() != nullptr &&
+                    !record->assembly->agent_profile.prompt_cache_key_provider) {
+                    record->assembly->agent_profile.prompt_cache_key_provider =
+                        [key = "lubancode-" + record->session_service->trajectory()->session_id()]() { return key; };
                 }
-                completed_params = MakeTurnCompletedParams(thread_id, turn_id, status, error.what(),
-                    nlohmann::json(), 0, {}, false, persisted);
-                record->interactions->CancelPending();
-                publish_completion(completed_params);
-                return;
+                try {
+                    std::optional<std::vector<api::Message>> restored_history;
+                    auto* trajectory = record->session_service->trajectory();
+                    if (trajectory != nullptr && trajectory->resumed_at_launch()) {
+                        restored_history = trajectory->LaunchResumeHistory();
+                    }
+                    record->session_service->InitializeExecution(std::move(record->assembly->resources),
+                        std::move(record->assembly->agent_profile), std::move(restored_history));
+                    // The consuming boundary clears template callbacks/resolver on
+                    // success or failure, while retaining model metadata for turns.
+                } catch (const std::exception& error) {
+                    // Initialization can race a stop request. Never publish a new
+                    // execution into a stopping session or escape its worker thread.
+                    const std::string status = record->interrupt_requested.load()
+                        ? std::string(kTurnStatusInterrupted) : std::string(kTurnStatusError);
+                    record->stop_requested.store(true);
+                    bool persisted = true;
+                    if (!operation_id.empty()) {
+                        persisted = record->session_service->RecordTurnFinal(
+                            {operation_id, turn_id, status, {}, false});
+                    }
+                    completed_params = MakeTurnCompletedParams(thread_id, turn_id, status, error.what(),
+                        nlohmann::json(), 0, {}, false, persisted);
+                    record->interactions->CancelPending();
+                    publish_completion(completed_params);
+                    return;
+                }
             }
         }
         auto& execution = *record->session_service->execution();
@@ -2786,8 +3274,57 @@ void Server::RunTurnToCompletion(const std::shared_ptr<ThreadRecord>& record, co
             }
         }
         // 图片走 Message 入口(与字符串入口同义,图片原样入 history)。
-        const std::expected<agent::RunOutcome, std::string> outcome =
-            loop.Run(user_message, wiring, &record->interrupt_requested);
+        // Persistent 模式(会话控制三原语单 §三/§7.3):走 DriveTurn + PersistentStopGate,
+        // 在同一 canonical turn 内拦截未完成 todo / 写后未验证的早停并把宿主合成续跑行落 V3 链。
+        const bool persistent_mode =
+            record->session_service != nullptr && record->session_service->runtime() != nullptr &&
+            record->session_service->runtime()->collaboration_mode() ==
+                runtime::CollaborationMode::Persistent;
+        std::expected<agent::RunOutcome, std::string> outcome;
+        if (persistent_mode) {
+            std::shared_ptr<tools::TodoListState> todo_state;
+            if (tools::Tool* raw_todo = registry.Find("todo_write"); raw_todo != nullptr) {
+                if (auto* todo_tool = dynamic_cast<tools::TodoWriteTool*>(raw_todo);
+                    todo_tool != nullptr) {
+                    todo_state = todo_tool->state();
+                }
+            }
+            agent::PersistentGateOptions gate_opts;
+            gate_opts.agent = &loop;
+            gate_opts.todo_state = std::move(todo_state);
+            gate_opts.history_turn_start = loop.history().size();
+            gate_opts.max_nudges = agent::kDefaultMaxPersistentNudgesPerTurn;
+            gate_opts.chinese = true;
+            gate_opts.on_nudge = [trajectory_ledger](int /*nudge_index*/,
+                                                     agent::PersistentGateReason /*reason*/,
+                                                     const std::string& prompt) {
+                if (trajectory_ledger != nullptr) {
+                    (void)trajectory_ledger->RecordSyntheticTurnUserMessage(prompt);
+                }
+            };
+            agent::DriveOptions drive_opts;
+            drive_opts.cancel = &record->interrupt_requested;
+            drive_opts.continuation =
+                agent::BuildPersistentContinuationSource(std::move(gate_opts));
+            const agent::DriveReport drive =
+                agent::DriveTurn(loop, wiring, std::move(user_message), drive_opts);
+            if (!drive.ok) {
+                outcome = std::unexpected(drive.error);
+            } else {
+                agent::RunOutcome merged;
+                merged.cancelled = drive.cancelled;
+                merged.hit_step_limit = drive.hit_step_limit;
+                merged.stop_reason = drive.stop_reason;
+                merged.steps_used = drive.steps_used;
+                if (drive.final_round.has_value()) {
+                    merged.length_empty_output = drive.final_round->length_empty_output;
+                    merged.output_budget = drive.final_round->output_budget;
+                }
+                outcome = std::move(merged);
+            }
+        } else {
+            outcome = loop.Run(user_message, wiring, &record->interrupt_requested);
+        }
         if (trajectory_bridge != nullptr) {
             trajectory_bridge->EndTurn(outcome.has_value(), outcome.has_value() && outcome->cancelled,
                                        outcome.has_value() ? std::string() : outcome.error());
@@ -3664,6 +4201,9 @@ void Server::InterruptRunningTurns(bool wait_for_completion) {
         if (wait_for_completion || record->turn_worker.joinable()) {
             record->interrupt_requested.store(true);
             record->interactions->CancelPending();
+        }
+        if (wait_for_completion) {
+            (void)record->btw_runner.RequestCancel();
         }
     }
     if (wait_for_completion && browser_ != nullptr) {

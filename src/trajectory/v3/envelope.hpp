@@ -51,6 +51,7 @@ enum class MessagePurpose {
     GoalEvaluation,
     ActionSummary,
     MemoryExtract,
+    SideQuestion,
 };
 enum class MessageOrigin {
     Human,

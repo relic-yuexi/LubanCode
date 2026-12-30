@@ -42,6 +42,7 @@
 #include "app_server/outbox.hpp"
 #include "app_server/session_assembly.hpp"  // P1:会话级运行材料(G01/G02)
 #include "app_server/ws_transport.hpp"
+#include "app/btw_runner.hpp"
 #include "app/version.hpp"
 #include "config/config.hpp"
 #include "runtime/command_service.hpp"
@@ -144,6 +145,9 @@ struct ThreadRecord {
     std::string model_override;
     std::optional<std::string> reasoning_effort_override;
     std::optional<lubancode::ApprovalMode> approval_mode_override;
+    mutable std::mutex execution_init_mutex;
+    // 放最后析构最先:在 session_service/assembly 释放前先收旁路问答线程。
+    app::BtwRunner btw_runner;
 
     explicit ThreadRecord(std::string id)
         : thread_id(std::move(id)) {}
@@ -423,6 +427,20 @@ public:
         const std::optional<workspace::WorkspaceIdentity>& source_identity, bool fork_if_locked,
         std::string& out_error_code, std::string& out_reject_reason, std::string& out_reject_detail,
         bool& out_forked_from_locked);
+
+    // thread/fork 的处理体:对活 thread(含正在跑回合的忙态 thread)或冷 thread
+    // 做按切点 V3 时间线分叉(可选建独立 git worktree),并作为活跃新 thread 挂入服务。
+    nlohmann::json HandleThreadFork(const std::string& source_thread_id,
+                                    const std::string& cut_turn_spec, const std::string& title,
+                                    bool use_worktree, std::string& out_error_code,
+                                    std::string& out_error_message);
+
+    // turn/btw 与 turn/btw/cancel 的处理体:豁免主轮单飞锁,在独立旁路并发采样并推事件。
+    nlohmann::json HandleTurnBtw(const std::string& thread_id, const std::string& prompt,
+                                 int timeout_secs, std::string& out_error_code,
+                                 std::string& out_error_message);
+    nlohmann::json HandleTurnBtwCancel(const std::string& thread_id, const std::string& btw_id,
+                                       std::string& out_error_code);
 
     // 当前活着的 thread 数(测试断言用)。
     std::size_t active_thread_count();

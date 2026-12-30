@@ -391,7 +391,8 @@ std::string TrajectoryBypassBridge::V3RequestPrepared(const api::Request& reques
     // 进来只会写错账。
     const v3::MessagePurpose message_purpose = V3MessagePurpose();
     if (purpose_ != accounting::RequestPurpose::MemoryExtract &&
-        purpose_ != accounting::RequestPurpose::TitleRefine) {
+        purpose_ != accounting::RequestPurpose::TitleRefine &&
+        purpose_ != accounting::RequestPurpose::SideQuestion) {
         return std::string();
     }
     // 一桥一采样:v2 用小 turn 的开合守门,v3 没有轮账,用请求簿守。
@@ -407,14 +408,17 @@ std::string TrajectoryBypassBridge::V3RequestPrepared(const api::Request& reques
     // 回合号铺法按用途分:
     //   memory_extract——内部回合(memory-turn-*),parentTurnId 挂触发
     //     主回合(在场才挂),不冒充真人回合;
+    //   side_question(/btw)——内部回合(btw-turn-*),parentTurnId 挂触发
+    //     主回合(在场才挂),不 Admit 进主上下文链;
     //   title_refine(T11-A,§4.34)——独立 step 归首问主回合:turnId 直接
     //     用首问回合号,不另铸内部回合,不挂 parentTurnId(自己不挂自己)。
-    //     前台构造时冻结真实触发主轮。后台晚起时主轮可能已换，不能
-    //     再读 active_main_turn_id。取不到主轮就拒准备，不拿内部轮冒充。
     std::string turn_id;
     std::optional<std::string> parent_turn_id;
     if (purpose_ == accounting::RequestPurpose::MemoryExtract) {
         turn_id = v3_writer_->NewMemoryTurnId();
+        if (!v3_trigger_turn_id_.empty()) parent_turn_id = v3_trigger_turn_id_;
+    } else if (purpose_ == accounting::RequestPurpose::SideQuestion) {
+        turn_id = v3_writer_->NewBtwTurnId();
         if (!v3_trigger_turn_id_.empty()) parent_turn_id = v3_trigger_turn_id_;
     } else {
         if (v3_trigger_turn_id_.empty()) return std::string();
@@ -422,7 +426,9 @@ std::string TrajectoryBypassBridge::V3RequestPrepared(const api::Request& reques
     }
     const char* system_cause = purpose_ == accounting::RequestPurpose::MemoryExtract
                                    ? "memory_extraction_prompt"
-                                   : "session_title_prompt";
+                                   : (purpose_ == accounting::RequestPurpose::SideQuestion
+                                          ? "side_question_prompt"
+                                          : "session_title_prompt");
     // 1) 本次请求真用的 system:旁路自带提示词,与主链根无关——照实
     //    落一枚 system 消息(turnId 恒 null,§schema),prepared 引它。
     std::string system_message_id;
@@ -442,14 +448,25 @@ std::string TrajectoryBypassBridge::V3RequestPrepared(const api::Request& reques
         system_message_id = receipt.id;
     }
     // 2) 转写 user 消息:旁路材料,不 Admit 进链——conversation 历史一个
-    //    字不混。
+    //    字不混。/btw 走 wire_base 复用前缀时,本轮提问在末条消息的末尾
+    //    TextBlock,只落该块不重复抄整段历史前缀。
     std::string input_message_id;
     if (!request.messages.empty()) {
         std::string transcript_text;
-        for (const auto& block : request.messages.front().content) {
-            if (const auto* text = std::get_if<api::TextBlock>(&block)) {
-                if (!transcript_text.empty()) transcript_text += "\n";
-                transcript_text += text->text;
+        if (purpose_ == accounting::RequestPurpose::SideQuestion) {
+            for (auto it = request.messages.back().content.rbegin();
+                 it != request.messages.back().content.rend(); ++it) {
+                if (const auto* text = std::get_if<api::TextBlock>(&*it)) {
+                    transcript_text = text->text;
+                    break;
+                }
+            }
+        } else {
+            for (const auto& block : request.messages.front().content) {
+                if (const auto* text = std::get_if<api::TextBlock>(&block)) {
+                    if (!transcript_text.empty()) transcript_text += "\n";
+                    transcript_text += text->text;
+                }
             }
         }
         if (!transcript_text.empty()) {
@@ -598,6 +615,9 @@ v3::MessagePurpose TrajectoryBypassBridge::V3MessagePurpose() const {
     }
     if (purpose_ == accounting::RequestPurpose::TitleRefine) {
         return v3::MessagePurpose::SessionTitle;
+    }
+    if (purpose_ == accounting::RequestPurpose::SideQuestion) {
+        return v3::MessagePurpose::SideQuestion;
     }
     return v3::MessagePurpose::Conversation;
 }

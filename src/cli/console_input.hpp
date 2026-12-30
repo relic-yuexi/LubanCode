@@ -240,6 +240,12 @@ void SetConfirmMode(ConfirmMode mode);
 void SetApprovalModeChangeHook(std::function<void(ConfirmMode)> hook);
 void NotifyApprovalModeChanged(ConfirmMode mode);
 
+// 忙碌期即席 slash 钩子(/btw 与 /fork --stay):TurnInputListener 在主回合流式/
+// 工具运行期间捕获 Enter 时,若目标为 main 且命中 IsBusyImmediateSlashCommand,
+// 直接调用本钩子并发执行,不进 SteeringQueue 排队。返回 true = 已接管消费。
+void SetBusyImmediateSlashHook(std::function<bool(const std::string&)> hook);
+bool TryRunBusyImmediateSlashHook(const std::string& text);
+
 // AllSlashCommands() -> LineEditorCore 补全候选的唯一转换口:空闲 composer
 // 的 SharedEditor() 与流式监听线程(TurnInputListener)的本地编辑器都从这
 // 里拿候选。命令清单仍只有 slash_commands 那一份——命令增删、i18n 说明变
@@ -534,6 +540,7 @@ std::mutex& StdoutWriteMutex();
 // listener.Stop()(线程已 join,不会再有人调)之后立刻清除,钩子绝不
 // 活过它抓引用的对象。
 void SetStreamScreenPrintHook(std::function<void()> hook);
+void RunStreamScreenPrintHook();
 
 // 工具边界从活队列取走消息后，把用户正文落成一条持久终端记录。必须在
 // 出队后立即调用：即使消息入队时 footer 因终端隐藏/屏幕查询失败从未成功

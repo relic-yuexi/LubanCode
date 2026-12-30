@@ -56,7 +56,32 @@ std::string SlashQueueRejectionLine(const std::string& text, const MessageTarget
     }
     return trf("queue.slash_rejected_busy", parsed.raw_word);
 }
+
+std::mutex& BusyImmediateSlashMutex() {
+    static std::mutex m;
+    return m;
+}
+
+std::function<bool(const std::string&)>& BusyImmediateSlashSlot() {
+    static std::function<bool(const std::string&)> fn;
+    return fn;
+}
+
 }  // namespace
+
+void SetBusyImmediateSlashHook(std::function<bool(const std::string&)> hook) {
+    std::lock_guard<std::mutex> lock(BusyImmediateSlashMutex());
+    BusyImmediateSlashSlot() = std::move(hook);
+}
+
+bool TryRunBusyImmediateSlashHook(const std::string& text) {
+    std::function<bool(const std::string&)> fn;
+    {
+        std::lock_guard<std::mutex> lock(BusyImmediateSlashMutex());
+        fn = BusyImmediateSlashSlot();
+    }
+    return fn ? fn(text) : false;
+}
 
 TurnInputListener::TurnInputListener(std::atomic<bool>& cancel_flag, const Theme& theme,
                                       std::atomic<bool>* transcript_expanded,
@@ -888,6 +913,12 @@ void TurnInputListener::ThreadMain() {
                 const std::optional<int> agent_target = GetComposerTarget();
                 const MessageTarget target = agent_target.has_value() ? MessageTarget::Agent(*agent_target)
                                                                       : MessageTarget::Main();
+                if (target.is_main() && IsBusyImmediateSlashCommand(text) &&
+                    TryRunBusyImmediateSlashHook(text)) {
+                    editor.BeginLine(/*composer=*/true);
+                    refresh_footer();
+                    continue;
+                }
                 if (!QueueTextAdmittedDuringBusy(text, target)) {
                     RunUiSync([&] {
                         std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
