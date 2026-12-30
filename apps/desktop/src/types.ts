@@ -484,6 +484,8 @@ export interface StudioState {
   panes: Record<PaneId, PaneSelection>;
   daemonStatus: DaemonStatus;
   workspaces: WorkspaceSummary[];
+  hiddenWorkspaceKeys: string[];
+  hiddenWorkspacePaths: string[];
   workspaceInspects: Record<string, WorkspaceInspectResult>;
   threads: ThreadSummary[];
   activeThreads: Record<string, ActiveThreadEntry>;
@@ -782,6 +784,7 @@ export interface CompanionPersona {
   avatar: CompanionAvatarConfig;
   traits?: CompanionBigFiveTraits;
   memoryToolsEnabled?: boolean;
+  onboardingCompleted?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }

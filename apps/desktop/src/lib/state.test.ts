@@ -658,4 +658,72 @@ describe('context ring metrics, file attachments, Think/YOLO policies, and subag
   });
 });
 
+describe('workspace hide tracking and thread deletion', () => {
+  it('tracks hidden workspaces on remove, clears them on upsert, and cleans panes on REMOVE_THREAD / thread/deleted', () => {
+    let state = createInitialStudioState();
+    const ws: WorkspaceSummary = {
+      workspaceKey: 'ws-a',
+      displayName: 'Project A',
+      rootPath: '/repos/project-a',
+      pinned: true,
+    };
+    state = studioReducer(state, {
+      type: 'SET_WORKSPACES',
+      workspaces: [ws],
+      hiddenWorkspaceKeys: ['ws-old'],
+      hiddenWorkspacePaths: ['/repos/old'],
+    });
+    expect(state.hiddenWorkspaceKeys).toEqual(['ws-old']);
+    expect(state.hiddenWorkspacePaths).toEqual(['/repos/old']);
 
+    state = studioReducer(state, {
+      type: 'REMOVE_WORKSPACE',
+      workspaceKey: 'ws-a',
+      rootPath: '/repos/project-a',
+    });
+    expect(state.workspaces).toHaveLength(0);
+    expect(state.hiddenWorkspaceKeys).toContain('ws-a');
+    expect(state.hiddenWorkspacePaths).toContain('/repos/project-a');
+
+    state = studioReducer(state, { type: 'UPSERT_WORKSPACE', workspace: ws });
+    expect(state.hiddenWorkspaceKeys).not.toContain('ws-a');
+    expect(state.hiddenWorkspacePaths).not.toContain('/repos/project-a');
+
+    state = studioReducer(state, {
+      type: 'SET_THREADS',
+      threads: [
+        { threadId: 't-del', cwd: '/repos/project-a' },
+        { threadId: 't-keep', cwd: '/repos/project-b' },
+      ],
+    });
+    state = studioReducer(state, {
+      type: 'SELECT_THREAD_IN_PANE',
+      paneId: 'primary',
+      threadId: 't-del',
+      workspaceKey: 'ws-a',
+    });
+    state = studioReducer(state, {
+      type: 'APPEND_OPTIMISTIC_USER_ITEM',
+      threadId: 't-del',
+      text: 'hello',
+    });
+
+    state = studioReducer(state, { type: 'REMOVE_THREAD', threadId: 't-del' });
+    expect(state.threads.map((t) => t.threadId)).toEqual(['t-keep']);
+    expect(state.threadData['t-del']).toBeUndefined();
+    expect(state.panes.primary.targetType).toBe('empty');
+
+    state = studioReducer(state, {
+      type: 'SELECT_THREAD_IN_PANE',
+      paneId: 'secondary',
+      threadId: 't-keep',
+    });
+    state = studioReducer(state, {
+      type: 'RPC_EVENT',
+      method: 'thread/deleted',
+      params: { threadId: 't-keep' },
+    });
+    expect(state.threads).toHaveLength(0);
+    expect(state.panes.secondary.targetType).toBe('empty');
+  });
+});

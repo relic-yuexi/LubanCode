@@ -116,10 +116,24 @@ export function filterDevThreads(
   threads: ThreadSummary[],
   companionWorkspaceDir?: string,
   companionThreadId?: string,
+  hiddenWorkspaceKeys: string[] = [],
+  hiddenWorkspacePaths: string[] = [],
 ): ThreadSummary[] {
+  const hiddenKeySet = new Set(hiddenWorkspaceKeys.filter(Boolean));
+  const hiddenNormPaths = hiddenWorkspacePaths
+    .map((p) => normalizePath(p).toLowerCase())
+    .filter(Boolean);
   return threads.filter((t) => {
     if (companionThreadId && t.threadId === companionThreadId) return false;
-    return !isCompanionWorkspacePath(t.cwd, companionWorkspaceDir);
+    if (t.workspaceKey && hiddenKeySet.has(t.workspaceKey)) return false;
+    if (isCompanionWorkspacePath(t.cwd, companionWorkspaceDir)) return false;
+    if (hiddenNormPaths.length > 0 && t.cwd) {
+      const normCwd = normalizePath(t.cwd).toLowerCase();
+      if (hiddenNormPaths.some((root) => normCwd === root || normCwd.startsWith(`${root}/`))) {
+        return false;
+      }
+    }
+    return true;
   });
 }
 

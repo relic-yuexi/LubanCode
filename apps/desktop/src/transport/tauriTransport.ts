@@ -59,6 +59,7 @@ export class TauriIpcTransport implements StudioTransport {
 
   onEvent(listener: TransportEventListener): () => void {
     this.listeners.add(listener);
+    void this.ensureListener().catch(() => undefined);
     return () => {
       this.listeners.delete(listener);
     };

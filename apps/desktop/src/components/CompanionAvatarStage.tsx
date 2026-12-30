@@ -40,6 +40,8 @@ export function CompanionAvatarStage({
   const [petBounce, setPetBounce] = useState(false);
   const [selectedExp, setSelectedExp] = useState<string>('');
   const [activeMotion, setActiveMotion] = useState<string>('');
+  const petBounceTimerRef = useRef<number | null>(null);
+  const activeMotionTimerRef = useRef<number | null>(null);
 
   mouthRef.current = speaking ? Math.max(mouthLevel, 0.14) : 0;
   moodRef.current = mood;
@@ -47,10 +49,29 @@ export function CompanionAvatarStage({
   padRef.current = pad;
   speakingRef.current = speaking;
 
+  useEffect(() => {
+    return () => {
+      if (petBounceTimerRef.current !== null) {
+        window.clearTimeout(petBounceTimerRef.current);
+        petBounceTimerRef.current = null;
+      }
+      if (activeMotionTimerRef.current !== null) {
+        window.clearTimeout(activeMotionTimerRef.current);
+        activeMotionTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const triggerPet = () => {
     petEnergyRef.current = 1.0;
     setPetBounce(true);
-    window.setTimeout(() => setPetBounce(false), 620);
+    if (petBounceTimerRef.current !== null) {
+      window.clearTimeout(petBounceTimerRef.current);
+    }
+    petBounceTimerRef.current = window.setTimeout(() => {
+      setPetBounce(false);
+      petBounceTimerRef.current = null;
+    }, 620);
     onPet?.();
   };
 
@@ -82,9 +103,11 @@ export function CompanionAvatarStage({
     if (!ctx) return;
 
     let rafId = 0;
+    let disposed = false;
     let blinkTimer = 1.8;
     let blinkPhase = 0;
     let lastTs = performance.now();
+    let lastDrawTs = 0;
     let elapsed = 0;
     let smoothMouth = 0;
 
@@ -94,13 +117,73 @@ export function CompanionAvatarStage({
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
 
-    const draw = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
-      lastTs = now;
-      elapsed += dt;
+    const drawHeart = (x: number, y: number, r: number) => {
+      ctx.beginPath();
+      ctx.moveTo(x, y + r * 0.45);
+      ctx.bezierCurveTo(x - r, y - r * 0.15, x - r * 0.95, y - r * 0.95, x, y - r * 0.35);
+      ctx.bezierCurveTo(x + r * 0.95, y - r * 0.95, x + r, y - r * 0.15, x, y + r * 0.45);
+      ctx.closePath();
+      ctx.fill();
+    };
 
-      // Natural blinking cycle
-      blinkTimer -= dt;
+    const drawSparkle = (x: number, y: number, r: number) => {
+      const inner = r * 0.28;
+      ctx.beginPath();
+      ctx.moveTo(x, y - r);
+      ctx.lineTo(x + inner, y - inner);
+      ctx.lineTo(x + r, y);
+      ctx.lineTo(x + inner, y + inner);
+      ctx.lineTo(x, y + r);
+      ctx.lineTo(x - inner, y + inner);
+      ctx.lineTo(x - r, y);
+      ctx.lineTo(x - inner, y - inner);
+      ctx.closePath();
+      ctx.fill();
+    };
+
+    const drawQuestionMark = (x: number, y: number, s: number) => {
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.arc(x, y - s * 0.45, s * 0.45, Math.PI * 1.05, Math.PI * 2.18);
+      ctx.quadraticCurveTo(x + s * 0.05, y + s * 0.05, x, y + s * 0.28);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, y + s * 0.62, s * 0.14, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    const drawSleepZ = (x: number, y: number, s: number) => {
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(x - s * 0.45, y - s * 0.45);
+      ctx.lineTo(x + s * 0.45, y - s * 0.45);
+      ctx.lineTo(x - s * 0.45, y + s * 0.45);
+      ctx.lineTo(x + s * 0.45, y + s * 0.45);
+      ctx.stroke();
+    };
+
+    const draw = (now: number) => {
+      if (disposed) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastTs = now;
+        rafId = requestAnimationFrame(draw);
+        return;
+      }
+      if (lastDrawTs > 0 && now - lastDrawTs < 32) {
+        rafId = requestAnimationFrame(draw);
+        return;
+      }
+      lastDrawTs = now;
+      try {
+        const dt = Math.min(0.08, Math.max(0.001, (now - lastTs) / 1000));
+        lastTs = now;
+        elapsed += dt;
+
+        // Natural blinking cycle
+        blinkTimer -= dt;
       if (blinkTimer <= 0 && blinkPhase <= 0) {
         blinkPhase = 0.22;
         blinkTimer = 2.6 + Math.sin(elapsed * 1.7) * 1.2 + 1.1;
@@ -335,43 +418,49 @@ export function CompanionAvatarStage({
       ctx.lineTo(-22, -28);
       ctx.stroke();
 
-      // Mood aura particles
+      // Mood aura particles (pure vector paths avoid OS symbol/emoji font stalls)
       if (pose.aura === 'heart') {
         const lift = (1 - petEnergyRef.current) * 18;
         ctx.fillStyle = '#f43f5e';
-        ctx.font = 'bold 16px sans-serif';
-        ctx.textAlign = 'center';
         ctx.globalAlpha = Math.min(1, petEnergyRef.current * 1.4);
-        ctx.fillText('♥', -38, -50 - lift);
-        ctx.fillText('♥', 38, -44 - lift * 0.8);
+        drawHeart(-38, -54 - lift, 8.5);
+        drawHeart(38, -48 - lift * 0.8, 7.5);
         ctx.globalAlpha = 1;
       } else if (pose.aura === 'sparkle') {
         const pulse = 0.55 + Math.sin(elapsed * 4) * 0.4;
         ctx.fillStyle = pose.accentColor;
         ctx.globalAlpha = pulse;
-        ctx.font = '14px sans-serif';
-        ctx.fillText('✦', 46, -42 + Math.sin(elapsed * 3) * 3);
-        ctx.fillText('✧', -52, -28 - Math.sin(elapsed * 2.5) * 3);
+        drawSparkle(48, -46 + Math.sin(elapsed * 3) * 3, 7);
+        drawSparkle(-52, -32 - Math.sin(elapsed * 2.5) * 3, 5.5);
         ctx.globalAlpha = 1;
       } else if (pose.aura === 'curious') {
         ctx.fillStyle = pose.accentColor;
-        ctx.font = 'bold 16px sans-serif';
-        ctx.fillText('?', 46, -44 + Math.sin(elapsed * 3.2) * 3);
+        ctx.strokeStyle = pose.accentColor;
+        drawQuestionMark(48, -44 + Math.sin(elapsed * 3.2) * 3, 9);
       } else if (pose.aura === 'sleepy') {
         const drift = (elapsed * 12) % 24;
-        ctx.fillStyle = pose.accentColor;
-        ctx.font = 'bold 13px sans-serif';
-        ctx.globalAlpha = 1 - drift / 28;
-        ctx.fillText('zZ', 42, -32 - drift);
+        ctx.strokeStyle = pose.accentColor;
+        ctx.globalAlpha = Math.max(0, 1 - drift / 28);
+        drawSleepZ(44, -34 - drift, 7);
+        drawSleepZ(54, -44 - drift * 1.1, 4.5);
         ctx.globalAlpha = 1;
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(draw);
+      } catch {
+        cancelAnimationFrame(rafId);
+        return;
+      }
+      if (!disposed) {
+        rafId = requestAnimationFrame(draw);
+      }
     };
 
     rafId = requestAnimationFrame(draw);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+    };
   }, [shouldRenderCanvas, size]);
 
   const moodInfo = moodMeta(mood);
@@ -464,7 +553,13 @@ export function CompanionAvatarStage({
                   className="companion-chip"
                   onClick={() => {
                     setActiveMotion(mg);
-                    window.setTimeout(() => setActiveMotion(''), 550);
+                    if (activeMotionTimerRef.current !== null) {
+                      window.clearTimeout(activeMotionTimerRef.current);
+                    }
+                    activeMotionTimerRef.current = window.setTimeout(() => {
+                      setActiveMotion('');
+                      activeMotionTimerRef.current = null;
+                    }, 550);
                   }}
                 >
                   动作：{mg}
