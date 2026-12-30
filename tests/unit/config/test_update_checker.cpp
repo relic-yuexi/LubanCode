@@ -122,3 +122,84 @@ TEST_CASE("ExeVersionFromTag: 剥 v 与构建元数据并保留预发布后缀(r
     CHECK(config::ExeVersionFromTag("v1.0.0-beta.1") == "1.0.0-beta.1");
     CHECK(config::ExeVersionFromTag("v1.0.0-rc.1+build.7") == "1.0.0-rc.1");
 }
+
+TEST_CASE("ParseStudioReleaseInfoJson & SelectLatestReleasesFromList: 混合 tag 分流与发布说明") {
+    const std::string list_json = R"([
+      {
+        "tag_name": "studio-v0.1.4",
+        "name": "Studio 0.1.4",
+        "body": "新增更新中心与项目显示改名",
+        "published_at": "2026-12-30T06:00:00Z",
+        "html_url": "https://github.com/relic-yuexi/LubanCode/releases/tag/studio-v0.1.4",
+        "id": 900,
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+          {"name": "LubanCode.Studio_0.1.4_x64-setup.exe", "id": 1, "size": 100, "browser_download_url": "https://example.test/win.exe"},
+          {"name": "LubanCode.Studio_0.1.4_aarch64.dmg", "id": 2, "size": 101, "browser_download_url": "https://example.test/mac-arm.dmg"},
+          {"name": "LubanCode.Studio_0.1.4_x64.dmg", "id": 3, "size": 102, "browser_download_url": "https://example.test/mac-x64.dmg"},
+          {"name": "LubanCode.Studio_0.1.4_amd64.deb", "id": 4, "size": 103, "browser_download_url": "https://example.test/linux.deb"},
+          {"name": "lubandesk-android-arm64-debug.apk", "id": 5, "size": 104, "browser_download_url": "https://example.test/android.apk"}
+        ]
+      },
+      {
+        "tag_name": "v0.26.284-beta.6",
+        "name": "v0.26.284-beta.6",
+        "body": "伴侣模式 Phase 3",
+        "published_at": "2026-12-30T05:30:00Z",
+        "html_url": "https://github.com/relic-yuexi/LubanCode/releases/tag/v0.26.284-beta.6",
+        "id": 901,
+        "draft": false,
+        "prerelease": true,
+        "assets": []
+      },
+      {
+        "tag_name": "v0.26.285-beta.1",
+        "draft": true,
+        "prerelease": true,
+        "assets": []
+      },
+      {
+        "tag_name": "v0.26.283",
+        "name": "v0.26.283",
+        "body": "稳定版",
+        "published_at": "2026-12-25T00:00:00Z",
+        "html_url": "https://github.com/relic-yuexi/LubanCode/releases/tag/v0.26.283",
+        "id": 800,
+        "draft": false,
+        "prerelease": false,
+        "assets": []
+      },
+      {
+        "tag_name": "studio-v0.1.3",
+        "draft": false,
+        "prerelease": false,
+        "assets": []
+      }
+    ])";
+
+    const auto stable = config::SelectLatestReleasesFromList(list_json, false);
+    REQUIRE(stable.has_value());
+    REQUIRE(stable->cli.has_value());
+    REQUIRE(stable->studio.has_value());
+    CHECK(stable->cli->tag_name == "v0.26.283");
+    CHECK(stable->cli->body == "稳定版");
+    CHECK(stable->studio->tag_name == "studio-v0.1.4");
+    CHECK(stable->studio->version == "0.1.4");
+    CHECK(stable->studio->body == "新增更新中心与项目显示改名");
+
+    const auto beta = config::SelectLatestReleasesFromList(list_json, true);
+    REQUIRE(beta.has_value());
+    REQUIRE(beta->cli.has_value());
+    CHECK(beta->cli->tag_name == "v0.26.284-beta.6");
+    CHECK(beta->cli->prerelease);
+
+    CHECK(config::PickStudioAssetForPlatform(*stable->studio, "windows-x64")->id == 1);
+    CHECK(config::PickStudioAssetForPlatform(*stable->studio, "macos-arm64")->id == 2);
+    CHECK(config::PickStudioAssetForPlatform(*stable->studio, "macos-x64")->id == 3);
+    CHECK(config::PickStudioAssetForPlatform(*stable->studio, "linux-x64")->id == 4);
+    CHECK(config::PickStudioAssetForPlatform(*stable->studio, "android-arm64")->id == 5);
+    CHECK_FALSE(config::PickStudioAssetForPlatform(*stable->studio, "unknown-os").has_value());
+
+    CHECK_FALSE(config::ParseStudioReleaseInfoJson(R"({"tag_name":"v0.26.283"})").has_value());
+}

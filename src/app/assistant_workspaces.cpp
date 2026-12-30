@@ -804,6 +804,217 @@ nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRemove(const nlohmann::jso
     return nlohmann::json{{"ok", true}, {"workspaceKey", workspace_key}};
 }
 
+nlohmann::json AssistantWorkspaceFace::HandleWorkspaceRename(const nlohmann::json& params,
+                                                             int& err_code,
+                                                             std::string& err_msg) {
+    err_code = 0;
+    err_msg.clear();
+    if (!params.is_object()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/rename: params must be an object";
+        return nlohmann::json();
+    }
+    const std::string workspace_key = ReadOptionalString(params, "workspaceKey");
+    if (workspace_key.empty() || HasNul(workspace_key) || !platform::IsValidUtf8(workspace_key)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/rename: workspaceKey is required";
+        return nlohmann::json();
+    }
+    if (!params.contains("displayName") || !params["displayName"].is_string()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/rename: displayName must be a string";
+        return nlohmann::json();
+    }
+    std::string requested = params["displayName"].get<std::string>();
+    if (HasNul(requested) || !platform::IsValidUtf8(requested)) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/rename: displayName contains NUL or invalid UTF-8";
+        return nlohmann::json();
+    }
+    // Trim leading/trailing ASCII whitespace without mutating UTF-8 content.
+    std::size_t start = 0;
+    while (start < requested.size() &&
+           std::isspace(static_cast<unsigned char>(requested[start])) != 0) {
+        ++start;
+    }
+    std::size_t end = requested.size();
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(requested[end - 1])) != 0) {
+        --end;
+    }
+    std::string trimmed = requested.substr(start, end - start);
+    if (trimmed.size() > 120) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "workspace/rename: displayName exceeds 120 bytes";
+        return nlohmann::json();
+    }
+
+    PinnedEntry saved_entry;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        std::vector<PinnedEntry> entries;
+        if (!LoadRegistryLocked(entries, err_msg)) {
+            err_code = app_server::kErrInternalError;
+            return nlohmann::json();
+        }
+        for (PinnedEntry& entry : entries) {
+            if (entry.workspace_key == workspace_key) {
+                found = true;
+                if (trimmed.empty()) {
+                    const std::string fallback_name =
+                        platform::PathToUtf8(platform::Utf8ToPath(entry.root_path).filename());
+                    entry.display_name =
+                        fallback_name.empty() ? entry.root_path : fallback_name;
+                } else {
+                    entry.display_name = trimmed;
+                }
+                saved_entry = entry;
+                break;
+            }
+        }
+        if (found && !SaveRegistryLocked(entries, err_msg)) {
+            err_code = app_server::kErrInternalError;
+            return nlohmann::json();
+        }
+    }
+
+    if (!found) {
+        std::string resolved_key;
+        std::string resolved_root;
+        int resolve_err = 0;
+        std::string resolve_msg;
+        if (!ResolveWorkspaceRoot(params, "workspace/rename", resolved_key, resolved_root,
+                                  resolve_err, resolve_msg) ||
+            resolved_root.empty()) {
+            err_code = app_server::kErrInvalidParams;
+            err_msg = "workspace/rename: workspace not found";
+            return nlohmann::json();
+        }
+        const std::filesystem::path dir = platform::Utf8ToPath(resolved_root);
+        auto identity_res = workspace::ResolveWorkspaceIdentity(dir, options_.state_root);
+        workspace::WorkspaceIdentity identity =
+            identity_res.has_value() ? std::move(*identity_res)
+                                     : workspace::MakeFallbackIdentity(dir);
+        PinnedEntry new_entry;
+        new_entry.workspace_key = workspace_key;
+        new_entry.root_path = resolved_root;
+        new_entry.identity_kind = identity.identity_kind;
+        new_entry.last_opened_at_ms = WallClockMs();
+        if (trimmed.empty()) {
+            const std::string fallback_name = platform::PathToUtf8(dir.filename());
+            new_entry.display_name =
+                !identity.display_name.empty()
+                    ? identity.display_name
+                    : (fallback_name.empty() ? resolved_root : fallback_name);
+        } else {
+            new_entry.display_name = trimmed;
+        }
+
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        std::vector<PinnedEntry> entries;
+        if (!LoadRegistryLocked(entries, err_msg)) {
+            err_code = app_server::kErrInternalError;
+            return nlohmann::json();
+        }
+        bool updated_existing = false;
+        for (PinnedEntry& entry : entries) {
+            if (entry.workspace_key == workspace_key) {
+                updated_existing = true;
+                if (trimmed.empty()) {
+                    const std::string fallback_name =
+                        platform::PathToUtf8(platform::Utf8ToPath(entry.root_path).filename());
+                    entry.display_name =
+                        fallback_name.empty() ? entry.root_path : fallback_name;
+                } else {
+                    entry.display_name = trimmed;
+                }
+                saved_entry = entry;
+                break;
+            }
+        }
+        if (!updated_existing) {
+            saved_entry = new_entry;
+            entries.push_back(saved_entry);
+        }
+        if (!SaveRegistryLocked(entries, err_msg)) {
+            err_code = app_server::kErrInternalError;
+            return nlohmann::json();
+        }
+    }
+
+    int total_session_count = 0;
+    if (!options_.workspaces_root.empty()) {
+        trajectory::SessionIndexQuery query;
+        query.all_workspaces = false;
+        query.current_workspace_key = saved_entry.workspace_key;
+        query.include_archived = true;
+        total_session_count = static_cast<int>(
+            trajectory::QueryWorkspaceSessions(options_.workspaces_root, query).total);
+    }
+
+    int active_session_count = 0;
+    int pending_approval_count = 0;
+    ActiveThreadsProvider provider = CopyActiveThreadsProvider();
+    if (provider) {
+        const nlohmann::json active_snapshot = provider();
+        const std::string root_key =
+            platform::PathComparisonKey(platform::Utf8ToPath(saved_entry.root_path));
+        if (active_snapshot.is_object() && active_snapshot.contains("threads") &&
+            active_snapshot["threads"].is_array()) {
+            for (const nlohmann::json& thread : active_snapshot["threads"]) {
+                if (!thread.is_object()) continue;
+                const std::string cwd = ReadOptionalString(thread, "cwd");
+                if (cwd.empty()) continue;
+                const std::string thread_key =
+                    platform::PathComparisonKey(platform::Utf8ToPath(cwd));
+                bool matches = PathKeyMatchesWorkspace(thread_key, root_key);
+                if (!matches) {
+                    auto resolved = workspace::ResolveWorkspaceIdentity(
+                        platform::Utf8ToPath(cwd), options_.state_root);
+                    const std::string key =
+                        resolved.has_value()
+                            ? resolved->workspace_key
+                            : workspace::MakeFallbackIdentity(platform::Utf8ToPath(cwd))
+                                  .workspace_key;
+                    matches = (key == saved_entry.workspace_key);
+                }
+                if (matches) {
+                    active_session_count += 1;
+                    if (thread.contains("pendingApprovals") &&
+                        thread["pendingApprovals"].is_array()) {
+                        pending_approval_count +=
+                            static_cast<int>(thread["pendingApprovals"].size());
+                    }
+                }
+            }
+        }
+    }
+
+    const GitProbeResult git = ProbeGitStatus(saved_entry.root_path);
+    const nlohmann::json ws_json{
+        {"workspaceKey", saved_entry.workspace_key},
+        {"displayName", saved_entry.display_name},
+        {"rootPath", saved_entry.root_path},
+        {"identityKind", saved_entry.identity_kind},
+        {"pinned", true},
+        {"lastOpenedAtMs", saved_entry.last_opened_at_ms},
+        {"branch", git.branch},
+        {"dirtyCount", git.dirty_count},
+        {"aheadCount", git.ahead_count},
+        {"behindCount", git.behind_count},
+        {"gitOk", git.git_ok},
+        {"activeSessionCount", active_session_count},
+        {"totalSessionCount", total_session_count},
+        {"pendingApprovalCount", pending_approval_count},
+    };
+    EmitEvent("workspace/updated",
+              nlohmann::json{{"action", "rename"},
+                             {"workspaceKey", saved_entry.workspace_key},
+                             {"workspace", ws_json}});
+    return nlohmann::json{{"workspace", ws_json}};
+}
+
 bool AssistantWorkspaceFace::ResolveWorkspaceRoot(const nlohmann::json& params,
                                                   const char* method_name,
                                                   std::string& out_workspace_key,
@@ -1265,6 +1476,8 @@ void RegisterAssistantWorkspaceMethods(app_server::Dispatcher& dispatcher,
     dispatcher.RegisterMethod("workspace/add", wrap(&AssistantWorkspaceFace::HandleWorkspaceAdd));
     dispatcher.RegisterMethod("workspace/remove",
                               wrap(&AssistantWorkspaceFace::HandleWorkspaceRemove));
+    dispatcher.RegisterMethod("workspace/rename",
+                              wrap(&AssistantWorkspaceFace::HandleWorkspaceRename));
     dispatcher.RegisterMethod("workspace/inspect",
                               wrap(&AssistantWorkspaceFace::HandleWorkspaceInspect));
     dispatcher.RegisterMethod("workspace/files",

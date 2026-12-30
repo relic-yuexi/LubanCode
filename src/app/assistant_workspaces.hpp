@@ -59,6 +59,12 @@ public:
     nlohmann::json HandleWorkspaceRemove(const nlohmann::json& params, int& err_code,
                                          std::string& err_msg);
 
+    // workspace/rename: updates only the UI displayName in studio_workspaces.json
+    // without touching or renaming the directory on disk. Emits workspace/updated
+    // with the updated workspace summary object.
+    nlohmann::json HandleWorkspaceRename(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
+
     // workspace/inspect: runs bounded non-shell Git status probe for a
     // workspaceKey or path and returns detailed file status entries.
     nlohmann::json HandleWorkspaceInspect(const nlohmann::json& params, int& err_code,

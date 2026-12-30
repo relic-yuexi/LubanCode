@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   ArrowUp,
   BookOpen,
   CalendarHeart,
@@ -195,6 +196,8 @@ interface CompanionViewProps {
   onToggleVoiceInput?: () => void;
   onOpenPetWindow?: () => void;
   onPickAvatarAsset?: (kind: 'image' | 'custom_2d_dir' | 'live2d') => Promise<string | null>;
+  hasUpdateAvailable?: boolean;
+  onOpenUpdateModal?: () => void;
 }
 
 export function CompanionView(props: CompanionViewProps) {
@@ -612,6 +615,18 @@ export function CompanionView(props: CompanionViewProps) {
               )}
               <span>推进生活</span>
             </button>
+            {props.onOpenUpdateModal && (
+              <button
+                type="button"
+                className="icon-btn update-trigger-btn"
+                onClick={props.onOpenUpdateModal}
+                title={props.hasUpdateAvailable ? '发现新版本，点击查看' : '检查 Studio 与 CLI 更新'}
+                aria-label="检查更新"
+              >
+                <ArrowDownToLine size={15} />
+                {props.hasUpdateAvailable && <span className="update-dot" aria-hidden="true" />}
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn"

@@ -170,28 +170,101 @@ std::expected<UpdateInfo, std::string> CheckForUpdate(const std::string& current
     if (response.text.size() > 1024 * 1024) {
         return std::unexpected("GitHub Release 响应超过 1 MiB，已拒绝解析");
     }
-    return ParseLatestReleaseJson(response.text, current_version);
+    auto parsed = ParseLatestReleaseJson(response.text, current_version);
+    if (parsed.has_value()) {
+        return parsed;
+    }
+    // GitHub /releases/latest 可能指向 studio-v* 等非 CLI 标签;此时回退扫列表取最新稳定 CLI。
+    const auto list_text = FetchAllReleasesListJson(connect_timeout_ms, request_timeout_secs);
+    if (!list_text.has_value()) return std::unexpected(parsed.error());
+    const auto pair = SelectLatestReleasesFromList(*list_text, /*include_prerelease=*/false);
+    if (!pair.has_value() || !pair->cli.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+    const auto current = ParseSemanticVersion(current_version);
+    if (!current.has_value()) return std::unexpected("当前" + current.error());
+    const auto comparison = CompareSemanticVersions(pair->cli->version, current->normalized);
+    if (!comparison.has_value()) return std::unexpected(comparison.error());
+    UpdateInfo info;
+    info.current_version = current->normalized;
+    info.latest_version = pair->cli->version;
+    info.release_url = pair->cli->html_url;
+    info.update_available = *comparison > 0;
+    return info;
 }
 
 // ---------------------------------------------------------------------------
 // P1:update 子命令的 Release 解析与抓取
 // ---------------------------------------------------------------------------
 
-std::expected<ReleaseInfo, std::string> ParseReleaseInfoJson(const std::string& text) {
-    const nlohmann::json release = nlohmann::json::parse(text, nullptr, false);
-    if (release.is_discarded() || !release.is_object()) {
+namespace {
+
+constexpr std::size_t kMaxReleaseBodyBytes = 32 * 1024;
+
+std::string ToLowerAscii(std::string_view sv) {
+    std::string out(sv);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+std::string TruncateUtf8Bytes(std::string_view text, std::size_t max_bytes) {
+    if (text.size() <= max_bytes) return std::string(text);
+    std::size_t cut = max_bytes;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return std::string(text.substr(0, cut));
+}
+
+bool EndsWithInsensitive(std::string_view s, std::string_view suffix) {
+    if (s.size() < suffix.size()) return false;
+    return ToLowerAscii(s.substr(s.size() - suffix.size())) == ToLowerAscii(suffix);
+}
+
+bool StripStudioPrefix(std::string_view tag, std::string_view& out_semver) {
+    if (tag.size() <= 7) return false;
+    if (ToLowerAscii(tag.substr(0, 7)) != "studio-") return false;
+    out_semver = tag.substr(7);
+    return !out_semver.empty();
+}
+
+std::expected<ReleaseInfo, std::string> ParseReleaseObject(const nlohmann::json& release,
+                                                           bool studio_release) {
+    if (!release.is_object()) {
         return std::unexpected("GitHub 返回的 Release 不是合法 JSON object");
     }
     if (!release.contains("tag_name") || !release["tag_name"].is_string() ||
         release["tag_name"].get_ref<const std::string&>().empty()) {
         return std::unexpected("GitHub Release 缺少 tag_name");
     }
-    const auto parsed = ParseSemanticVersion(release["tag_name"].get<std::string>());
-    if (!parsed.has_value()) return std::unexpected("Release " + parsed.error());
+    const std::string tag_name = release["tag_name"].get<std::string>();
+    std::string_view version_part = tag_name;
+    if (studio_release) {
+        if (!StripStudioPrefix(tag_name, version_part)) {
+            return std::unexpected("Studio Release tag 须以 studio- 开头: " + tag_name);
+        }
+    }
+    const auto parsed = ParseSemanticVersion(version_part);
+    if (!parsed.has_value()) {
+        return std::unexpected(std::string(studio_release ? "Studio Release " : "Release ") +
+                               parsed.error());
+    }
 
     ReleaseInfo info;
-    info.tag_name = release["tag_name"].get<std::string>();
+    info.tag_name = tag_name;
     info.version = parsed->normalized;
+    if (release.contains("name") && release["name"].is_string()) {
+        info.name = release["name"].get<std::string>();
+    }
+    if (release.contains("body") && release["body"].is_string()) {
+        info.body = TruncateUtf8Bytes(release["body"].get_ref<const std::string&>(),
+                                      kMaxReleaseBodyBytes);
+    }
+    if (release.contains("published_at") && release["published_at"].is_string()) {
+        info.published_at = release["published_at"].get<std::string>();
+    }
     if (release.contains("html_url") && release["html_url"].is_string()) {
         info.html_url = release["html_url"].get<std::string>();
     }
@@ -227,8 +300,6 @@ std::expected<ReleaseInfo, std::string> ParseReleaseInfoJson(const std::string& 
     return info;
 }
 
-namespace {
-
 std::expected<std::string, std::string> GetReleaseJson(const char* url,
                                                        int connect_timeout_ms,
                                                        int request_timeout_secs) {
@@ -252,34 +323,133 @@ std::expected<std::string, std::string> GetReleaseJson(const char* url,
 
 }  // namespace
 
+std::expected<ReleaseInfo, std::string> ParseReleaseInfoJson(const std::string& text) {
+    const nlohmann::json release = nlohmann::json::parse(text, nullptr, false);
+    if (release.is_discarded() || !release.is_object()) {
+        return std::unexpected("GitHub 返回的 Release 不是合法 JSON object");
+    }
+    return ParseReleaseObject(release, /*studio_release=*/false);
+}
+
+std::expected<ReleaseInfo, std::string> ParseStudioReleaseInfoJson(const std::string& text) {
+    const nlohmann::json release = nlohmann::json::parse(text, nullptr, false);
+    if (release.is_discarded() || !release.is_object()) {
+        return std::unexpected("GitHub 返回的 Studio Release 不是合法 JSON object");
+    }
+    return ParseReleaseObject(release, /*studio_release=*/true);
+}
+
+std::expected<ReleasePairSelection, std::string> SelectLatestReleasesFromList(
+    const std::string& list_json, bool include_prerelease) {
+    const nlohmann::json list = nlohmann::json::parse(list_json, nullptr, false);
+    if (list.is_discarded() || !list.is_array()) {
+        return std::unexpected("GitHub releases 列表不是 JSON 数组");
+    }
+
+    ReleasePairSelection selection;
+    auto maybe_replace = [](std::optional<ReleaseInfo>& slot, ReleaseInfo candidate) {
+        if (!slot.has_value()) {
+            slot = std::move(candidate);
+            return;
+        }
+        const auto cmp = CompareSemanticVersions(candidate.version, slot->version);
+        if (cmp.has_value() && *cmp > 0) {
+            slot = std::move(candidate);
+        }
+    };
+
+    for (const auto& item : list) {
+        if (!item.is_object()) continue;
+        if (item.contains("draft") && item["draft"].is_boolean() && item["draft"].get<bool>()) {
+            continue;
+        }
+        const bool is_pre =
+            item.contains("prerelease") && item["prerelease"].is_boolean() &&
+            item["prerelease"].get<bool>();
+        if (is_pre && !include_prerelease) {
+            continue;
+        }
+        if (!item.contains("tag_name") || !item["tag_name"].is_string()) {
+            continue;
+        }
+        const std::string tag = item["tag_name"].get<std::string>();
+        std::string_view unused;
+        if (StripStudioPrefix(tag, unused)) {
+            auto parsed = ParseReleaseObject(item, /*studio_release=*/true);
+            if (parsed.has_value()) {
+                maybe_replace(selection.studio, std::move(*parsed));
+            }
+        } else {
+            auto parsed = ParseReleaseObject(item, /*studio_release=*/false);
+            if (parsed.has_value()) {
+                maybe_replace(selection.cli, std::move(*parsed));
+            }
+        }
+    }
+    return selection;
+}
+
+std::expected<std::string, std::string> FetchAllReleasesListJson(int connect_timeout_ms,
+                                                                 int request_timeout_secs) {
+    return GetReleaseJson(kReleasesList30ApiUrl, connect_timeout_ms, request_timeout_secs);
+}
+
 std::expected<ReleaseInfo, std::string> FetchLatestRelease(int connect_timeout_ms,
                                                             int request_timeout_secs) {
     const auto text = GetReleaseJson(kLatestReleaseApiUrl, connect_timeout_ms, request_timeout_secs);
-    if (!text.has_value()) return std::unexpected(text.error());
-    auto info = ParseReleaseInfoJson(*text);
-    if (info.has_value()) info->prerelease = false;  // latest 语义:不含预发布
-    return info;
+    if (text.has_value()) {
+        auto info = ParseReleaseInfoJson(*text);
+        if (info.has_value()) {
+            info->prerelease = false;  // latest 语义:不含预发布
+            return info;
+        }
+    }
+    // GitHub /releases/latest 可能指向 studio-v* 等非 CLI 标签;回退扫列表取最新稳定 CLI Release。
+    const auto list_text = FetchAllReleasesListJson(connect_timeout_ms, request_timeout_secs);
+    if (!list_text.has_value()) {
+        return std::unexpected(text.has_value() ? list_text.error() : text.error());
+    }
+    auto pair = SelectLatestReleasesFromList(*list_text, /*include_prerelease=*/false);
+    if (!pair.has_value()) return std::unexpected(pair.error());
+    if (!pair->cli.has_value()) return std::unexpected("没有找到稳定版 CLI Release");
+    pair->cli->prerelease = false;
+    return std::move(*pair->cli);
 }
 
 std::expected<ReleaseInfo, std::string> FetchNewestPrerelease(int connect_timeout_ms,
                                                               int request_timeout_secs) {
-    const auto text = GetReleaseJson(kReleasesListApiUrl, connect_timeout_ms, request_timeout_secs);
+    const auto text = FetchAllReleasesListJson(connect_timeout_ms, request_timeout_secs);
     if (!text.has_value()) return std::unexpected(text.error());
     const nlohmann::json list = nlohmann::json::parse(*text, nullptr, false);
     if (list.is_discarded() || !list.is_array()) {
         return std::unexpected("GitHub releases 列表不是 JSON 数组");
     }
+    std::optional<ReleaseInfo> best;
     for (const auto& item : list) {
         if (!item.is_object()) continue;
+        if (item.contains("draft") && item["draft"].is_boolean() && item["draft"].get<bool>()) {
+            continue;
+        }
         if (!item.contains("prerelease") || !item["prerelease"].is_boolean() ||
             !item["prerelease"].get<bool>()) {
             continue;
         }
-        // 列表元素与单枚 Release 同构,直接序列化给共享解析器
-        const auto info = ParseReleaseInfoJson(item.dump());
-        if (info.has_value()) return info;
+        if (!item.contains("tag_name") || !item["tag_name"].is_string()) continue;
+        std::string_view unused;
+        if (StripStudioPrefix(item["tag_name"].get_ref<const std::string&>(), unused)) {
+            continue;
+        }
+        auto info = ParseReleaseObject(item, /*studio_release=*/false);
+        if (!info.has_value()) continue;
+        if (!best.has_value()) {
+            best = std::move(*info);
+        } else {
+            const auto cmp = CompareSemanticVersions(info->version, best->version);
+            if (cmp.has_value() && *cmp > 0) best = std::move(*info);
+        }
     }
-    return std::unexpected("没有找到预发布 Release");
+    if (best.has_value()) return std::move(*best);
+    return std::unexpected("没有找到预发布 CLI Release");
 }
 
 std::expected<ReleaseAssetInfo, std::string> PickAssetForPlatform(const ReleaseInfo& release,
@@ -292,6 +462,48 @@ std::expected<ReleaseAssetInfo, std::string> PickAssetForPlatform(const ReleaseI
     }
     return std::unexpected("Release " + release.tag_name + " 里找不到平台 " + platform +
                            " 的资产");
+}
+
+std::optional<ReleaseAssetInfo> PickStudioAssetForPlatform(const ReleaseInfo& release,
+                                                           const std::string& platform) {
+    auto find_first = [&](auto&& predicate) -> std::optional<ReleaseAssetInfo> {
+        for (const auto& asset : release.assets) {
+            if (predicate(asset.name)) return asset;
+        }
+        return std::nullopt;
+    };
+
+    if (platform == "windows-x64") {
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, "x64-setup.exe");
+            })) return hit;
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, ".exe") || EndsWithInsensitive(n, ".msi");
+            })) return hit;
+    } else if (platform == "macos-arm64") {
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, "aarch64.dmg") ||
+                       EndsWithInsensitive(n, "arm64.dmg");
+            })) return hit;
+    } else if (platform == "macos-x64") {
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, "x64.dmg");
+            })) return hit;
+    } else if (platform == "linux-x64") {
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, "amd64.appimage") ||
+                       EndsWithInsensitive(n, ".appimage");
+            })) return hit;
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, "amd64.deb") ||
+                       EndsWithInsensitive(n, ".deb");
+            })) return hit;
+    } else if (platform == "android-arm64") {
+        if (auto hit = find_first([](const std::string& n) {
+                return EndsWithInsensitive(n, ".apk");
+            })) return hit;
+    }
+    return std::nullopt;
 }
 
 std::string ExeVersionFromTag(std::string_view tag) {

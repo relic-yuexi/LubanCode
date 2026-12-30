@@ -120,6 +120,9 @@ pub fn run() {
             commands::focus_main_companion_window,
             commands::pick_avatar_asset,
             commands::read_local_avatar_asset,
+            commands::get_app_info,
+            commands::open_external_url,
+            commands::run_system_cli_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LubanCode Studio");

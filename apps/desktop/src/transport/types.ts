@@ -1,7 +1,9 @@
 import type {
+  CliUpdateApplyResult,
   CompanionLoadedAvatarAsset,
   DaemonStatus,
   ExternalTarget,
+  StudioAppInfo,
   TransportEventPayload,
 } from '../types';
 
@@ -35,4 +37,11 @@ export interface StudioTransport {
   focusMainCompanionWindow?(): Promise<void>;
   pickAvatarAsset?(kind: 'image' | 'custom_2d_dir' | 'live2d'): Promise<string | null>;
   readLocalAvatarAsset?(path: string): Promise<CompanionLoadedAvatarAsset>;
+  getAppInfo?(): Promise<StudioAppInfo>;
+  openExternalUrl?(url: string): Promise<void>;
+  runSystemCliUpdate?(opts: {
+    binaryPath?: string;
+    prerelease?: boolean;
+    dryRun?: boolean;
+  }): Promise<CliUpdateApplyResult>;
 }

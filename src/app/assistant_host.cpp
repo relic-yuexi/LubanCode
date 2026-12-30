@@ -46,6 +46,7 @@
 #include "app/assistant_tasks.hpp"
 #include "app/assistant_proactive.hpp"
 #include "app/assistant_companion.hpp"
+#include "app/assistant_updates.hpp"
 #include "app/assistant_workspaces.hpp"
 #include "app/backend_stack.hpp"
 #include "app/cli_options.hpp"
@@ -570,6 +571,7 @@ constexpr const char* kMethodApprovalExtractMaterial = "approval/extract_materia
 constexpr const char* kMethodWorkspaceList = "workspace/list";
 constexpr const char* kMethodWorkspaceAdd = "workspace/add";
 constexpr const char* kMethodWorkspaceRemove = "workspace/remove";
+constexpr const char* kMethodWorkspaceRename = "workspace/rename";
 constexpr const char* kMethodWorkspaceInspect = "workspace/inspect";
 constexpr const char* kMethodWorkspaceFiles = "workspace/files";
 constexpr const char* kMethodWorkspaceFileRead = "workspace/file/read";
@@ -1253,6 +1255,7 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodWorkspaceList);
     capabilities["methods"].push_back(kMethodWorkspaceAdd);
     capabilities["methods"].push_back(kMethodWorkspaceRemove);
+    capabilities["methods"].push_back(kMethodWorkspaceRename);
     capabilities["methods"].push_back(kMethodWorkspaceInspect);
     capabilities["methods"].push_back(kMethodWorkspaceFiles);
     capabilities["methods"].push_back(kMethodWorkspaceFileRead);
@@ -1260,6 +1263,9 @@ nlohmann::json ExtendInitializeResult(nlohmann::json result) {
     capabilities["methods"].push_back(kMethodThreadPolicySet);
     capabilities["methods"].push_back(kMethodPermissionRespond);
     for (const char* method : AssistantCompanionMethodNames()) {
+        capabilities["methods"].push_back(method);
+    }
+    for (const char* method : AssistantUpdateMethodNames()) {
         capabilities["methods"].push_back(method);
     }
     return result;
@@ -1745,6 +1751,9 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     };
     auto companion_face = std::make_shared<AssistantCompanionFace>(std::move(companion_options));
 
+    // ---- 7g. Studio & CLI update checker + protected CLI self-update face ----
+    auto update_face = std::make_shared<AssistantUpdateFace>();
+
     // 活配置装配:shared RebuildableBackend 保证会话中途切 provider 立即生效;
     // 伴侣工作区使用空工具表与专属人设,其余开发会话包含 cwd 绑定的核心工具 +
     // web_fetch + todo_write + ask_user + agent(子代理)。
@@ -1827,7 +1836,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
     server_options.extra_method_registrar =
         [config_state, identity, task_face, chat_backend, automation_backend,
          channel_face, remote_facade, workspace_face, proactive_face, companion_face,
-         server_holder](app_server::Dispatcher& dispatcher) {
+         update_face, server_holder](app_server::Dispatcher& dispatcher) {
             RegisterAssistantMethods(dispatcher, config_state, identity, task_face,
                                      chat_backend, automation_backend, remote_facade);
             RegisterAssistantTaskMethods(dispatcher, task_face);
@@ -1836,6 +1845,7 @@ int RunAssistantMode(const AssistantCliArgs& args) {
             RegisterAssistantWorkspaceMethods(dispatcher, workspace_face);
             RegisterAssistantProactiveMethods(dispatcher, proactive_face);
             RegisterAssistantCompanionMethods(dispatcher, companion_face);
+            RegisterAssistantUpdateMethods(dispatcher, update_face);
             dispatcher.RegisterMethod(
                 kMethodThreadActive,
                 [server_holder](const app_server::IncomingRequest& request,

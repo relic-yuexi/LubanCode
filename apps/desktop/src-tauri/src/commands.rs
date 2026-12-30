@@ -720,6 +720,269 @@ pub fn read_local_avatar_asset(path: String) -> Result<Value, String> {
     load_local_avatar_asset(Path::new(path.trim()))
 }
 
+fn current_platform_slug() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows-x64"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "macos-arm64"
+        } else {
+            "macos-x64"
+        }
+    } else if cfg!(target_os = "android") {
+        "android-arm64"
+    } else {
+        "linux-x64"
+    }
+}
+
+pub fn is_allowed_release_url(url: &str) -> bool {
+    if url.is_empty() || url.len() > 2048 {
+        return false;
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    url.starts_with("https://github.com/relic-yuexi/LubanCode/")
+}
+
+#[tauri::command]
+pub fn get_app_info() -> Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "platform": current_platform_slug(),
+    })
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_allowed_release_url(trimmed) {
+        return Err("只允许打开 LubanCode 官方 GitHub Release 链接".to_string());
+    }
+    #[cfg(desktop)]
+    {
+        let mut cmd = if cfg!(target_os = "macos") {
+            let mut c = Command::new("open");
+            c.arg(trimmed);
+            c
+        } else if cfg!(target_os = "windows") {
+            let mut c = Command::new("rundll32");
+            c.args(["url.dll,FileProtocolHandler", trimmed]);
+            c
+        } else {
+            let mut c = Command::new("xdg-open");
+            c.arg(trimmed);
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|err| format!("无法打开浏览器: {err}"))
+    }
+    #[cfg(mobile)]
+    {
+        let _ = trimmed;
+        Err("当前移动端暂不支持自动打开外部链接，请复制链接在浏览器中访问".to_string())
+    }
+}
+
+#[cfg(desktop)]
+fn find_system_cli_binary(
+    app: &AppHandle,
+    custom_binary: Option<&str>,
+) -> Option<(PathBuf, bool)> {
+    use tauri::Manager;
+    let exe_name = if cfg!(windows) {
+        "lubancode.exe"
+    } else {
+        "lubancode"
+    };
+    let is_exec = |p: &Path| {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            return meta.permissions().mode() & 0o111 != 0;
+        }
+        #[cfg(not(unix))]
+        {
+            return true;
+        }
+    };
+    let current_exe = std::env::current_exe().ok();
+    let resource_dir = app.path().resource_dir().ok();
+    let bundled =
+        crate::daemon::bundled_binary_candidates(current_exe.as_deref(), resource_dir.as_deref());
+    let is_bundled = |p: &Path| {
+        let canon = std::fs::canonicalize(p).ok();
+        bundled.iter().any(|b| {
+            b == p || (canon.is_some() && std::fs::canonicalize(b).ok() == canon)
+        })
+    };
+
+    if let Some(raw) = custom_binary.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        if is_exec(&p) {
+            let b = is_bundled(&p);
+            return Some((p, b));
+        }
+    }
+    if let Some(env_bin) = std::env::var_os("LUBANCODE_BINARY").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_bin);
+        if is_exec(&p) {
+            let b = is_bundled(&p);
+            return Some((p, b));
+        }
+    }
+    if let Some(enriched) = crate::daemon::build_sync_enriched_path() {
+        for dir in std::env::split_paths(&enriched) {
+            let candidate = dir.join(exe_name);
+            if is_exec(&candidate) && !is_bundled(&candidate) {
+                return Some((candidate, false));
+            }
+        }
+    }
+    for b in bundled {
+        if is_exec(&b) {
+            return Some((b, true));
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn run_system_cli_update(
+    app: AppHandle,
+    custom_binary: Option<String>,
+    prerelease: Option<bool>,
+    dry_run: Option<bool>,
+) -> Result<Value, String> {
+    #[cfg(desktop)]
+    {
+        let Some((bin, is_bundled)) =
+            find_system_cli_binary(&app, custom_binary.as_deref())
+        else {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "exitCode": 1,
+                "binaryPath": "",
+                "isBundled": false,
+                "output": "",
+                "message": "未找到独立安装的 lubancode CLI，请直接升级 Studio 安装包或通过官方安装脚本安装 CLI。",
+            }));
+        };
+        if is_bundled {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "exitCode": 1,
+                "binaryPath": bin.to_string_lossy(),
+                "isBundled": true,
+                "output": "",
+                "message": "当前仅检测到 Studio 内置只读内核，请下载新版 Studio 安装包以同步更新内置内核。",
+            }));
+        }
+
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("update");
+        if dry_run.unwrap_or(false) {
+            cmd.arg("--dry-run");
+        }
+        if prerelease.unwrap_or(false) {
+            cmd.arg("--prerelease");
+        }
+        if let Some(enriched) = crate::daemon::build_sync_enriched_path() {
+            cmd.env("PATH", enriched);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            cmd.output(),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(output)) => {
+                let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.trim().is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&stderr);
+                }
+                if combined.len() > 16384 {
+                    let mut cut = 16384;
+                    while !combined.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    combined.truncate(cut);
+                    combined.push_str("\n...(输出已截断)");
+                }
+                let code = output.status.code().unwrap_or(-1);
+                let ok = output.status.success();
+                let msg = if ok {
+                    if dry_run.unwrap_or(false) {
+                        "系统 CLI 更新预演已完成".to_string()
+                    } else {
+                        "系统 CLI 更新已完成".to_string()
+                    }
+                } else {
+                    format!("系统 CLI 更新失败（退出码 {code}）")
+                };
+                Ok(serde_json::json!({
+                    "ok": ok,
+                    "exitCode": code,
+                    "binaryPath": bin.to_string_lossy(),
+                    "isBundled": false,
+                    "output": combined,
+                    "message": msg,
+                }))
+            }
+            Ok(Err(err)) => Ok(serde_json::json!({
+                "ok": false,
+                "exitCode": -1,
+                "binaryPath": bin.to_string_lossy(),
+                "isBundled": false,
+                "output": "",
+                "message": format!("启动 lubancode update 失败: {err}"),
+            })),
+            Err(_) => Ok(serde_json::json!({
+                "ok": false,
+                "exitCode": -1,
+                "binaryPath": bin.to_string_lossy(),
+                "isBundled": false,
+                "output": "",
+                "message": "系统 CLI 更新超时（超过 180 秒）",
+            })),
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, custom_binary, prerelease, dry_run);
+        Ok(serde_json::json!({
+            "ok": false,
+            "exitCode": 1,
+            "binaryPath": "",
+            "isBundled": false,
+            "output": "",
+            "message": "移动端不支持执行本地 CLI 更新",
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,5 +1067,29 @@ mod tests {
         assert!(l2d_val["previewUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_release_urls_and_app_info() {
+        assert!(is_allowed_release_url(
+            "https://github.com/relic-yuexi/LubanCode/releases/tag/studio-v0.1.4"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/relic-yuexi/LubanCode/releases/download/studio-v0.1.4/app.exe"
+        ));
+        assert!(!is_allowed_release_url(
+            "http://github.com/relic-yuexi/LubanCode/releases/tag/studio-v0.1.4"
+        ));
+        assert!(!is_allowed_release_url("https://evil.example/LubanCode"));
+        assert!(!is_allowed_release_url(
+            "https://github.com/relic-yuexi/LubanCode/releases/tag/a b"
+        ));
+        assert!(!is_allowed_release_url(
+            "https://github.com/relic-yuexi/LubanCode/releases/tag/a\0b"
+        ));
+
+        let info = get_app_info();
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert!(!info["platform"].as_str().unwrap().is_empty());
     }
 }

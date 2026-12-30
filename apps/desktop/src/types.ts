@@ -884,3 +884,71 @@ export interface CompanionTimelineEvent {
   mood: string;
   timestampMs: number;
 }
+
+export interface StudioAppInfo {
+  version: string;
+  os: string;
+  arch: string;
+  platform: 'windows-x64' | 'macos-arm64' | 'macos-x64' | 'linux-x64' | 'android-arm64' | string;
+}
+
+export interface UpdateAssetInfo {
+  name: string;
+  id: number;
+  size: number;
+  digest: string;
+  downloadUrl: string;
+}
+
+export interface CliUpdateStatus {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  title: string;
+  notes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  prerelease: boolean;
+  updateAvailable: boolean;
+  platform: string;
+  asset: UpdateAssetInfo | null;
+  installLayout: 'versioned' | 'flat' | 'root_launcher' | 'standalone' | string;
+  canSelfUpdate: boolean;
+  selfUpdateReason: string;
+  executablePath: string;
+}
+
+export interface StudioUpdateStatus {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  title: string;
+  notes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  prerelease: boolean;
+  updateAvailable: boolean;
+  platform: string;
+  recommendedAsset: UpdateAssetInfo | null;
+  assets: UpdateAssetInfo[];
+}
+
+export interface UpdateCheckReport {
+  checkedAtMs: number;
+  includePrerelease: boolean;
+  cli: CliUpdateStatus;
+  studio: StudioUpdateStatus;
+}
+
+export interface CliUpdateApplyResult {
+  ok: boolean;
+  canSelfUpdate?: boolean;
+  installLayout?: string;
+  exitCode: number;
+  timedOut?: boolean;
+  binaryPath?: string;
+  isBundled?: boolean;
+  output: string;
+  restartRecommended?: boolean;
+  message: string;
+}

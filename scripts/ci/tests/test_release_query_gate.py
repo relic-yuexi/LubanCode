@@ -20,7 +20,7 @@ def fixtures():
                              {"name": "LABELS", "value": ["unit", "config", "unit.config"]}]}]
     results = f'<testsuite tests="1" failures="0"><testcase name="{gate.REQUIRED}" status="run" /></testsuite>'
     log = (f'1/1 Testing: {gate.REQUIRED}\n'
-           '[doctest] test cases: 10 | 10 passed | 0 failed | 999 skipped\n'
+           '[doctest] test cases: 11 | 11 passed | 0 failed | 999 skipped\n'
            '[doctest] assertions: 50 | 50 passed | 0 failed |\nTest Passed.\n')
     return tests, results, log
 
@@ -30,7 +30,7 @@ class ReleaseQueryGateTests(unittest.TestCase):
         tests, results, log = fixtures()
         gate.validate_registration(tests)
         self.assertEqual(gate.validate_results(results, log),
-                         {"nativeCases": 10, "nativePassed": 10, "assertionsPassed": 50})
+                         {"nativeCases": 11, "nativePassed": 11, "assertionsPassed": 50})
 
     def test_windows_command_and_crlf_original(self):
         tests, results, log = fixtures()
@@ -100,12 +100,12 @@ class ReleaseQueryGateTests(unittest.TestCase):
 
     def test_native_wrong_fixed_roster_or_failures(self):
         _, results, log = fixtures()
-        for row in ("0 | 0 passed | 0 failed", "9 | 9 passed | 0 failed", "11 | 11 passed | 0 failed",
-                    "10 | 9 passed | 1 failed", "10 | 8 passed | 0 failed"):
+        for row in ("0 | 0 passed | 0 failed", "10 | 10 passed | 0 failed", "12 | 12 passed | 0 failed",
+                    "11 | 10 passed | 1 failed", "11 | 9 passed | 0 failed"):
             with self.subTest(row=row), self.assertRaises(RuntimeError):
-                gate.validate_results(results, log.replace("10 | 10 passed | 0 failed", row))
+                gate.validate_results(results, log.replace("11 | 11 passed | 0 failed", row))
         with self.assertRaises(RuntimeError):
-            gate.validate_results(results, log + "[doctest] test cases: 10 | 10 passed | 0 failed\n")
+            gate.validate_results(results, log + "[doctest] test cases: 11 | 11 passed | 0 failed\n")
 
     def test_empty_failed_missing_or_duplicate_assertions(self):
         _, results, log = fixtures()
