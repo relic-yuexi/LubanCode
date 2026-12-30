@@ -224,6 +224,16 @@ export function App() {
   const [includePrerelease, setIncludePrerelease] = useState<boolean>(true);
   const [cliUpdating, setCliUpdating] = useState<boolean>(false);
   const [cliUpdateResult, setCliUpdateResult] = useState<CliUpdateApplyResult | null>(null);
+  const [devJumpRequest, setDevJumpRequest] = useState<{
+    threadId: string;
+    itemId: string;
+    nonce: number;
+  } | null>(null);
+  const [companionJumpRequest, setCompanionJumpRequest] = useState<{
+    itemId: string;
+    nonce: number;
+  } | null>(null);
+  const [deepSearchingThreads, setDeepSearchingThreads] = useState<boolean>(false);
   const autoCheckedUpdatesRef = useRef<boolean>(false);
   const studioVersion =
     appInfo?.version || (typeof __STUDIO_VERSION__ === 'string' ? __STUDIO_VERSION__ : '0.1.4');
@@ -2019,6 +2029,45 @@ export function App() {
     }
   }, [companionThreadId, showToast, state.threadData, transport]);
 
+  const unloadedThreadCount = useMemo(() => {
+    let count = 0;
+    for (const t of state.threads) {
+      if (!state.threadData[t.threadId]?.loaded) count++;
+    }
+    if (companionThreadId && !state.threadData[companionThreadId]?.loaded) {
+      count++;
+    }
+    return count;
+  }, [companionThreadId, state.threadData, state.threads]);
+
+  const handleDeepSearchThreads = useCallback(async (): Promise<number> => {
+    if (deepSearchingThreads) return 0;
+    const missing: string[] = [];
+    if (companionThreadId && !stateRef.current.threadData[companionThreadId]?.loaded) {
+      missing.push(companionThreadId);
+    }
+    for (const t of stateRef.current.threads) {
+      if (!stateRef.current.threadData[t.threadId]?.loaded && !missing.includes(t.threadId)) {
+        missing.push(t.threadId);
+      }
+      if (missing.length >= 30) break;
+    }
+    if (missing.length === 0) return 0;
+    setDeepSearchingThreads(true);
+    let loaded = 0;
+    try {
+      for (let i = 0; i < missing.length; i += 6) {
+        const batch = missing.slice(i, i + 6);
+        await Promise.allSettled(batch.map((tid) => hydrateThread(tid, { background: true })));
+        loaded += batch.length;
+      }
+      showToast(`已扫描 ${loaded} 条近期对话正文`);
+    } finally {
+      setDeepSearchingThreads(false);
+    }
+    return loaded;
+  }, [companionThreadId, deepSearchingThreads, hydrateThread, showToast]);
+
   const handleSwitcherSelect = useCallback(
     (item: SwitcherItem) => {
       if (item.kind === 'workspace' && item.workspaceKey) {
@@ -2029,6 +2078,19 @@ export function App() {
       } else if (item.kind === 'thread' && item.threadId) {
         handleSwitchMode('dev');
         handleSelectThread(item.threadId, item.workspaceKey);
+      } else if (item.kind === 'message' && item.threadId && item.messageItemId) {
+        if (item.isCompanion) {
+          handleSwitchMode('companion');
+          setCompanionJumpRequest({ itemId: item.messageItemId, nonce: Date.now() });
+        } else {
+          handleSwitchMode('dev');
+          handleSelectThread(item.threadId, item.workspaceKey);
+          setDevJumpRequest({
+            threadId: item.threadId,
+            itemId: item.messageItemId,
+            nonce: Date.now(),
+          });
+        }
       } else if (item.kind === 'node' && item.nodeId) {
         handleSwitchMode('dev');
         const node = state.nodes.find((n) => n.nodeId === item.nodeId);
@@ -2188,6 +2250,12 @@ export function App() {
           void handleRespondQuestion(item, answers, cancelled)
         }
         onRespondRemoteApproval={(item, decision) => void handleRespondRemoteApproval(item, decision)}
+        jumpRequest={
+          sel.targetType === 'local' && devJumpRequest && sel.threadId === devJumpRequest.threadId
+            ? devJumpRequest
+            : null
+        }
+        onJumpHandled={() => setDevJumpRequest(null)}
       />
     );
   };
@@ -2597,6 +2665,8 @@ export function App() {
           }
           hasUpdateAvailable={hasAnyUpdate(updateReport)}
           onOpenUpdateModal={openUpdateModal}
+          jumpRequest={companionJumpRequest}
+          onJumpHandled={() => setCompanionJumpRequest(null)}
         />
 
         <QuickSwitcher
@@ -2607,6 +2677,12 @@ export function App() {
           splitMode={state.splitMode}
           theme={state.theme}
           appMode={appMode}
+          threadData={state.threadData}
+          companionThreadId={companionThreadId}
+          companionName={companionSnapshot?.persona.name || '林汐'}
+          onDeepSearchThreads={state.daemonStatus.connected ? handleDeepSearchThreads : undefined}
+          deepSearching={deepSearchingThreads}
+          unloadedThreadCount={unloadedThreadCount}
           onClose={() => setSwitcherOpen(false)}
           onSelect={handleSwitcherSelect}
         />
@@ -2928,6 +3004,12 @@ export function App() {
         splitMode={state.splitMode}
         theme={state.theme}
         appMode={appMode}
+        threadData={state.threadData}
+        companionThreadId={companionThreadId}
+        companionName={companionSnapshot?.persona.name || '林汐'}
+        onDeepSearchThreads={state.daemonStatus.connected ? handleDeepSearchThreads : undefined}
+        deepSearching={deepSearchingThreads}
+        unloadedThreadCount={unloadedThreadCount}
         onClose={() => setSwitcherOpen(false)}
         onSelect={handleSwitcherSelect}
       />

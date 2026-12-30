@@ -18,6 +18,7 @@ import {
   Heart,
   ImagePlus,
   KeyRound,
+  ListTree,
   Loader2,
   Mic,
   MicOff,
@@ -27,6 +28,7 @@ import {
   PanelRightOpen,
   Paperclip,
   RefreshCw,
+  Search,
   Settings2,
   Shield,
   ShieldCheck,
@@ -61,6 +63,13 @@ import type {
 import { extractClipboardImageFiles } from '../lib/images';
 import { mapRemoteRecordsToItems } from '../lib/remoteStream';
 import {
+  buildTurnOutline,
+  resolveJumpNavId,
+  searchDisplaySegments,
+  type ChatRoleFilter,
+  type ChatTurnOutlineItem,
+} from '../lib/chatNav';
+import {
   computeContextMetrics,
   formatCompactTokenCount,
   groupStreamItemsForDisplay,
@@ -69,6 +78,7 @@ import {
 import { MarkdownView } from './MarkdownView';
 import { ToolCard, ToolGroupCard } from './ToolCard';
 import { DiffView } from './DiffView';
+import { ChatJumpRail, ChatOutlinePopover, ChatSearchBar } from './ChatNavigator';
 import {
   AskUserCard,
   PermissionCard,
@@ -375,6 +385,8 @@ interface StudioPaneProps {
   ) => void;
   onRespondQuestion: (item: PendingUserAsk, answers: string[], cancelled?: boolean) => void;
   onRespondRemoteApproval: (item: PendingRemoteApproval, decision: 'approve' | 'deny') => void;
+  jumpRequest?: { threadId: string; itemId: string; nonce: number } | null;
+  onJumpHandled?: () => void;
 }
 
 type ComposerPopoverKind = 'model' | 'think' | 'approval' | 'files' | null;
@@ -408,12 +420,16 @@ export function StudioPane(props: StudioPaneProps) {
     composerFullResult,
     approvalMode,
     reasoningEffort,
+    jumpRequest,
+    onJumpHandled,
   } = props;
 
   const paneStreamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const prevThreadKeyRef = useRef<string>('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const localFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -424,6 +440,14 @@ export function StudioPane(props: StudioPaneProps) {
   const [activePopover, setActivePopover] = useState<ComposerPopoverKind>(null);
   const [customModelInput, setCustomModelInput] = useState('');
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchRoleFilter, setSearchRoleFilter] = useState<ChatRoleFilter>('all');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [highlightedNavId, setHighlightedNavId] = useState<string | null>(null);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(1);
 
   // Workspace file search & @mention state
   const [fileQuery, setFileQuery] = useState('');
@@ -466,6 +490,23 @@ export function StudioPane(props: StudioPaneProps) {
     : threadData?.items ?? [];
 
   const displaySegments = useMemo(() => groupStreamItemsForDisplay(items), [items]);
+  const turnOutline = useMemo(() => buildTurnOutline(items), [items]);
+  const turnIndexByItemId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const t of turnOutline) map.set(t.itemId, t.index);
+    return map;
+  }, [turnOutline]);
+  const searchMatches = useMemo(
+    () => searchDisplaySegments(displaySegments, searchQuery, searchRoleFilter),
+    [displaySegments, searchQuery, searchRoleFilter],
+  );
+  const searchHitNavIds = useMemo(() => {
+    const set = new Set<string>();
+    if (searchOpen && searchQuery.trim()) {
+      for (const m of searchMatches) set.add(m.navId);
+    }
+    return set;
+  }, [searchMatches, searchOpen, searchQuery]);
 
   const isRunning = isRemote ? remoteRunning : Boolean(threadData?.running);
   const isCliExternalActive = Boolean(isLocal && currentThread?.externalActive);
@@ -578,11 +619,119 @@ export function StudioPane(props: StudioPaneProps) {
     props.onSend();
   };
 
+  const scrollToNavId = useCallback((navId: string) => {
+    const container = paneStreamRef.current;
+    if (!container) return;
+    stickToBottomRef.current = false;
+    const targets = container.querySelectorAll<HTMLElement>('[data-nav-id]');
+    for (const el of targets) {
+      if (el.dataset.navId === navId) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedNavId(navId);
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedNavId(null), 2400);
+        return;
+      }
+    }
+  }, []);
+
   const handleStreamScroll = () => {
     const el = paneStreamRef.current;
     if (!el) return;
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = dist < 140;
+    setAwayFromBottom(dist > 140);
+    const containerTop = el.getBoundingClientRect().top + 96;
+    const turnEls = el.querySelectorAll<HTMLElement>('[data-turn-index]');
+    let current = 1;
+    for (const tEl of turnEls) {
+      if (tEl.getBoundingClientRect().top <= containerTop) {
+        const parsed = Number(tEl.dataset.turnIndex);
+        if (Number.isFinite(parsed) && parsed >= 1) current = parsed;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnIndex(current);
   };
+
+  const scrollToTop = () => {
+    stickToBottomRef.current = false;
+    paneStreamRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const scrollToBottom = () => {
+    stickToBottomRef.current = true;
+    setAwayFromBottom(false);
+    streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  };
+
+  const stepTurn = (delta: -1 | 1) => {
+    if (turnOutline.length === 0) return;
+    const nextIdx = Math.min(
+      turnOutline.length,
+      Math.max(1, (activeTurnIndex || 1) + delta),
+    );
+    const target = turnOutline[nextIdx - 1];
+    if (target) {
+      setActiveTurnIndex(nextIdx);
+      scrollToNavId(target.navId);
+    }
+  };
+
+  const selectSearchMatch = (idx: number) => {
+    if (searchMatches.length === 0) return;
+    const wrapped = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    setActiveMatchIdx(wrapped);
+    const target = searchMatches[wrapped];
+    if (target) scrollToNavId(target.navId);
+  };
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+    if (searchOpen && searchQuery.trim() && searchMatches.length > 0) {
+      scrollToNavId(searchMatches[0].navId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, searchRoleFilter]);
+
+  useEffect(() => {
+    if (!jumpRequest || !isLocal || selection.threadId !== jumpRequest.threadId) return;
+    if (items.length === 0) return;
+    const navId = resolveJumpNavId(displaySegments, jumpRequest.itemId);
+    if (!navId) return;
+    const raf = window.requestAnimationFrame(() => {
+      scrollToNavId(navId);
+      onJumpHandled?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [displaySegments, isLocal, items.length, jumpRequest, onJumpHandled, scrollToNavId, selection.threadId]);
+
+  useEffect(() => {
+    if (!isFocused) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        if (items.length > 0) {
+          e.preventDefault();
+          setSearchOpen(true);
+          window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
+        if (turnOutline.length > 0) {
+          e.preventDefault();
+          setOutlineOpen((v) => !v);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFocused, items.length, turnOutline.length]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   const activeSelectionKey = isRemote
     ? `remote:${selection.nodeId ?? ''}:${selection.sessionId ?? ''}`
@@ -592,9 +741,22 @@ export function StudioPane(props: StudioPaneProps) {
 
   useEffect(() => {
     const switched = prevThreadKeyRef.current !== activeSelectionKey;
+    const hasPendingJump = Boolean(
+      jumpRequest && isLocal && selection.threadId === jumpRequest.threadId,
+    );
     if (switched) {
       prevThreadKeyRef.current = activeSelectionKey;
-      stickToBottomRef.current = true;
+      stickToBottomRef.current = !hasPendingJump;
+      setSearchOpen(false);
+      setSearchQuery('');
+      setOutlineOpen(false);
+      setAwayFromBottom(false);
+      setActiveTurnIndex(1);
+      setHighlightedNavId(null);
+    }
+    if (hasPendingJump) {
+      stickToBottomRef.current = false;
+      return;
     }
     const lastItem = items[items.length - 1];
     if (switched || stickToBottomRef.current || lastItem?.kind === 'user') {
@@ -605,10 +767,13 @@ export function StudioPane(props: StudioPaneProps) {
     }
   }, [
     activeSelectionKey,
+    isLocal,
     items,
+    jumpRequest,
     panePermissions.length,
     paneQuestions.length,
     paneRemoteApprovals.length,
+    selection.threadId,
   ]);
 
   useEffect(() => {
@@ -1462,6 +1627,36 @@ export function StudioPane(props: StudioPaneProps) {
         </div>
 
         <div className="pane-toolbar-right">
+          {items.length > 0 && (
+            <>
+              <button
+                type="button"
+                className={`icon-btn ${searchOpen ? 'icon-btn-active' : ''}`}
+                onClick={() => {
+                  setSearchOpen((v) => {
+                    const next = !v;
+                    if (next) window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                    return next;
+                  });
+                }}
+                title="搜索当前对话 (⌘F / Ctrl+F)"
+                aria-label="搜索当前对话"
+                aria-pressed={searchOpen}
+              >
+                <Search size={15} />
+              </button>
+              <button
+                type="button"
+                className={`icon-btn ${outlineOpen ? 'icon-btn-active' : ''}`}
+                onClick={() => setOutlineOpen((v) => !v)}
+                title="对话目录与跳转 (⌘G / Ctrl+G)"
+                aria-label="对话目录"
+                aria-expanded={outlineOpen}
+              >
+                <ListTree size={15} />
+              </button>
+            </>
+          )}
           {isRunning && (
             <button
               type="button"
@@ -1598,243 +1793,325 @@ export function StudioPane(props: StudioPaneProps) {
         </div>
       </header>
 
-      <div
-        ref={paneStreamRef}
-        onScroll={handleStreamScroll}
-        className={`pane-stream ${isDisconnectedEmpty || isConnectedEmpty ? 'pane-stream-centered' : ''}`}
-      >
-        {historyGap && (
-          <div className="gap-banner">
-            <AlertTriangle size={14} />
-            <span>较早的远端流事件已被裁剪，当前仅展示保留窗口内的记录。</span>
-          </div>
-        )}
+      <ChatSearchBar
+        open={searchOpen}
+        mode="dev"
+        query={searchQuery}
+        roleFilter={searchRoleFilter}
+        matches={searchMatches}
+        activeMatchIndex={activeMatchIdx}
+        inputRef={searchInputRef}
+        onQueryChange={setSearchQuery}
+        onRoleFilterChange={setSearchRoleFilter}
+        onStep={(delta) => selectSearchMatch(activeMatchIdx + delta)}
+        onSelectMatch={selectSearchMatch}
+        onClose={() => setSearchOpen(false)}
+      />
 
-        {threadData?.error && (
-          <div className="error-banner">{threadData.error}</div>
-        )}
+      <div className="pane-stream-wrap">
+        <ChatOutlinePopover
+          open={outlineOpen}
+          turns={turnOutline}
+          activeTurnIndex={activeTurnIndex}
+          showToolCount
+          onSelectTurn={(t: ChatTurnOutlineItem) => {
+            setActiveTurnIndex(t.index);
+            scrollToNavId(t.navId);
+          }}
+          onClose={() => setOutlineOpen(false)}
+        />
+        <ChatJumpRail
+          turnsCount={turnOutline.length}
+          activeTurnIndex={activeTurnIndex}
+          awayFromBottom={awayFromBottom}
+          isRunning={isRunning}
+          outlineOpen={outlineOpen}
+          onScrollTop={scrollToTop}
+          onPrevTurn={() => stepTurn(-1)}
+          onToggleOutline={() => setOutlineOpen((v) => !v)}
+          onNextTurn={() => stepTurn(1)}
+          onScrollBottom={scrollToBottom}
+        />
+        <div
+          ref={paneStreamRef}
+          onScroll={handleStreamScroll}
+          className={`pane-stream ${isDisconnectedEmpty || isConnectedEmpty ? 'pane-stream-centered' : ''}`}
+        >
+          {historyGap && (
+            <div className="gap-banner">
+              <AlertTriangle size={14} />
+              <span>较早的远端流事件已被裁剪，当前仅展示保留窗口内的记录。</span>
+            </div>
+          )}
 
-        {isDisconnectedEmpty ? (
-          <div className="connect-card">
-            {connecting ? (
-              <>
-                <Loader2 size={22} className="spin text-muted" />
-                <h1 className="hero-title">正在连接本地 LubanCode…</h1>
-                <p className="connect-desc">正在探测已运行的服务与内置/本地内核。</p>
-              </>
-            ) : (
-              <>
-                <h1 className="hero-title">未连接到本地 LubanCode</h1>
-                <p className="connect-desc">
-                  {daemonStatus.lastError ||
-                    '启动或选择本地 lubancode 可执行文件后即可开始对话。'}
-                </p>
-                <div className="connect-actions">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={props.onReconnect}
-                  >
-                    <RefreshCw size={13} />
-                    <span>重新连接</span>
-                  </button>
-                  {isTauri && props.onPickBinary && (
+          {threadData?.error && (
+            <div className="error-banner">{threadData.error}</div>
+          )}
+
+          {isDisconnectedEmpty ? (
+            <div className="connect-card">
+              {connecting ? (
+                <>
+                  <Loader2 size={22} className="spin text-muted" />
+                  <h1 className="hero-title">正在连接本地 LubanCode…</h1>
+                  <p className="connect-desc">正在探测已运行的服务与内置/本地内核。</p>
+                </>
+              ) : (
+                <>
+                  <h1 className="hero-title">未连接到本地 LubanCode</h1>
+                  <p className="connect-desc">
+                    {daemonStatus.lastError ||
+                      '启动或选择本地 lubancode 可执行文件后即可开始对话。'}
+                  </p>
+                  <div className="connect-actions">
                     <button
                       type="button"
-                      className="btn btn-sm btn-secondary"
-                      onClick={props.onPickBinary}
+                      className="btn btn-sm btn-primary"
+                      onClick={props.onReconnect}
                     >
-                      <FolderOpen size={13} />
-                      <span>选择 lubancode 程序</span>
+                      <RefreshCw size={13} />
+                      <span>重新连接</span>
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={props.onOpenConnectionModal}
-                  >
-                    <Settings2 size={13} />
-                    <span>连接设置</span>
-                  </button>
-                </div>
-                <div className="install-hint">
-                  <span className="install-hint-label">未安装 CLI？复制以下命令安装：</span>
-                  <div className="install-cmd-row">
-                    <code className="install-cmd mono">{installCmd}</code>
-                    <button
-                      type="button"
-                      className="icon-btn-xs"
-                      onClick={copyInstallCmd}
-                      title="复制安装命令"
-                      aria-label="复制安装命令"
-                    >
-                      {copiedCmd ? <Check size={13} className="text-emerald" /> : <Copy size={13} />}
-                    </button>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        ) : isConnectedEmpty ? (
-          <div className="hero-container">
-            <h1 className="hero-title">有什么我可以帮你的？</h1>
-            {renderComposer(true)}
-            {(workspaces.length === 0 || needsModelSetup) && (
-              <div className="hero-hints">
-                {needsModelSetup && (
-                  <button
-                    type="button"
-                    className="hero-chip hero-chip-warn"
-                    onClick={props.onOpenSettings}
-                  >
-                    <KeyRound size={14} />
-                    <span>尚未配置模型 · 去配置 API Key</span>
-                  </button>
-                )}
-                {workspaces.length === 0 && (
-                  <button
-                    type="button"
-                    className="hero-chip"
-                    onClick={props.onAddProject}
-                  >
-                    <FolderPlus size={14} />
-                    <span>添加项目目录</span>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="stream-list">
-            {displaySegments.map((segment) => {
-              if (segment.kind === 'tool_group') {
-                return (
-                  <ToolGroupCard
-                    key={segment.id}
-                    items={segment.items}
-                    toolCount={segment.toolCount}
-                    thinkingCount={segment.thinkingCount}
-                    onLoadFullResult={isRemote ? props.onLoadFullResult : undefined}
-                  />
-                );
-              }
-
-              const item = segment.item;
-              if (item.kind === 'user') {
-                const hasImages = Boolean(item.images && item.images.length > 0);
-                const { cleanText, fileBadges } = parseUserMessageDisplay(
-                  item.text,
-                  item.files,
-                );
-                const hasFiles = fileBadges.length > 0;
-                return (
-                  <div key={item.id} className="msg-row msg-user">
-                    {hasImages || hasFiles ? (
-                      <div className="msg-user-col">
-                        {hasFiles && (
-                          <div className="msg-user-files">
-                            {fileBadges.map((fb) => (
-                              <span
-                                key={`${fb.source}:${fb.path}`}
-                                className="composer-file-chip mono"
-                                title={fb.path}
-                              >
-                                <FileCode2 size={12} className="text-accent shrink-0" />
-                                <span className="composer-file-chip-name">
-                                  {fb.path.split('/').pop() || fb.path}
-                                </span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                        {hasImages && (
-                          <div className="msg-user-images">
-                            {item.images!.map((img) => (
-                              <button
-                                key={img.id}
-                                type="button"
-                                className="msg-user-img-btn"
-                                onClick={() => setLightboxImage(img)}
-                                title="点击放大查看"
-                              >
-                                <img
-                                  src={img.previewUrl}
-                                  alt={img.filename || '附带图片'}
-                                  className="msg-user-img"
-                                />
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        {cleanText && (
-                          <div className="msg-bubble msg-bubble-user">
-                            <MarkdownView content={cleanText} />
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="msg-bubble msg-bubble-user">
-                        <MarkdownView content={cleanText || item.text} />
-                      </div>
+                    {isTauri && props.onPickBinary && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-secondary"
+                        onClick={props.onPickBinary}
+                      >
+                        <FolderOpen size={13} />
+                        <span>选择 lubancode 程序</span>
+                      </button>
                     )}
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={props.onOpenConnectionModal}
+                    >
+                      <Settings2 size={13} />
+                      <span>连接设置</span>
+                    </button>
                   </div>
-                );
-              }
-              if (item.kind === 'assistant') {
-                return (
-                  <div key={item.id} className="msg-row msg-assistant">
-                    <div className="msg-bubble msg-bubble-assistant">
-                      <MarkdownView content={item.text} />
+                  <div className="install-hint">
+                    <span className="install-hint-label">未安装 CLI？复制以下命令安装：</span>
+                    <div className="install-cmd-row">
+                      <code className="install-cmd mono">{installCmd}</code>
+                      <button
+                        type="button"
+                        className="icon-btn-xs"
+                        onClick={copyInstallCmd}
+                        title="复制安装命令"
+                        aria-label="复制安装命令"
+                      >
+                        {copiedCmd ? <Check size={13} className="text-emerald" /> : <Copy size={13} />}
+                      </button>
                     </div>
                   </div>
-                );
-              }
-              if (item.kind === 'thinking') {
-                return <ThinkingBlock key={item.id} text={item.text} />;
-              }
-              if (item.kind === 'diff' && item.diff && !item.resultText && !item.input) {
-                return <DiffView key={item.id} diff={item.diff} defaultExpanded={false} />;
-              }
-              if (item.kind === 'notice') {
+                </>
+              )}
+            </div>
+          ) : isConnectedEmpty ? (
+            <div className="hero-container">
+              <h1 className="hero-title">有什么我可以帮你的？</h1>
+              {renderComposer(true)}
+              {(workspaces.length === 0 || needsModelSetup) && (
+                <div className="hero-hints">
+                  {needsModelSetup && (
+                    <button
+                      type="button"
+                      className="hero-chip hero-chip-warn"
+                      onClick={props.onOpenSettings}
+                    >
+                      <KeyRound size={14} />
+                      <span>尚未配置模型 · 去配置 API Key</span>
+                    </button>
+                  )}
+                  {workspaces.length === 0 && (
+                    <button
+                      type="button"
+                      className="hero-chip"
+                      onClick={props.onAddProject}
+                    >
+                      <FolderPlus size={14} />
+                      <span>添加项目目录</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="stream-list">
+              {displaySegments.map((segment) => {
+                const segHit = searchHitNavIds.has(segment.id) ? 'chat-search-hit' : '';
+                const segHl = highlightedNavId === segment.id ? 'chat-jump-highlight' : '';
+                if (segment.kind === 'tool_group') {
+                  return (
+                    <div
+                      key={segment.id}
+                      data-nav-id={segment.id}
+                      className={`stream-nav-anchor ${segHit} ${segHl}`}
+                    >
+                      <ToolGroupCard
+                        items={segment.items}
+                        toolCount={segment.toolCount}
+                        thinkingCount={segment.thinkingCount}
+                        onLoadFullResult={isRemote ? props.onLoadFullResult : undefined}
+                      />
+                    </div>
+                  );
+                }
+
+                const item = segment.item;
+                if (item.kind === 'user') {
+                  const hasImages = Boolean(item.images && item.images.length > 0);
+                  const { cleanText, fileBadges } = parseUserMessageDisplay(
+                    item.text,
+                    item.files,
+                  );
+                  const hasFiles = fileBadges.length > 0;
+                  const turnIdx = turnIndexByItemId.get(item.id);
+                  return (
+                    <div
+                      key={item.id}
+                      data-nav-id={segment.id}
+                      data-turn-index={turnIdx}
+                      className={`msg-row msg-user ${segHit} ${segHl}`}
+                    >
+                      {hasImages || hasFiles ? (
+                        <div className="msg-user-col">
+                          {hasFiles && (
+                            <div className="msg-user-files">
+                              {fileBadges.map((fb) => (
+                                <span
+                                  key={`${fb.source}:${fb.path}`}
+                                  className="composer-file-chip mono"
+                                  title={fb.path}
+                                >
+                                  <FileCode2 size={12} className="text-accent shrink-0" />
+                                  <span className="composer-file-chip-name">
+                                    {fb.path.split('/').pop() || fb.path}
+                                  </span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {hasImages && (
+                            <div className="msg-user-images">
+                              {item.images!.map((img) => (
+                                <button
+                                  key={img.id}
+                                  type="button"
+                                  className="msg-user-img-btn"
+                                  onClick={() => setLightboxImage(img)}
+                                  title="点击放大查看"
+                                >
+                                  <img
+                                    src={img.previewUrl}
+                                    alt={img.filename || '附带图片'}
+                                    className="msg-user-img"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          {cleanText && (
+                            <div className="msg-bubble msg-bubble-user">
+                              <MarkdownView content={cleanText} />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="msg-bubble msg-bubble-user">
+                          <MarkdownView content={cleanText || item.text} />
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+                if (item.kind === 'assistant') {
+                  return (
+                    <div
+                      key={item.id}
+                      data-nav-id={segment.id}
+                      className={`msg-row msg-assistant ${segHit} ${segHl}`}
+                    >
+                      <div className="msg-bubble msg-bubble-assistant">
+                        <MarkdownView content={item.text} />
+                      </div>
+                    </div>
+                  );
+                }
+                if (item.kind === 'thinking') {
+                  return (
+                    <div
+                      key={item.id}
+                      data-nav-id={segment.id}
+                      className={`stream-nav-anchor ${segHit} ${segHl}`}
+                    >
+                      <ThinkingBlock text={item.text} />
+                    </div>
+                  );
+                }
+                if (item.kind === 'diff' && item.diff && !item.resultText && !item.input) {
+                  return (
+                    <div
+                      key={item.id}
+                      data-nav-id={segment.id}
+                      className={`stream-nav-anchor ${segHit} ${segHl}`}
+                    >
+                      <DiffView diff={item.diff} defaultExpanded={false} />
+                    </div>
+                  );
+                }
+                if (item.kind === 'notice') {
+                  return (
+                    <div
+                      key={item.id}
+                      data-nav-id={segment.id}
+                      className={`notice-pill mono ${segHit} ${segHl}`}
+                    >
+                      {item.text}
+                    </div>
+                  );
+                }
                 return (
-                  <div key={item.id} className="notice-pill mono">
-                    {item.text}
+                  <div
+                    key={item.id}
+                    data-nav-id={segment.id}
+                    className={`stream-nav-anchor ${segHit} ${segHl}`}
+                  >
+                    <ToolCard
+                      item={item}
+                      onLoadFullResult={isRemote ? props.onLoadFullResult : undefined}
+                    />
                   </div>
                 );
-              }
-              return (
-                <ToolCard
-                  key={item.id}
-                  item={item}
-                  onLoadFullResult={isRemote ? props.onLoadFullResult : undefined}
-                />
-              );
-            })}
+              })}
 
-            {panePermissions.map((perm) => (
-              <PermissionCard
-                key={`p-${perm.requestId}`}
-                item={perm}
-                onRespond={props.onRespondPermission}
-              />
-            ))}
-            {paneQuestions.map((ask) => (
-              <AskUserCard
-                key={`q-${ask.requestId}`}
-                item={ask}
-                onRespond={props.onRespondQuestion}
-              />
-            ))}
-            {paneRemoteApprovals.map((ra) => (
-              <RemoteApprovalCard
-                key={`ra-${ra.nodeId}-${ra.requestId}`}
-                item={ra}
-                onRespond={props.onRespondRemoteApproval}
-              />
-            ))}
-            <div ref={streamEndRef} />
-          </div>
-        )}
+              {panePermissions.map((perm) => (
+                <PermissionCard
+                  key={`p-${perm.requestId}`}
+                  item={perm}
+                  onRespond={props.onRespondPermission}
+                />
+              ))}
+              {paneQuestions.map((ask) => (
+                <AskUserCard
+                  key={`q-${ask.requestId}`}
+                  item={ask}
+                  onRespond={props.onRespondQuestion}
+                />
+              ))}
+              {paneRemoteApprovals.map((ra) => (
+                <RemoteApprovalCard
+                  key={`ra-${ra.nodeId}-${ra.requestId}`}
+                  item={ra}
+                  onRespond={props.onRespondRemoteApproval}
+                />
+              ))}
+              <div ref={streamEndRef} />
+            </div>
+          )}
+        </div>
       </div>
 
       {!isDisconnectedEmpty && !isConnectedEmpty && (
