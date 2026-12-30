@@ -10,6 +10,7 @@
 - **Responses 加密思考与贴图预算修复、Studio 0.1.2 内置内核与贴图上传。**为 OpenAI Responses `reasoning.encrypted_content` 建立 2 MiB 有界 `bytes/4` 预算口径，并为四家协议的用户图片块接入像素口径适配层预算与 `PreRequest` 媒体剥离，修复 `context.unestimated_media_or_reasoning` 误拦；Studio 桌面端安装包内置 `lubancode` 内核、随包 `rg`、`web/assistant` 与 `skills` 支持双击直启，新增剪贴板粘贴/拖拽/点击上传图片、自动压缩与点击灯箱预览，并补齐 Android 构建 `tauri` 脚本。
 - **CLI 实时同步、工具折叠、输入框控制项、上下文压力环与子代理支持（#426）。**支持 Studio 与 CLI 会话实时同步及 `CLI` 占用标记、工具调用分组折叠、输入框模型/思考强度/审批模式/文件附件控制、上下文占用压力环，以及 `assistant` 子代理池与 `web_fetch`/`todo_write`/`ask_user`/`agent` 工具接线，并支持共享 `RebuildableBackend` 会话中途切换 provider 即时生效。
 - **专一伴侣模式（Companion Mode）与 Studio 0.1.3（#425）。**新增持久化数字生命伴侣基础能力（人设与三观、四层记忆与每日日记、学习书架导入/切块/SHA-256 去重、生活节律与防打扰主动问候、可选独立轻量后台模型及每日预算），预留 2D/Live2D 形象与情绪标签接口；伴侣工作区以空 `ToolRegistry` 运行并在开发模式隐藏隔离，新增 Tauri 原生文件选择与通知命令以及 Studio 四标签伴侣侧抽屉与深浅色主题。
+- **伴侣认知记忆、2D/Live2D 形象、桌宠悬浮窗、语音与 Studio 0.1.4（#427）。**交付社会学/ALMA/ESConv/五维内驱力认知情感底座、纯文本记忆卡片盒（原始材料 + 当时思考 + `rg` 与 1 跳关联扩散）及中英双语受控词表维护与回滚，支持可选只读 `memory_grep`/`memory_open` 工具；落地内置 2D 动态立绘（呼吸/眨眼/视线跟随/口型/摸头）、自定义 2D 图片与差分目录、Live2D `.model3.json` 预览与表情动作切换、Tauri v2 无边框置顶桌宠悬浮窗（含托盘开关与浏览器降级卡片），以及浏览器 Web Speech 与 OpenAI 兼容 `companion/voice/{speak,transcribe}` TTS/ASR 语音能力。
 
 ## [v0.26.283] - 2026-12-24
 

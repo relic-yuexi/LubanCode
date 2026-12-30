@@ -561,11 +561,34 @@ export interface CompanionBackgroundModel {
 }
 
 export interface CompanionAvatarConfig {
-  kind: 'none' | '2d' | 'live2d' | string;
+  kind: '2d' | 'custom_2d' | 'live2d' | 'none' | string;
   modelPath: string;
-  voiceProvider: string;
+  runtimePath?: string;
+  voiceProvider: 'browser' | 'openai' | 'off' | string;
   voiceId: string;
+  ttsModel?: string;
+  ttsBaseUrl?: string;
+  ttsSpeed?: number;
+  autoSpeak?: boolean;
+  asrProvider?: 'browser' | 'openai' | 'off' | string;
+  asrModel?: string;
+  asrBaseUrl?: string;
+  petEnabled?: boolean;
+  petAlwaysOnTop?: boolean;
+  petOpacity?: number;
 }
+
+export type CompanionLoadedAvatarAsset =
+  | { kind: 'image'; mimeType: string; dataUrl: string }
+  | { kind: 'sprites'; sprites: Record<string, string>; fallbackUrl?: string | null }
+  | {
+      kind: 'live2d';
+      name: string;
+      modelPath: string;
+      expressions: string[];
+      motionGroups: string[];
+      previewUrl?: string | null;
+    };
 
 export interface CompanionBigFiveTraits {
   openness: number;

@@ -331,6 +331,395 @@ pub fn open_secondary_window(
     }
 }
 
+const MAX_AVATAR_IMAGE_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_SPRITE_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SPRITE_FILES: usize = 12;
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() {
+            input[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < input.len() {
+            input[i + 2] as u32
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if i + 1 < input.len() {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if i + 2 < input.len() {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "svg" => Some("image/svg+xml"),
+        _ => None,
+    }
+}
+
+fn encode_image_data_url(path: &Path, max_bytes: u64) -> Result<(String, String), String> {
+    let mime = image_mime_for_path(path)
+        .ok_or_else(|| format!("unsupported avatar image format: {}", path.display()))?;
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to stat avatar image '{}': {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err("avatar path is not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "avatar image exceeds size limit ({} bytes > {} bytes)",
+            meta.len(),
+            max_bytes
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("failed to read avatar image '{}': {err}", path.display()))?;
+    Ok((
+        mime.to_string(),
+        format!("data:{mime};base64,{}", encode_base64(&bytes)),
+    ))
+}
+
+fn is_safe_relative_ref(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains('\0') {
+        return false;
+    }
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Safely loads a local 2D image, mood-sprite directory, or Live2D `.model3.json` descriptor.
+pub fn load_local_avatar_asset(path: &Path) -> Result<Value, String> {
+    if !path.exists() {
+        return Err(format!("avatar asset does not exist: {}", path.display()));
+    }
+    if path.is_dir() {
+        let mut sprites = serde_json::Map::new();
+        let mut fallback: Option<String> = None;
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+            .map_err(|err| format!("failed to read avatar directory: {err}"))?
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.is_file() && image_mime_for_path(p).is_some())
+            .collect();
+        entries.sort();
+        for file_path in entries.into_iter().take(MAX_SPRITE_FILES) {
+            let Ok((_, data_url)) = encode_image_data_url(&file_path, MAX_SPRITE_IMAGE_BYTES)
+            else {
+                continue;
+            };
+            let stem = file_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("default")
+                .to_ascii_lowercase();
+            if fallback.is_none() || stem == "default" || stem == "idle" || stem == "calm" {
+                fallback = Some(data_url.clone());
+            }
+            sprites.insert(stem, Value::String(data_url));
+        }
+        if sprites.is_empty() {
+            return Err("no supported image files found in avatar directory".to_string());
+        }
+        return Ok(serde_json::json!({
+            "kind": "sprites",
+            "sprites": sprites,
+            "fallbackUrl": fallback,
+        }));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if file_name.ends_with(".model3.json") || file_name.ends_with(".json") {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|err| format!("failed to read Live2D model descriptor: {err}"))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|err| format!("invalid Live2D model JSON: {err}"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "Live2D model descriptor has no parent directory".to_string())?;
+        let canonical_parent = std::fs::canonicalize(parent)
+            .map_err(|err| format!("failed to resolve Live2D directory: {err}"))?;
+
+        let file_refs = parsed.get("FileReferences").and_then(|v| v.as_object());
+        let mut expressions: Vec<String> = Vec::new();
+        let mut motion_groups: Vec<String> = Vec::new();
+        let mut preview_url: Option<String> = None;
+
+        if let Some(refs) = file_refs {
+            if let Some(exps) = refs.get("Expressions").and_then(|v| v.as_array()) {
+                for item in exps {
+                    if let Some(name) = item.get("Name").and_then(|v| v.as_str()) {
+                        if !name.trim().is_empty() {
+                            expressions.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(motions) = refs.get("Motions").and_then(|v| v.as_object()) {
+                for group in motions.keys() {
+                    motion_groups.push(group.clone());
+                }
+            }
+            if let Some(textures) = refs.get("Textures").and_then(|v| v.as_array()) {
+                for tex in textures {
+                    let Some(tex_rel) = tex.as_str() else {
+                        continue;
+                    };
+                    if !is_safe_relative_ref(tex_rel) {
+                        continue;
+                    }
+                    let candidate = parent.join(tex_rel);
+                    let Ok(canon_cand) = std::fs::canonicalize(&candidate) else {
+                        continue;
+                    };
+                    if !canon_cand.starts_with(&canonical_parent) {
+                        continue;
+                    }
+                    if let Ok((_, url)) = encode_image_data_url(&canon_cand, MAX_AVATAR_IMAGE_BYTES)
+                    {
+                        preview_url = Some(url);
+                        break;
+                    }
+                }
+            }
+        }
+        let model_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("live2d")
+            .trim_end_matches(".model3.json")
+            .trim_end_matches(".json")
+            .to_string();
+        return Ok(serde_json::json!({
+            "kind": "live2d",
+            "name": model_name,
+            "modelPath": path.to_string_lossy(),
+            "expressions": expressions,
+            "motionGroups": motion_groups,
+            "previewUrl": preview_url,
+        }));
+    }
+
+    let (mime_type, data_url) = encode_image_data_url(path, MAX_AVATAR_IMAGE_BYTES)?;
+    Ok(serde_json::json!({
+        "kind": "image",
+        "mimeType": mime_type,
+        "dataUrl": data_url,
+    }))
+}
+
+#[tauri::command]
+pub fn open_companion_pet_window(
+    app: AppHandle,
+    always_on_top: Option<bool>,
+) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let on_top = always_on_top.unwrap_or(true);
+        if let Some(win) = app.get_webview_window("companion-pet") {
+            let _ = win.set_always_on_top(on_top);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(true);
+        }
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "companion-pet",
+            tauri::WebviewUrl::App("index.html?mode=pet".into()),
+        )
+        .title("林汐 · 桌宠")
+        .inner_size(296.0, 392.0)
+        .min_inner_size(168.0, 188.0)
+        .max_inner_size(460.0, 620.0)
+        .decorations(false)
+        .always_on_top(on_top)
+        .skip_taskbar(true)
+        .shadow(true)
+        .resizable(true)
+        .build()
+        .map_err(|err| format!("failed to open companion pet window: {err}"))?;
+        Ok(true)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, always_on_top);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn close_companion_pet_window(app: AppHandle) -> Result<bool, String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        if let Some(win) = app.get_webview_window("companion-pet") {
+            let _ = win.close();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn set_companion_pet_options(
+    app: AppHandle,
+    always_on_top: Option<bool>,
+    compact: Option<bool>,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let Some(win) = app.get_webview_window("companion-pet") else {
+            return Ok(());
+        };
+        if let Some(pin) = always_on_top {
+            win.set_always_on_top(pin)
+                .map_err(|err| format!("failed to set always_on_top: {err}"))?;
+        }
+        if let Some(is_compact) = compact {
+            let size = if is_compact {
+                tauri::LogicalSize::new(176.0, 204.0)
+            } else {
+                tauri::LogicalSize::new(296.0, 392.0)
+            };
+            win.set_size(size)
+                .map_err(|err| format!("failed to resize pet window: {err}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, always_on_top, compact);
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn focus_main_companion_window(app: AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::{Emitter, Manager};
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        } else {
+            let _ = open_secondary_window(app.clone(), None, None, None);
+        }
+        let _ = app.emit("luban://companion-focus", serde_json::json!({ "mode": "companion" }));
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn pick_avatar_asset(app: AppHandle, kind: String) -> Result<Option<String>, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if kind == "custom_2d_dir" {
+            app.dialog()
+                .file()
+                .set_title("选择伴侣表情差分图片目录")
+                .pick_folder(move |folder| {
+                    let selected = folder
+                        .and_then(|fp| fp.into_path().ok())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let _ = tx.send(selected);
+                });
+        } else if kind == "live2d" {
+            app.dialog()
+                .file()
+                .set_title("选择 Live2D 模型 (.model3.json)")
+                .add_filter("Live2D 模型", &["json"])
+                .pick_file(move |file| {
+                    let selected = file
+                        .and_then(|fp| fp.into_path().ok())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let _ = tx.send(selected);
+                });
+        } else {
+            app.dialog()
+                .file()
+                .set_title("选择伴侣 2D 立绘图片")
+                .add_filter("图片", &["png", "jpg", "jpeg", "webp", "gif", "svg"])
+                .pick_file(move |file| {
+                    let selected = file
+                        .and_then(|fp| fp.into_path().ok())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let _ = tx.send(selected);
+                });
+        }
+        rx.await
+            .map_err(|_| "avatar picker dialog closed unexpectedly".to_string())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = (app, kind);
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn read_local_avatar_asset(path: String) -> Result<Value, String> {
+    if path.trim().is_empty() || path.contains('\0') {
+        return Err("avatar path must not be empty".to_string());
+    }
+    load_local_avatar_asset(Path::new(path.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +755,54 @@ mod tests {
     fn encodes_query_components() {
         assert_eq!(encode_query_component("a/b c?d=1&e=2"), "a%2Fb%20c%3Fd%3D1%26e%3D2");
         assert_eq!(encode_query_component("proj-1_ok.test~2"), "proj-1_ok.test~2");
+    }
+
+    #[test]
+    fn encodes_base64_and_validates_avatar_assets() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+
+        assert!(is_safe_relative_ref("textures/main.png"));
+        assert!(!is_safe_relative_ref("../secret.png"));
+        assert!(!is_safe_relative_ref("/etc/passwd"));
+        assert_eq!(image_mime_for_path(Path::new("a.PNG")), Some("image/png"));
+        assert_eq!(image_mime_for_path(Path::new("a.exe")), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "lubancode_avatar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tex")).unwrap();
+        let png_stub = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(dir.join("tex").join("00.png"), png_stub).unwrap();
+        std::fs::write(dir.join("happy.png"), png_stub).unwrap();
+        let model_path = dir.join("linxi.model3.json");
+        std::fs::write(
+            &model_path,
+            r#"{
+              "FileReferences": {
+                "Textures": ["../escape.png", "tex/00.png"],
+                "Expressions": [{"Name": "smile"}],
+                "Motions": {"Idle": []}
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let dir_val = load_local_avatar_asset(&dir).unwrap();
+        assert_eq!(dir_val["kind"], "sprites");
+        assert!(dir_val["sprites"]["happy"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        let l2d_val = load_local_avatar_asset(&model_path).unwrap();
+        assert_eq!(l2d_val["kind"], "live2d");
+        assert_eq!(l2d_val["expressions"][0], "smile");
+        assert_eq!(l2d_val["motionGroups"][0], "Idle");
+        assert!(l2d_val["previewUrl"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

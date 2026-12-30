@@ -59,12 +59,23 @@ struct BackgroundModelConfig {
     static BackgroundModelConfig FromJson(const nlohmann::json& j);
 };
 
-// Phase 3 扩展预留:2D/Live2D 与 TTS/ASR 语音字段。
+// Phase 3:2D/Live2D 形象、桌宠悬浮窗与 TTS/ASR 语音配置(完全向后兼容旧 persona.json)。
 struct AvatarPlaceholderConfig {
-    std::string kind = "none";  // "none" | "2d" | "live2d"
+    std::string kind = "2d";  // "2d" | "custom_2d" | "live2d" | "none"
     std::string model_path;
-    std::string voice_provider;
+    std::string runtime_path;
+    std::string voice_provider = "browser";  // "browser" | "openai" | "off"
     std::string voice_id;
+    std::string tts_model = "tts-1";
+    std::string tts_base_url;
+    double tts_speed = 1.0;
+    bool auto_speak = false;
+    std::string asr_provider = "browser";  // "browser" | "openai" | "off"
+    std::string asr_model = "whisper-1";
+    std::string asr_base_url;
+    bool pet_enabled = false;
+    bool pet_always_on_top = true;
+    double pet_opacity = 0.96;
 
     nlohmann::json ToJson() const;
     static AvatarPlaceholderConfig FromJson(const nlohmann::json& j);

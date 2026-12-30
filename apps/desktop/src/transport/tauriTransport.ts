@@ -1,6 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import type { DaemonStatus, ExternalTarget, TransportEventPayload } from '../types';
+import type {
+  CompanionLoadedAvatarAsset,
+  DaemonStatus,
+  ExternalTarget,
+  TransportEventPayload,
+} from '../types';
 import type { RemoteConnectOptions, StudioTransport, TransportEventListener } from './types';
 
 export function isTauriRuntime(): boolean {
@@ -149,5 +154,35 @@ export class TauriIpcTransport implements StudioTransport {
       threadId: opts.threadId || undefined,
       title: opts.title || undefined,
     });
+  }
+
+  async openCompanionPetWindow(alwaysOnTop = true): Promise<boolean> {
+    return invoke<boolean>('open_companion_pet_window', { alwaysOnTop });
+  }
+
+  async closeCompanionPetWindow(): Promise<boolean> {
+    return invoke<boolean>('close_companion_pet_window');
+  }
+
+  async setCompanionPetOptions(opts: {
+    alwaysOnTop?: boolean;
+    compact?: boolean;
+  }): Promise<void> {
+    await invoke('set_companion_pet_options', {
+      alwaysOnTop: opts.alwaysOnTop,
+      compact: opts.compact,
+    });
+  }
+
+  async focusMainCompanionWindow(): Promise<void> {
+    await invoke('focus_main_companion_window');
+  }
+
+  async pickAvatarAsset(kind: 'image' | 'custom_2d_dir' | 'live2d'): Promise<string | null> {
+    return invoke<string | null>('pick_avatar_asset', { kind });
+  }
+
+  async readLocalAvatarAsset(path: string): Promise<CompanionLoadedAvatarAsset> {
+    return invoke<CompanionLoadedAvatarAsset>('read_local_avatar_asset', { path });
   }
 }

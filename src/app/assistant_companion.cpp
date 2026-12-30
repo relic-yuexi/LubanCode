@@ -7,11 +7,13 @@
 #include <utility>
 
 #include "agent/agent.hpp"
+#include "agent/model_image_store.hpp"
 #include "agent/sample_model.hpp"
 #include "app/backend_stack.hpp"
 #include "app_server/dispatcher.hpp"
 #include "app_server/protocol.hpp"
 #include "companion/companion_tools.hpp"
+#include "platform/base64.hpp"
 #include "platform/paths.hpp"
 #include "platform/text_encoding.hpp"
 
@@ -29,6 +31,8 @@ namespace lubancode::app {
 namespace {
 
 constexpr std::size_t kMaxUrlFetchBytes = 1024 * 1024;  // 1 MiB
+constexpr std::size_t kMaxTtsAudioBytes = 4 * 1024 * 1024;  // 4 MiB
+constexpr std::size_t kMaxAsrAudioBytes = 10 * 1024 * 1024;  // 10 MiB
 constexpr int kBackgroundTimeoutSecs = 45;
 
 std::int64_t SystemNowMs() {
@@ -47,6 +51,145 @@ std::string TrimCopy(std::string_view sv) {
 
 bool HasHttpScheme(std::string_view url) {
     return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
+}
+
+bool EndsWithSv(std::string_view s, std::string_view suffix) {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+std::string ResolveAudioEndpoint(std::string_view base_url, std::string_view override_url,
+                                 std::string_view suffix) {
+    std::string chosen = TrimCopy(override_url);
+    if (!chosen.empty()) {
+        while (!chosen.empty() && chosen.back() == '/') chosen.pop_back();
+        if (EndsWithSv(chosen, "/audio/speech") || EndsWithSv(chosen, "/speech") ||
+            EndsWithSv(chosen, "/audio/transcriptions") || EndsWithSv(chosen, "/transcriptions")) {
+            return chosen;
+        }
+        return chosen + std::string(suffix);
+    }
+    std::string base = TrimCopy(base_url);
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (base.empty()) return "";
+    if (EndsWithSv(base, "/chat/completions")) {
+        base.resize(base.size() - std::string_view("/chat/completions").size());
+    } else if (EndsWithSv(base, "/responses")) {
+        base.resize(base.size() - std::string_view("/responses").size());
+    } else if (EndsWithSv(base, "/messages")) {
+        base.resize(base.size() - std::string_view("/messages").size());
+    }
+    while (!base.empty() && base.back() == '/') base.pop_back();
+    if (EndsWithSv(base, "/v1")) {
+        return base + std::string(suffix);
+    }
+    return base + "/v1" + std::string(suffix);
+}
+
+std::string AudioExtForMime(std::string_view mime) {
+    if (mime.find("wav") != std::string_view::npos) return "wav";
+    if (mime.find("ogg") != std::string_view::npos || mime.find("opus") != std::string_view::npos) {
+        return "ogg";
+    }
+    if (mime.find("mp4") != std::string_view::npos || mime.find("m4a") != std::string_view::npos) {
+        return "m4a";
+    }
+    if (mime.find("mpeg") != std::string_view::npos || mime.find("mp3") != std::string_view::npos) {
+        return "mp3";
+    }
+    return "webm";
+}
+
+std::expected<std::pair<std::string, std::string>, std::string> DefaultTtsSpeak(
+    const std::string& url, const std::string& api_key, const nlohmann::json& body_json) {
+    if (!HasHttpScheme(url)) {
+        return std::unexpected("TTS endpoint must start with http:// or https://");
+    }
+    cpr::Header headers{{"Content-Type", "application/json"},
+                        {"User-Agent", "LubanCode-Companion/1.0"}};
+    if (!api_key.empty()) {
+        headers["Authorization"] = "Bearer " + api_key;
+    }
+    std::string audio;
+    bool overflow = false;
+    auto write_cb =
+        cpr::WriteCallback([&audio, &overflow](std::string_view chunk, std::intptr_t) -> bool {
+            if (audio.size() + chunk.size() > kMaxTtsAudioBytes) {
+                overflow = true;
+                return false;
+            }
+            audio.append(chunk.data(), chunk.size());
+            return true;
+        });
+    const cpr::Response resp =
+        cpr::Post(cpr::Url{url}, headers, cpr::Body{body_json.dump()}, cpr::Timeout{30000},
+                  cpr::ConnectTimeout{8000}, std::move(write_cb));
+    if (overflow) {
+        return std::unexpected("TTS audio response exceeded 4 MiB limit");
+    }
+    if (resp.error) {
+        return std::unexpected("TTS request failed: " + resp.error.message);
+    }
+    if (resp.status_code < 200 || resp.status_code >= 300) {
+        return std::unexpected("TTS endpoint returned HTTP " + std::to_string(resp.status_code));
+    }
+    if (audio.empty()) {
+        return std::unexpected("TTS endpoint returned empty audio");
+    }
+    std::string mime = "audio/mpeg";
+    auto ct = resp.header.find("content-type");
+    if (ct != resp.header.end() && !ct->second.empty()) {
+        mime = TrimCopy(ct->second);
+        const auto semi = mime.find(';');
+        if (semi != std::string::npos) mime = TrimCopy(mime.substr(0, semi));
+    }
+    return std::make_pair(std::move(mime), std::move(audio));
+}
+
+std::expected<std::string, std::string> DefaultAsrTranscribe(
+    const std::string& url, const std::string& api_key, const std::string& audio_bytes,
+    const std::string& mime_type, const std::string& model, const std::string& language) {
+    if (!HasHttpScheme(url)) {
+        return std::unexpected("ASR endpoint must start with http:// or https://");
+    }
+    const std::string boundary = "----LubanCompanionBoundary7MA4YWxkTrZu0gW";
+    const std::string ext = AudioExtForMime(mime_type);
+    const std::string safe_mime = mime_type.empty() ? "audio/webm" : mime_type;
+
+    std::string body;
+    body.reserve(audio_bytes.size() + 512);
+    body += "--" + boundary + "\r\n";
+    body += "Content-Disposition: form-data; name=\"file\"; filename=\"speech." + ext + "\"\r\n";
+    body += "Content-Type: " + safe_mime + "\r\n\r\n";
+    body.append(audio_bytes.data(), audio_bytes.size());
+    body += "\r\n--" + boundary + "\r\n";
+    body += "Content-Disposition: form-data; name=\"model\"\r\n\r\n";
+    body += model + "\r\n";
+    if (!language.empty()) {
+        body += "--" + boundary + "\r\n";
+        body += "Content-Disposition: form-data; name=\"language\"\r\n\r\n";
+        body += language + "\r\n";
+    }
+    body += "--" + boundary + "--\r\n";
+
+    cpr::Header headers{{"Content-Type", "multipart/form-data; boundary=" + boundary},
+                        {"User-Agent", "LubanCode-Companion/1.0"}};
+    if (!api_key.empty()) {
+        headers["Authorization"] = "Bearer " + api_key;
+    }
+    const cpr::Response resp = cpr::Post(cpr::Url{url}, headers, cpr::Body{std::move(body)},
+                                         cpr::Timeout{30000}, cpr::ConnectTimeout{8000});
+    if (resp.error) {
+        return std::unexpected("ASR request failed: " + resp.error.message);
+    }
+    if (resp.status_code < 200 || resp.status_code >= 300) {
+        return std::unexpected("ASR endpoint returned HTTP " + std::to_string(resp.status_code));
+    }
+    const auto parsed = nlohmann::json::parse(resp.text, nullptr, false);
+    if (!parsed.is_discarded() && parsed.is_object() && parsed.contains("text") &&
+        parsed["text"].is_string()) {
+        return TrimCopy(parsed["text"].get<std::string>());
+    }
+    return TrimCopy(resp.text);
 }
 
 std::expected<std::string, std::string> DefaultFetchUrl(const std::string& url) {
@@ -242,6 +385,8 @@ const std::vector<const char*> kCompanionMethodNames = {
     "companion/lexicon/rollback",
     "companion/relationship/get",
     "companion/relationship/update",
+    "companion/voice/speak",
+    "companion/voice/transcribe",
 };
 
 }  // namespace
@@ -259,6 +404,12 @@ AssistantCompanionFace::AssistantCompanionFace(Options options)
     }
     if (!options_.url_fetcher) {
         options_.url_fetcher = DefaultFetchUrl;
+    }
+    if (!options_.tts_speak) {
+        options_.tts_speak = DefaultTtsSpeak;
+    }
+    if (!options_.asr_transcribe) {
+        options_.asr_transcribe = DefaultAsrTranscribe;
     }
     companion_workspace_key_ = platform::PathComparisonKey(store_.workspace_dir());
     (void)store_.EnsureSeeded(NowMs());
@@ -1959,6 +2110,117 @@ nlohmann::json AssistantCompanionFace::HandleRelationshipUpdate(const nlohmann::
     return nlohmann::json{{"relationship", rel->ToJson()}};
 }
 
+nlohmann::json AssistantCompanionFace::HandleVoiceSpeak(const nlohmann::json& params, int& err_code,
+                                                      std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/voice/speak", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::string text = TrimCopy(ReadStringField(params, "text"));
+    if (text.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "companion/voice/speak: text must not be empty";
+        return nlohmann::json();
+    }
+    const std::string bounded_text = companion::TruncateUtf8(text, 4000);
+    const std::int64_t now = NowMs();
+    auto persona_opt = store_.LoadPersona(now);
+    if (!persona_opt.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = persona_opt.error();
+        return nlohmann::json();
+    }
+    const auto& av = persona_opt->avatar;
+
+    config::Config cfg;
+    if (options_.config_provider) {
+        cfg = ResolveBackgroundConfig(options_.config_provider().config,
+                                      persona_opt->background_model);
+    }
+    const std::string url = ResolveAudioEndpoint(cfg.base_url, av.tts_base_url, "/audio/speech");
+    if (url.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "TTS endpoint unavailable: configure a provider or avatar.ttsBaseUrl";
+        return nlohmann::json();
+    }
+
+    const std::string model = TrimCopy(ReadStringField(params, "model", av.tts_model));
+    const std::string voice_id = TrimCopy(ReadStringField(params, "voiceId", av.voice_id));
+    const double speed = std::clamp(ReadDoubleField(params, "speed", av.tts_speed), 0.5, 2.0);
+    std::string fmt = TrimCopy(ReadStringField(params, "responseFormat", "mp3"));
+    if (fmt != "mp3" && fmt != "wav" && fmt != "opus") fmt = "mp3";
+
+    nlohmann::json body{
+        {"model", model.empty() ? "tts-1" : model},
+        {"input", bounded_text},
+        {"voice", voice_id.empty() ? "alloy" : voice_id},
+        {"speed", speed},
+        {"response_format", fmt},
+    };
+    auto res = options_.tts_speak(url, cfg.api_key, body);
+    if (!res.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = res.error();
+        return nlohmann::json();
+    }
+    return nlohmann::json{
+        {"mimeType", res->first.empty() ? "audio/mpeg" : res->first},
+        {"audioBase64", platform::Base64Encode(res->second)},
+        {"bytes", res->second.size()},
+    };
+}
+
+nlohmann::json AssistantCompanionFace::HandleVoiceTranscribe(const nlohmann::json& params,
+                                                           int& err_code, std::string& err_msg) {
+    if (!RequireObjectParams(params, "companion/voice/transcribe", err_code, err_msg)) {
+        return nlohmann::json();
+    }
+    const std::string b64 = ReadStringField(params, "audioBase64");
+    if (b64.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "companion/voice/transcribe: audioBase64 must not be empty";
+        return nlohmann::json();
+    }
+    auto decoded = agent::DecodeBase64Strict(b64, kMaxAsrAudioBytes);
+    if (!decoded.has_value()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "invalid audioBase64: " + decoded.error();
+        return nlohmann::json();
+    }
+    const std::int64_t now = NowMs();
+    auto persona_opt = store_.LoadPersona(now);
+    if (!persona_opt.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = persona_opt.error();
+        return nlohmann::json();
+    }
+    const auto& av = persona_opt->avatar;
+
+    config::Config cfg;
+    if (options_.config_provider) {
+        cfg = ResolveBackgroundConfig(options_.config_provider().config,
+                                      persona_opt->background_model);
+    }
+    const std::string url =
+        ResolveAudioEndpoint(cfg.base_url, av.asr_base_url, "/audio/transcriptions");
+    if (url.empty()) {
+        err_code = app_server::kErrInvalidParams;
+        err_msg = "ASR endpoint unavailable: configure a provider or avatar.asrBaseUrl";
+        return nlohmann::json();
+    }
+
+    const std::string mime_type = TrimCopy(ReadStringField(params, "mimeType", "audio/webm"));
+    const std::string model = TrimCopy(ReadStringField(params, "model", av.asr_model));
+    const std::string language = TrimCopy(ReadStringField(params, "language", "zh"));
+    auto res = options_.asr_transcribe(url, cfg.api_key, *decoded, mime_type,
+                                       model.empty() ? "whisper-1" : model, language);
+    if (!res.has_value()) {
+        err_code = app_server::kErrInternalError;
+        err_msg = res.error();
+        return nlohmann::json();
+    }
+    return nlohmann::json{{"text", *res}};
+}
+
 void RegisterAssistantCompanionMethods(app_server::Dispatcher& dispatcher,
                                        const std::shared_ptr<AssistantCompanionFace>& face) {
     if (face == nullptr) return;
@@ -2009,6 +2271,8 @@ void RegisterAssistantCompanionMethods(app_server::Dispatcher& dispatcher,
     dispatcher.RegisterMethod("companion/lexicon/rollback", bind_method(&AssistantCompanionFace::HandleLexiconRollback));
     dispatcher.RegisterMethod("companion/relationship/get", bind_method(&AssistantCompanionFace::HandleRelationshipGet));
     dispatcher.RegisterMethod("companion/relationship/update", bind_method(&AssistantCompanionFace::HandleRelationshipUpdate));
+    dispatcher.RegisterMethod("companion/voice/speak", bind_method(&AssistantCompanionFace::HandleVoiceSpeak));
+    dispatcher.RegisterMethod("companion/voice/transcribe", bind_method(&AssistantCompanionFace::HandleVoiceTranscribe));
 }
 
 }  // namespace lubancode::app

@@ -47,6 +47,11 @@ public:
     using ConfigProviderFn = std::function<config::ConfigResult()>;
     using BackendFactoryFn = std::function<std::unique_ptr<api::Backend>(const config::Config&)>;
     using UrlFetcherFn = std::function<std::expected<std::string, std::string>(const std::string& url)>;
+    using TtsSpeakFn = std::function<std::expected<std::pair<std::string, std::string>, std::string>(
+        const std::string& url, const std::string& api_key, const nlohmann::json& body)>;
+    using AsrTranscribeFn = std::function<std::expected<std::string, std::string>(
+        const std::string& url, const std::string& api_key, const std::string& audio_bytes,
+        const std::string& mime_type, const std::string& model, const std::string& language)>;
 
     struct Options {
         std::filesystem::path state_root;
@@ -55,6 +60,8 @@ public:
         ConfigProviderFn config_provider;
         BackendFactoryFn backend_factory;
         UrlFetcherFn url_fetcher;
+        TtsSpeakFn tts_speak;
+        AsrTranscribeFn asr_transcribe;
         EventSink event_sink;
         ClockMsFn now_ms;
         bool start_background_worker = true;
@@ -166,6 +173,12 @@ public:
                                          std::string& err_msg);
     nlohmann::json HandleRelationshipUpdate(const nlohmann::json& params, int& err_code,
                                             std::string& err_msg);
+
+    // Phase 3:OpenAI 兼容 TTS / ASR 代理(默认零网络依赖浏览器 Web Speech API)。
+    nlohmann::json HandleVoiceSpeak(const nlohmann::json& params, int& err_code,
+                                    std::string& err_msg);
+    nlohmann::json HandleVoiceTranscribe(const nlohmann::json& params, int& err_code,
+                                         std::string& err_msg);
 
 private:
     struct DistillJob {

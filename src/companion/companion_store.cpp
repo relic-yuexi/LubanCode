@@ -729,18 +729,48 @@ BackgroundModelConfig BackgroundModelConfig::FromJson(const nlohmann::json& j) {
 nlohmann::json AvatarPlaceholderConfig::ToJson() const {
     return nlohmann::json{{"kind", kind},
                           {"modelPath", model_path},
+                          {"runtimePath", runtime_path},
                           {"voiceProvider", voice_provider},
-                          {"voiceId", voice_id}};
+                          {"voiceId", voice_id},
+                          {"ttsModel", tts_model},
+                          {"ttsBaseUrl", tts_base_url},
+                          {"ttsSpeed", tts_speed},
+                          {"autoSpeak", auto_speak},
+                          {"asrProvider", asr_provider},
+                          {"asrModel", asr_model},
+                          {"asrBaseUrl", asr_base_url},
+                          {"petEnabled", pet_enabled},
+                          {"petAlwaysOnTop", pet_always_on_top},
+                          {"petOpacity", pet_opacity}};
 }
 
 AvatarPlaceholderConfig AvatarPlaceholderConfig::FromJson(const nlohmann::json& j) {
     AvatarPlaceholderConfig cfg;
     if (!j.is_object()) return cfg;
-    const std::string k = ReadJsonString(j, "kind", "none");
-    cfg.kind = (k == "2d" || k == "live2d") ? k : "none";
+    const std::string k = ReadJsonString(j, "kind", "2d");
+    cfg.kind = (k == "2d" || k == "custom_2d" || k == "live2d" || k == "none") ? k : "2d";
     cfg.model_path = ReadJsonString(j, "modelPath");
-    cfg.voice_provider = ReadJsonString(j, "voiceProvider");
+    cfg.runtime_path = ReadJsonString(j, "runtimePath");
+    const std::string vp = ReadJsonString(j, "voiceProvider", "browser");
+    cfg.voice_provider = (vp == "browser" || vp == "openai" || vp == "off") ? vp : "browser";
     cfg.voice_id = ReadJsonString(j, "voiceId");
+    cfg.tts_model = ReadJsonString(j, "ttsModel", "tts-1");
+    if (cfg.tts_model.empty()) cfg.tts_model = "tts-1";
+    cfg.tts_base_url = Trim(ReadJsonString(j, "ttsBaseUrl"));
+    if (j.contains("ttsSpeed") && j["ttsSpeed"].is_number()) {
+        cfg.tts_speed = std::clamp(j["ttsSpeed"].get<double>(), 0.5, 2.0);
+    }
+    cfg.auto_speak = ReadJsonBool(j, "autoSpeak", false);
+    const std::string ap = ReadJsonString(j, "asrProvider", "browser");
+    cfg.asr_provider = (ap == "browser" || ap == "openai" || ap == "off") ? ap : "browser";
+    cfg.asr_model = ReadJsonString(j, "asrModel", "whisper-1");
+    if (cfg.asr_model.empty()) cfg.asr_model = "whisper-1";
+    cfg.asr_base_url = Trim(ReadJsonString(j, "asrBaseUrl"));
+    cfg.pet_enabled = ReadJsonBool(j, "petEnabled", false);
+    cfg.pet_always_on_top = ReadJsonBool(j, "petAlwaysOnTop", true);
+    if (j.contains("petOpacity") && j["petOpacity"].is_number()) {
+        cfg.pet_opacity = std::clamp(j["petOpacity"].get<double>(), 0.4, 1.0);
+    }
     return cfg;
 }
 

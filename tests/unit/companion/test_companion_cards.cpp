@@ -30,22 +30,18 @@ struct TempDir {
 
 class FakeRipgrepRunner final : public lubancode::tools::IRipgrepRunner {
 public:
-    bool available = true;
     lubancode::tools::SearchRequest last_request;
     lubancode::tools::SearchPolicy last_policy;
-    std::vector<lubancode::tools::RipgrepMatch> matches;
+    std::vector<lubancode::tools::SearchHit> hits;
 
-    bool IsAvailable() const override { return available; }
-
-    lubancode::tools::RipgrepRunResult Run(
-        const lubancode::tools::SearchRequest& req,
-        const lubancode::tools::SearchPolicy& policy) override {
+    std::expected<lubancode::tools::RipgrepRunResult, lubancode::tools::SearchBackendErrorInfo>
+    Run(const lubancode::tools::SearchRequest& req,
+        const lubancode::tools::SearchPolicy& policy,
+        const lubancode::tools::ToolExecutionContext&) override {
         last_request = req;
         last_policy = policy;
         lubancode::tools::RipgrepRunResult res;
-        res.status = matches.empty() ? lubancode::tools::SearchStatus::NoMatches
-                                     : lubancode::tools::SearchStatus::Completed;
-        res.matches = matches;
+        res.hits = hits;
         return res;
     }
 };
@@ -184,8 +180,7 @@ TEST_CASE("companion_cards: GrepCompanionArchive ripgrep policy and 1-hop spread
 
     // Verify mock IRipgrepRunner receives safe policy and single (?:...) pattern.
     FakeRipgrepRunner fake;
-    const auto fake_file = CardsDir(tmp.path) / "2026-12" / "card-new.md";
-    fake.matches.push_back({fake_file.string(), 6, "现在改喝浅烘手冲咖啡"});
+    fake.hits.push_back(lubancode::tools::SearchHit{"2026-12/card-new.md", 6, "现在改喝浅烘手冲咖啡", false, 0});
     const auto archive = GrepCompanionArchive(tmp.path, "咖啡", "all", lex, 10, &fake);
     CHECK(archive.used_ripgrep);
     CHECK_FALSE(fake.last_policy.respect_ignore_files);

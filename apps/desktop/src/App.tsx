@@ -20,7 +20,15 @@ import {
   resolveTurnTextWithImages,
   validateAddingImages,
 } from './lib/images';
+import { listen } from '@tauri-apps/api/event';
 import { filterDevThreads, filterDevWorkspaces } from './lib/companion';
+import {
+  speakCompanionText,
+  startSpeechRecognition,
+  type RecognizerHandle,
+  type SpeakHandle,
+} from './lib/voice';
+import { isTauriRuntime } from './transport/tauriTransport';
 import type { SwitcherItem } from './lib/switcher';
 import { createStudioTransport, type StudioTransport } from './transport';
 import type {
@@ -37,6 +45,7 @@ import type {
   CompanionLexiconEntry,
   CompanionLexiconReport,
   CompanionLexiconStore,
+  CompanionLoadedAvatarAsset,
   CompanionMemoryCard,
   CompanionMilestone,
   CompanionRelationshipState,
@@ -194,13 +203,29 @@ export function App() {
   } | null>(null);
   const [companionUnread, setCompanionUnread] = useState<boolean>(false);
   const [companionBusy, setCompanionBusy] = useState<string | null>(null);
+  const [companionStageOpen, setCompanionStageOpen] = useState<boolean>(true);
+  const [webPetOpen, setWebPetOpen] = useState<boolean>(false);
+  const [loadedAvatarAsset, setLoadedAvatarAsset] = useState<CompanionLoadedAvatarAsset | null>(
+    null,
+  );
+  const [speakingMessageId, setSpeakingMessageId] = useState<string | null>(null);
+  const [mouthLevel, setMouthLevel] = useState<number>(0);
+  const [voiceListening, setVoiceListening] = useState<boolean>(false);
 
   const appModeRef = useRef(appMode);
   appModeRef.current = appMode;
   const companionNameRef = useRef('林汐');
   companionNameRef.current = companionSnapshot?.persona.name || '林汐';
+  const companionSnapshotRef = useRef(companionSnapshot);
+  companionSnapshotRef.current = companionSnapshot;
+  const companionThreadIdRef = useRef(companionThreadId);
+  companionThreadIdRef.current = companionThreadId;
   const selectedStudyDocIdRef = useRef<string>('');
   selectedStudyDocIdRef.current = selectedStudy?.doc.docId || '';
+  const speakHandleRef = useRef<SpeakHandle | null>(null);
+  const recHandleRef = useRef<RecognizerHandle | null>(null);
+  const lastAutoSpokenIdRef = useRef<string>('');
+  const wasCompanionRunningRef = useRef<boolean>(false);
 
   const binaryPathRef = useRef(binaryPath);
   binaryPathRef.current = binaryPath;
@@ -211,6 +236,129 @@ export function App() {
       setToast((cur) => (cur === msg ? null : cur));
     }, 3500);
   }, []);
+
+  const stopCompanionSpeaking = useCallback(() => {
+    speakHandleRef.current?.stop();
+    speakHandleRef.current = null;
+    setSpeakingMessageId(null);
+    setMouthLevel(0);
+  }, []);
+
+  const speakCompanionMessage = useCallback(
+    (messageId: string, text: string) => {
+      const av = companionSnapshotRef.current?.persona.avatar;
+      if (!text.trim() || av?.voiceProvider === 'off') return;
+      stopCompanionSpeaking();
+      setSpeakingMessageId(messageId);
+      speakHandleRef.current = speakCompanionText({
+        text,
+        provider: av?.voiceProvider || 'browser',
+        voiceId: av?.voiceId,
+        model: av?.ttsModel,
+        speed: av?.ttsSpeed,
+        transport,
+        onMouthLevel: (lvl) => setMouthLevel(lvl),
+        onDone: () => {
+          setSpeakingMessageId(null);
+          setMouthLevel(0);
+          speakHandleRef.current = null;
+        },
+        onError: (msg) => showToast(msg),
+      });
+    },
+    [showToast, stopCompanionSpeaking, transport],
+  );
+
+  const toggleCompanionVoiceInput = useCallback(() => {
+    if (voiceListening) {
+      recHandleRef.current?.stop();
+      recHandleRef.current = null;
+      setVoiceListening(false);
+      return;
+    }
+    const av = companionSnapshotRef.current?.persona.avatar;
+    setVoiceListening(true);
+    recHandleRef.current = startSpeechRecognition({
+      provider: av?.asrProvider || 'browser',
+      language: 'zh-CN',
+      model: av?.asrModel,
+      transport,
+      onInterim: (t) => setCompanionDraft(t),
+      onFinal: (t) => setCompanionDraft((cur) => (cur ? `${cur} ${t}` : t)),
+      onError: (msg) => showToast(msg),
+      onEnd: () => {
+        setVoiceListening(false);
+        recHandleRef.current = null;
+      },
+    });
+  }, [showToast, transport, voiceListening]);
+
+  useEffect(() => {
+    const avatar = companionSnapshot?.persona.avatar;
+    if (
+      !avatar ||
+      (avatar.kind !== 'custom_2d' && avatar.kind !== 'live2d') ||
+      !avatar.modelPath.trim() ||
+      !transport.readLocalAvatarAsset
+    ) {
+      setLoadedAvatarAsset(null);
+      return;
+    }
+    void transport
+      .readLocalAvatarAsset(avatar.modelPath.trim())
+      .then((asset) => setLoadedAvatarAsset(asset))
+      .catch(() => setLoadedAvatarAsset(null));
+  }, [
+    companionSnapshot?.persona.avatar?.kind,
+    companionSnapshot?.persona.avatar?.modelPath,
+    transport,
+  ]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlistenFn: (() => void) | null = null;
+    void listen('luban://companion-focus', () => {
+      if (active) setAppMode('companion');
+    })
+      .then((fn) => {
+        unlistenFn = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unlistenFn?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    const runtime = companionThreadId ? state.threadData[companionThreadId] : undefined;
+    const isRunning = Boolean(runtime?.running);
+    const wasRunning = wasCompanionRunningRef.current;
+    wasCompanionRunningRef.current = isRunning;
+    if (
+      wasRunning &&
+      !isRunning &&
+      appMode === 'companion' &&
+      companionSnapshot?.persona.avatar?.autoSpeak &&
+      runtime?.items?.length
+    ) {
+      for (let i = runtime.items.length - 1; i >= 0; i--) {
+        const it = runtime.items[i];
+        if (it.kind === 'assistant' && it.text && it.id !== lastAutoSpokenIdRef.current) {
+          lastAutoSpokenIdRef.current = it.id;
+          speakCompanionMessage(it.id, it.text);
+          break;
+        }
+      }
+    }
+  }, [
+    appMode,
+    companionSnapshot?.persona.avatar?.autoSpeak,
+    companionThreadId,
+    speakCompanionMessage,
+    state.threadData,
+  ]);
 
   const syncIdeas = useCallback(async () => {
     try {
@@ -2250,6 +2398,38 @@ export function App() {
           onPickStudyFile={transport.pickStudyFile ? () => transport.pickStudyFile!() : undefined}
           onPickStudyDir={
             transport.pickProjectFolder ? () => transport.pickProjectFolder!() : undefined
+          }
+          stageOpen={companionStageOpen}
+          onToggleStage={() => setCompanionStageOpen((v) => !v)}
+          loadedAvatarAsset={loadedAvatarAsset}
+          speakingMessageId={speakingMessageId}
+          mouthLevel={mouthLevel}
+          voiceListening={voiceListening}
+          webPetOpen={webPetOpen}
+          onToggleWebPet={() => setWebPetOpen((v) => !v)}
+          onSpeakMessage={speakCompanionMessage}
+          onStopSpeaking={stopCompanionSpeaking}
+          onToggleVoiceInput={toggleCompanionVoiceInput}
+          onOpenPetWindow={() => {
+            if (transport.openCompanionPetWindow) {
+              const onTop = companionSnapshot?.persona.avatar?.petAlwaysOnTop ?? true;
+              void transport
+                .openCompanionPetWindow(onTop)
+                .then((opened) => {
+                  if (!opened) setWebPetOpen((v) => !v);
+                })
+                .catch((err) => {
+                  showToast(`打开桌宠失败: ${err instanceof Error ? err.message : String(err)}`);
+                  setWebPetOpen((v) => !v);
+                });
+            } else {
+              setWebPetOpen((v) => !v);
+            }
+          }}
+          onPickAvatarAsset={
+            transport.pickAvatarAsset
+              ? (kind) => transport.pickAvatarAsset!(kind)
+              : undefined
           }
         />
 

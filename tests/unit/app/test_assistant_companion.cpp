@@ -475,3 +475,83 @@ TEST_CASE("assistant_companion: Phase 2.5-2.7 RPCs, rich distillation, tools tog
     REQUIRE(life_after.contains("result"));
     CHECK(life_after["result"]["lifeState"]["consecutiveIgnoredProactives"].get<int>() == 0);
 }
+
+TEST_CASE("assistant_companion: Phase 3 avatar config persistence and voice speak/transcribe RPCs") {
+    TempDir tmp("voice");
+    std::string seen_tts_url;
+    nlohmann::json seen_tts_body;
+    std::string seen_asr_url;
+    std::string seen_asr_bytes;
+
+    AssistantCompanionFace::Options opts;
+    opts.state_root = tmp.path;
+    opts.workspaces_dir = tmp.path / "workspaces";
+    opts.start_background_worker = false;
+    opts.config_provider = []() { return MakePrimaryConfig(); };
+    opts.tts_speak = [&](const std::string& url, const std::string&, const nlohmann::json& body)
+        -> std::expected<std::pair<std::string, std::string>, std::string> {
+        seen_tts_url = url;
+        seen_tts_body = body;
+        return std::make_pair(std::string("audio/mpeg"), std::string("FAKE_MP3"));
+    };
+    opts.asr_transcribe = [&](const std::string& url, const std::string&,
+                              const std::string& bytes, const std::string&, const std::string&,
+                              const std::string&) -> std::expected<std::string, std::string> {
+        seen_asr_url = url;
+        seen_asr_bytes = bytes;
+        return std::string("你好呀林汐");
+    };
+
+    auto face = std::make_shared<AssistantCompanionFace>(std::move(opts));
+    lubancode::app_server::Dispatcher dispatcher;
+    RegisterAssistantCompanionMethods(dispatcher, face);
+
+    const auto upd = CallRpc(dispatcher, 1, "companion/update", {
+        {"avatar", {
+            {"kind", "2d"},
+            {"voiceProvider", "openai"},
+            {"voiceId", "nova"},
+            {"ttsModel", "tts-1"},
+            {"ttsSpeed", 1.2},
+            {"autoSpeak", true},
+            {"asrProvider", "openai"},
+            {"asrModel", "whisper-1"},
+            {"petAlwaysOnTop", true},
+            {"petOpacity", 0.9},
+        }},
+    });
+    REQUIRE(upd.contains("result"));
+    CHECK(upd["result"]["persona"]["avatar"]["kind"] == "2d");
+    CHECK(upd["result"]["persona"]["avatar"]["voiceProvider"] == "openai");
+    CHECK(upd["result"]["persona"]["avatar"]["voiceId"] == "nova");
+    CHECK(upd["result"]["persona"]["avatar"]["autoSpeak"] == true);
+    CHECK(upd["result"]["persona"]["avatar"]["ttsSpeed"].get<double>() == doctest::Approx(1.2));
+
+    const auto spoke = CallRpc(dispatcher, 2, "companion/voice/speak", {
+        {"text", "今天天气真好"},
+    });
+    REQUIRE(spoke.contains("result"));
+    CHECK(seen_tts_url == "https://primary.example/v1/audio/speech");
+    CHECK(seen_tts_body["voice"] == "nova");
+    CHECK(spoke["result"]["mimeType"] == "audio/mpeg");
+    CHECK(spoke["result"]["bytes"].get<std::size_t>() == 8);
+    CHECK_FALSE(spoke["result"]["audioBase64"].get<std::string>().empty());
+
+    const auto bad_speak = CallRpc(dispatcher, 3, "companion/voice/speak", {{"text", "   "}});
+    CHECK(bad_speak.contains("error"));
+
+    const auto tr = CallRpc(dispatcher, 4, "companion/voice/transcribe", {
+        {"audioBase64", "RkFLRV9BVURJTw=="},
+        {"mimeType", "audio/webm"},
+        {"language", "zh"},
+    });
+    REQUIRE(tr.contains("result"));
+    CHECK(seen_asr_url == "https://primary.example/v1/audio/transcriptions");
+    CHECK(seen_asr_bytes == "FAKE_AUDIO");
+    CHECK(tr["result"]["text"] == "你好呀林汐");
+
+    const auto bad_asr = CallRpc(dispatcher, 5, "companion/voice/transcribe", {
+        {"audioBase64", "!!!NOT_BASE64!!!"},
+    });
+    CHECK(bad_asr.contains("error"));
+}

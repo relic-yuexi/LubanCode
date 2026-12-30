@@ -26,6 +26,11 @@ fn setup_tray(app: &tauri::App) {
     let Ok(show_item) = MenuItem::with_id(app, "show", "Show Studio", true, None::<&str>) else {
         return;
     };
+    let Ok(pet_item) =
+        MenuItem::with_id(app, "companion-pet", "Toggle Companion Pet", true, None::<&str>)
+    else {
+        return;
+    };
     let Ok(new_win_item) =
         MenuItem::with_id(app, "new-window", "New Window", true, None::<&str>)
     else {
@@ -37,7 +42,8 @@ fn setup_tray(app: &tauri::App) {
     let Ok(quit_item) = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>) else {
         return;
     };
-    let Ok(menu) = Menu::with_items(app, &[&show_item, &new_win_item, &separator, &quit_item])
+    let Ok(menu) =
+        Menu::with_items(app, &[&show_item, &pet_item, &new_win_item, &separator, &quit_item])
     else {
         return;
     };
@@ -48,6 +54,13 @@ fn setup_tray(app: &tauri::App) {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
+            "companion-pet" => {
+                if let Some(win) = app.get_webview_window("companion-pet") {
+                    let _ = win.close();
+                } else {
+                    let _ = commands::open_companion_pet_window(app.clone(), Some(true));
+                }
+            }
             "new-window" => {
                 let _ = commands::open_secondary_window(app.clone(), None, None, None);
             }
@@ -101,6 +114,12 @@ pub fn run() {
             commands::send_companion_notification,
             commands::open_in_external,
             commands::open_secondary_window,
+            commands::open_companion_pet_window,
+            commands::close_companion_pet_window,
+            commands::set_companion_pet_options,
+            commands::focus_main_companion_window,
+            commands::pick_avatar_asset,
+            commands::read_local_avatar_asset,
         ])
         .run(tauri::generate_context!())
         .expect("error while running LubanCode Studio");

@@ -10,19 +10,25 @@ import {
   ImagePlus,
   Link2,
   Loader2,
+  Mic,
+  MicOff,
   Moon,
   PanelRightClose,
   PanelRightOpen,
+  PictureInPicture2,
   Pin,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Send,
+  Smile,
   Sparkles,
   Square,
   Sun,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -35,6 +41,7 @@ import type {
   CompanionGrepMiss,
   CompanionLexiconEntry,
   CompanionLexiconStore,
+  CompanionLoadedAvatarAsset,
   CompanionMemoryCard,
   CompanionMilestone,
   CompanionSnapshot,
@@ -48,6 +55,7 @@ import type {
   ThreadRuntimeData,
 } from '../types';
 import { extractClipboardImageFiles } from '../lib/images';
+import { petReactionLine } from '../lib/avatar';
 import {
   bigFiveLabel,
   cardKindLabel,
@@ -68,6 +76,7 @@ import {
   unitToMeterPercent,
 } from '../lib/companion';
 import { formatRelativeTime } from '../lib/state';
+import { CompanionAvatarStage } from './CompanionAvatarStage';
 import { MarkdownView } from './MarkdownView';
 
 const DEFAULT_TRAITS: CompanionBigFiveTraits = {
@@ -173,6 +182,19 @@ interface CompanionViewProps {
   onUpdateRelationship: (patch: Record<string, unknown>) => Promise<void>;
   onPickStudyFile?: () => Promise<string | null>;
   onPickStudyDir?: () => Promise<string | null>;
+  stageOpen?: boolean;
+  onToggleStage?: () => void;
+  loadedAvatarAsset?: CompanionLoadedAvatarAsset | null;
+  speakingMessageId?: string | null;
+  mouthLevel?: number;
+  voiceListening?: boolean;
+  webPetOpen?: boolean;
+  onToggleWebPet?: () => void;
+  onSpeakMessage?: (messageId: string, text: string) => void;
+  onStopSpeaking?: () => void;
+  onToggleVoiceInput?: () => void;
+  onOpenPetWindow?: () => void;
+  onPickAvatarAsset?: (kind: 'image' | 'custom_2d_dir' | 'live2d') => Promise<string | null>;
 }
 
 export function CompanionView(props: CompanionViewProps) {
@@ -203,6 +225,12 @@ export function CompanionView(props: CompanionViewProps) {
     draftImages,
     proactiveBanner,
     busyAction,
+    stageOpen = true,
+    loadedAvatarAsset = null,
+    speakingMessageId = null,
+    mouthLevel = 0,
+    voiceListening = false,
+    webPetOpen = false,
   } = props;
 
   const streamEndRef = useRef<HTMLDivElement | null>(null);
@@ -232,6 +260,21 @@ export function CompanionView(props: CompanionViewProps) {
   const [memoryToolsEnabled, setMemoryToolsEnabled] = useState(false);
   const [maxStageCap, setMaxStageCap] = useState('stable_companion');
   const [boundariesDraft, setBoundariesDraft] = useState('');
+
+  // Phase 3: Avatar / Desktop Pet / Voice form state
+  const [avatarKind, setAvatarKind] = useState('2d');
+  const [avatarModelPath, setAvatarModelPath] = useState('');
+  const [voiceProvider, setVoiceProvider] = useState('browser');
+  const [voiceId, setVoiceId] = useState('');
+  const [ttsModel, setTtsModel] = useState('tts-1');
+  const [ttsBaseUrl, setTtsBaseUrl] = useState('');
+  const [ttsSpeed, setTtsSpeed] = useState(1.0);
+  const [autoSpeak, setAutoSpeak] = useState(false);
+  const [asrProvider, setAsrProvider] = useState('browser');
+  const [asrModel, setAsrModel] = useState('whisper-1');
+  const [asrBaseUrl, setAsrBaseUrl] = useState('');
+  const [petAlwaysOnTop, setPetAlwaysOnTop] = useState(true);
+  const [petStatusHint, setPetStatusHint] = useState('');
 
   // Memory / Card-Box / Lexicon / Profile / Milestone form state
   const [memorySubTab, setMemorySubTab] = useState<MemorySubTab>('cards');
@@ -287,6 +330,19 @@ export function CompanionView(props: CompanionViewProps) {
     setBgModel(p.backgroundModel?.model || '');
     setTraits(p.traits ?? DEFAULT_TRAITS);
     setMemoryToolsEnabled(Boolean(p.memoryToolsEnabled));
+    const av = p.avatar;
+    setAvatarKind(av?.kind || '2d');
+    setAvatarModelPath(av?.modelPath || '');
+    setVoiceProvider(av?.voiceProvider || 'browser');
+    setVoiceId(av?.voiceId || '');
+    setTtsModel(av?.ttsModel || 'tts-1');
+    setTtsBaseUrl(av?.ttsBaseUrl || '');
+    setTtsSpeed(typeof av?.ttsSpeed === 'number' ? av.ttsSpeed : 1.0);
+    setAutoSpeak(Boolean(av?.autoSpeak));
+    setAsrProvider(av?.asrProvider || 'browser');
+    setAsrModel(av?.asrModel || 'whisper-1');
+    setAsrBaseUrl(av?.asrBaseUrl || '');
+    setPetAlwaysOnTop(av?.petAlwaysOnTop ?? true);
   }, [snapshot?.persona.revision, snapshot?.persona.updatedAtMs, snapshot]);
 
   useEffect(() => {
@@ -379,6 +435,20 @@ export function CompanionView(props: CompanionViewProps) {
         enabled: bgEnabled,
         provider: bgProvider.trim(),
         model: bgModel.trim(),
+      },
+      avatar: {
+        kind: avatarKind,
+        modelPath: avatarModelPath.trim(),
+        voiceProvider,
+        voiceId: voiceId.trim(),
+        ttsModel: ttsModel.trim() || 'tts-1',
+        ttsBaseUrl: ttsBaseUrl.trim(),
+        ttsSpeed: Math.max(0.5, Math.min(2.0, Number(ttsSpeed) || 1.0)),
+        autoSpeak,
+        asrProvider,
+        asrModel: asrModel.trim() || 'whisper-1',
+        asrBaseUrl: asrBaseUrl.trim(),
+        petAlwaysOnTop,
       },
     });
   };
@@ -512,6 +582,24 @@ export function CompanionView(props: CompanionViewProps) {
           <div className="companion-header-right">
             <button
               type="button"
+              className={`btn btn-xs ${stageOpen ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => props.onToggleStage?.()}
+              title={stageOpen ? '收起伴侣形象舞台' : '展开伴侣形象舞台'}
+            >
+              <Smile size={12} />
+              <span>形象</span>
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs btn-ghost"
+              onClick={() => props.onOpenPetWindow?.()}
+              title="打开独立桌宠悬浮窗"
+            >
+              <PictureInPicture2 size={12} />
+              <span>桌宠</span>
+            </button>
+            <button
+              type="button"
               className="btn btn-xs btn-ghost"
               onClick={() => void props.onLifeTick()}
               disabled={!daemonStatus.connected || busyAction === 'life_tick'}
@@ -587,6 +675,58 @@ export function CompanionView(props: CompanionViewProps) {
           </div>
         )}
 
+        {stageOpen && (
+          <div className="companion-stage-card">
+            <CompanionAvatarStage
+              name={companionName}
+              kind={snapshot?.persona.avatar?.kind || '2d'}
+              size="stage"
+              mood={snapshot?.lifeState.mood}
+              expressionTag={snapshot?.lifeState.expressionTag}
+              pad={snapshot?.lifeState.pad}
+              speaking={Boolean(speakingMessageId)}
+              mouthLevel={mouthLevel}
+              loadedAsset={loadedAvatarAsset}
+              onPet={() =>
+                setPetStatusHint(petReactionLine(companionName, snapshot?.lifeState.mood))
+              }
+            />
+            <div className="companion-stage-meta">
+              <div className="companion-name-row">
+                <span className="companion-name">{companionName}</span>
+                <span className={`companion-mood-pill ${mood.toneClass}`}>{mood.label}</span>
+                {speakingMessageId && <span className="companion-tag">正在说话</span>}
+              </div>
+              <p className="companion-stage-thought">
+                {petStatusHint ||
+                  snapshot?.lifeState.innerThought ||
+                  snapshot?.lifeState.currentActivity ||
+                  '轻点形象可以摸摸头，或在下方开启语音与桌宠。'}
+              </p>
+              <div className="companion-picker-row">
+                <button
+                  type="button"
+                  className="btn btn-xs btn-ghost"
+                  onClick={() => props.onOpenPetWindow?.()}
+                >
+                  <PictureInPicture2 size={12} />
+                  <span>打开桌宠悬浮窗</span>
+                </button>
+                {speakingMessageId && (
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ghost"
+                    onClick={() => props.onStopSpeaking?.()}
+                  >
+                    <VolumeX size={12} />
+                    <span>停止朗读</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="companion-stream">
           {items.length === 0 ? (
             <div className="companion-empty">
@@ -653,7 +793,31 @@ export function CompanionView(props: CompanionViewProps) {
                           (isUser ? (
                             <p className="companion-user-text">{it.text}</p>
                           ) : (
-                            <MarkdownView content={it.text} />
+                            <>
+                              <MarkdownView content={it.text} />
+                              {props.onSpeakMessage && voiceProvider !== 'off' && (
+                                <div className="companion-bubble-actions">
+                                  <button
+                                    type="button"
+                                    className="btn btn-xs btn-ghost"
+                                    onClick={() =>
+                                      speakingMessageId === it.id
+                                        ? props.onStopSpeaking?.()
+                                        : props.onSpeakMessage?.(it.id, it.text || '')
+                                    }
+                                    title={speakingMessageId === it.id ? '停止朗读' : '朗读这条消息'}
+                                    aria-label={speakingMessageId === it.id ? '停止朗读' : '朗读这条消息'}
+                                  >
+                                    {speakingMessageId === it.id ? (
+                                      <VolumeX size={12} />
+                                    ) : (
+                                      <Volume2 size={12} />
+                                    )}
+                                    <span>{speakingMessageId === it.id ? '停止' : '朗读'}</span>
+                                  </button>
+                                </div>
+                              )}
+                            </>
                           ))}
                       </div>
                     </div>
@@ -743,6 +907,48 @@ export function CompanionView(props: CompanionViewProps) {
                 >
                   <ImagePlus size={16} />
                 </button>
+                {props.onToggleVoiceInput && asrProvider !== 'off' && (
+                  <button
+                    type="button"
+                    className={`composer-attach-btn ${voiceListening ? 'companion-voice-active' : ''}`}
+                    onClick={props.onToggleVoiceInput}
+                    title={voiceListening ? '停止语音输入' : '语音输入'}
+                    aria-label={voiceListening ? '停止语音输入' : '语音输入'}
+                  >
+                    {voiceListening ? <MicOff size={15} /> : <Mic size={15} />}
+                  </button>
+                )}
+                {voiceProvider !== 'off' && (
+                  <button
+                    type="button"
+                    className={`composer-attach-btn ${autoSpeak ? 'text-amber' : ''}`}
+                    onClick={() => {
+                      const next = !autoSpeak;
+                      setAutoSpeak(next);
+                      void props.onUpdatePersona({
+                        avatar: {
+                          ...(snapshot?.persona.avatar || {}),
+                          kind: avatarKind,
+                          modelPath: avatarModelPath.trim(),
+                          voiceProvider,
+                          voiceId: voiceId.trim(),
+                          ttsModel: ttsModel.trim() || 'tts-1',
+                          ttsBaseUrl: ttsBaseUrl.trim(),
+                          ttsSpeed: Math.max(0.5, Math.min(2.0, Number(ttsSpeed) || 1.0)),
+                          autoSpeak: next,
+                          asrProvider,
+                          asrModel: asrModel.trim() || 'whisper-1',
+                          asrBaseUrl: asrBaseUrl.trim(),
+                          petAlwaysOnTop,
+                        },
+                      });
+                    }}
+                    title={autoSpeak ? '已开启自动朗读回复（点击关闭）' : '点击开启自动朗读回复'}
+                    aria-label={autoSpeak ? '关闭自动朗读' : '开启自动朗读'}
+                  >
+                    {autoSpeak ? <Volume2 size={15} /> : <VolumeX size={15} />}
+                  </button>
+                )}
                 <span className="companion-meta-hint">
                   后台模型：{bgBadge}
                 </span>
@@ -1035,8 +1241,224 @@ export function CompanionView(props: CompanionViewProps) {
                   {busyAction === 'save_soul' ? '保存中…' : '保存灵魂与设置'}
                 </button>
 
-                <div className="companion-phase3-note">
-                  形象与语音（2D / Live2D、桌宠悬浮窗、TTS）字段已预留，将在后续阶段接入。
+                <div className="companion-avatar-settings">
+                  <div className="companion-card-head">
+                    <span>形象、桌宠与语音</span>
+                    <span className="companion-tag">Phase 3</span>
+                  </div>
+
+                  <label className="companion-field">
+                    <span>形象模式</span>
+                    <select value={avatarKind} onChange={(e) => setAvatarKind(e.target.value)}>
+                      <option value="2d">内置 2D 动态立绘</option>
+                      <option value="custom_2d">自定义 2D 图片或差分目录</option>
+                      <option value="live2d">Live2D 模型（.model3.json）</option>
+                      <option value="none">仅文字头像</option>
+                    </select>
+                  </label>
+
+                  {(avatarKind === 'custom_2d' || avatarKind === 'live2d') && (
+                    <div className="companion-field">
+                      <span>
+                        {avatarKind === 'live2d'
+                          ? 'Live2D 模型描述文件（.model3.json）'
+                          : '立绘图片或差分目录路径'}
+                      </span>
+                      <input
+                        type="text"
+                        value={avatarModelPath}
+                        onChange={(e) => setAvatarModelPath(e.target.value)}
+                        placeholder={
+                          avatarKind === 'live2d'
+                            ? '/path/to/model.model3.json'
+                            : '/path/to/avatar.png 或差分目录'
+                        }
+                      />
+                      {props.onPickAvatarAsset && (
+                        <div className="companion-picker-row">
+                          {avatarKind === 'custom_2d' ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                onClick={async () => {
+                                  const picked = await props.onPickAvatarAsset?.('image');
+                                  if (picked) setAvatarModelPath(picked);
+                                }}
+                              >
+                                选择单张图片
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-ghost"
+                                onClick={async () => {
+                                  const picked = await props.onPickAvatarAsset?.('custom_2d_dir');
+                                  if (picked) setAvatarModelPath(picked);
+                                }}
+                              >
+                                选择差分目录
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-ghost"
+                              onClick={async () => {
+                                const picked = await props.onPickAvatarAsset?.('live2d');
+                                if (picked) setAvatarModelPath(picked);
+                              }}
+                            >
+                              选择 .model3.json
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="companion-field-grid">
+                    <label className="companion-field">
+                      <span>朗读（TTS）</span>
+                      <select
+                        value={voiceProvider}
+                        onChange={(e) => setVoiceProvider(e.target.value)}
+                      >
+                        <option value="browser">浏览器 / 系统语音</option>
+                        <option value="openai">OpenAI 兼容接口</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </label>
+                    <label className="companion-field">
+                      <span>音色（voiceId）</span>
+                      <input
+                        type="text"
+                        value={voiceId}
+                        onChange={(e) => setVoiceId(e.target.value)}
+                        placeholder={voiceProvider === 'openai' ? 'alloy / nova' : '默认中文女声'}
+                      />
+                    </label>
+                  </div>
+
+                  {voiceProvider === 'openai' && (
+                    <div className="companion-field-grid">
+                      <label className="companion-field">
+                        <span>TTS 模型</span>
+                        <input
+                          type="text"
+                          value={ttsModel}
+                          onChange={(e) => setTtsModel(e.target.value)}
+                          placeholder="tts-1"
+                        />
+                      </label>
+                      <label className="companion-field">
+                        <span>TTS 接口覆盖（可选）</span>
+                        <input
+                          type="text"
+                          value={ttsBaseUrl}
+                          onChange={(e) => setTtsBaseUrl(e.target.value)}
+                          placeholder="留空复用当前模型地址"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {voiceProvider !== 'off' && (
+                    <>
+                      <label className="companion-range-row">
+                        <span className="companion-range-label">语速</span>
+                        <input
+                          type="range"
+                          min={50}
+                          max={200}
+                          step={5}
+                          value={Math.round(ttsSpeed * 100)}
+                          onChange={(e) => setTtsSpeed(Number(e.target.value) / 100)}
+                        />
+                        <span className="companion-range-val mono">{ttsSpeed.toFixed(2)}x</span>
+                      </label>
+                      <div className="companion-picker-row">
+                        <label className="companion-check">
+                          <input
+                            type="checkbox"
+                            checked={autoSpeak}
+                            onChange={(e) => setAutoSpeak(e.target.checked)}
+                          />
+                          <span>回复后自动朗读</span>
+                        </label>
+                        {props.onSpeakMessage && (
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ghost"
+                            onClick={() =>
+                              props.onSpeakMessage?.(
+                                'preview',
+                                `你好，我是${name || companionName}，很高兴陪在你身边。`,
+                              )
+                            }
+                          >
+                            <Volume2 size={12} />
+                            <span>试听语音</span>
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  <div className="companion-field-grid">
+                    <label className="companion-field">
+                      <span>语音输入（ASR）</span>
+                      <select
+                        value={asrProvider}
+                        onChange={(e) => setAsrProvider(e.target.value)}
+                      >
+                        <option value="browser">浏览器识别</option>
+                        <option value="openai">Whisper 兼容接口</option>
+                        <option value="off">关闭</option>
+                      </select>
+                    </label>
+                    {asrProvider === 'openai' && (
+                      <label className="companion-field">
+                        <span>ASR 模型</span>
+                        <input
+                          type="text"
+                          value={asrModel}
+                          onChange={(e) => setAsrModel(e.target.value)}
+                          placeholder="whisper-1"
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  {asrProvider === 'openai' && (
+                    <label className="companion-field">
+                      <span>ASR 接口覆盖（可选）</span>
+                      <input
+                        type="text"
+                        value={asrBaseUrl}
+                        onChange={(e) => setAsrBaseUrl(e.target.value)}
+                        placeholder="留空复用当前模型地址"
+                      />
+                    </label>
+                  )}
+
+                  <div className="companion-picker-row">
+                    <label className="companion-check">
+                      <input
+                        type="checkbox"
+                        checked={petAlwaysOnTop}
+                        onChange={(e) => setPetAlwaysOnTop(e.target.checked)}
+                      />
+                      <span>桌宠默认置顶</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-ghost"
+                      onClick={() => props.onOpenPetWindow?.()}
+                    >
+                      <PictureInPicture2 size={12} />
+                      <span>打开桌宠悬浮窗</span>
+                    </button>
+                  </div>
                 </div>
               </form>
               {snapshot?.relationship && (
@@ -2226,6 +2648,50 @@ export function CompanionView(props: CompanionViewProps) {
                 </section>
               </div>
             )}
+          </div>
+        </aside>
+      )}
+
+      {webPetOpen && (
+        <aside className="companion-web-pet" aria-label="伴侣迷你桌宠">
+          <div className="pet-header">
+            <div className="pet-header-left">
+              <span className="pet-name">{companionName}</span>
+              <span className={`companion-mood-pill ${mood.toneClass}`}>{mood.label}</span>
+            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => props.onToggleWebPet?.()}
+              title="关闭迷你桌宠"
+              aria-label="关闭迷你桌宠"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div className="pet-stage-wrap">
+            <CompanionAvatarStage
+              name={companionName}
+              kind={snapshot?.persona.avatar?.kind || '2d'}
+              size="compact"
+              mood={snapshot?.lifeState.mood}
+              expressionTag={snapshot?.lifeState.expressionTag}
+              pad={snapshot?.lifeState.pad}
+              speaking={Boolean(speakingMessageId)}
+              mouthLevel={mouthLevel}
+              loadedAsset={loadedAvatarAsset}
+              onPet={() =>
+                setPetStatusHint(petReactionLine(companionName, snapshot?.lifeState.mood))
+              }
+            />
+          </div>
+          <div className="pet-bubble">
+            <span className="pet-bubble-text">
+              {petStatusHint ||
+                snapshot?.lifeState.innerThought ||
+                snapshot?.lifeState.currentActivity ||
+                '陪在你身边。'}
+            </span>
           </div>
         </aside>
       )}
