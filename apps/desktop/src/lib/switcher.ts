@@ -1,6 +1,6 @@
 import type { NodeSummary, ThreadSummary, WorkspaceSummary } from '../types';
 
-export type SwitcherItemKind = 'workspace' | 'thread' | 'node' | 'action';
+export type SwitcherItemKind = 'workspace' | 'thread' | 'node' | 'action' | 'message';
 
 export interface SwitcherItem {
   id: string;
@@ -11,6 +11,11 @@ export interface SwitcherItem {
   workspaceKey?: string;
   threadId?: string;
   nodeId?: string;
+  messageItemId?: string;
+  isCompanion?: boolean;
+  snippetBefore?: string;
+  snippetMatch?: string;
+  snippetAfter?: string;
   actionId?:
     | 'new_session'
     | 'add_project'

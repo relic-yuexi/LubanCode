@@ -10,6 +10,7 @@ import {
   Heart,
   ImagePlus,
   Link2,
+  ListTree,
   Loader2,
   Mic,
   MicOff,
@@ -58,6 +59,12 @@ import type {
 import { extractClipboardImageFiles } from '../lib/images';
 import { petReactionLine } from '../lib/avatar';
 import {
+  buildTurnOutline,
+  searchPlainItems,
+  type ChatRoleFilter,
+  type ChatTurnOutlineItem,
+} from '../lib/chatNav';
+import {
   bigFiveLabel,
   cardKindLabel,
   cardLinkRelLabel,
@@ -78,6 +85,7 @@ import {
 } from '../lib/companion';
 import { formatRelativeTime } from '../lib/state';
 import { CompanionAvatarStage } from './CompanionAvatarStage';
+import { ChatJumpRail, ChatOutlinePopover, ChatSearchBar } from './ChatNavigator';
 import { MarkdownView } from './MarkdownView';
 
 const DEFAULT_TRAITS: CompanionBigFiveTraits = {
@@ -198,6 +206,8 @@ interface CompanionViewProps {
   onPickAvatarAsset?: (kind: 'image' | 'custom_2d_dir' | 'live2d') => Promise<string | null>;
   hasUpdateAvailable?: boolean;
   onOpenUpdateModal?: () => void;
+  jumpRequest?: { itemId: string; nonce: number } | null;
+  onJumpHandled?: () => void;
 }
 
 export function CompanionView(props: CompanionViewProps) {
@@ -234,13 +244,27 @@ export function CompanionView(props: CompanionViewProps) {
     mouthLevel = 0,
     voiceListening = false,
     webPetOpen = false,
+    jumpRequest = null,
+    onJumpHandled,
   } = props;
 
+  const companionStreamRef = useRef<HTMLDivElement | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [lightboxImage, setLightboxImage] = useState<DraftImageAttachment | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchRoleFilter, setSearchRoleFilter] = useState<ChatRoleFilter>('all');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [highlightedNavId, setHighlightedNavId] = useState<string | null>(null);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(1);
 
   // Soul / Persona form state
   const [name, setName] = useState('');
@@ -359,12 +383,137 @@ export function CompanionView(props: CompanionViewProps) {
   }, [userProfileMd]);
 
   const items = threadData?.items || [];
+  const visibleItems = items.filter(
+    (it) => it.kind === 'user' || it.kind === 'assistant' || it.kind === 'notice',
+  );
+  const turnOutline = buildTurnOutline(visibleItems);
+  const turnIndexByItemId = new Map<string, number>();
+  for (const t of turnOutline) turnIndexByItemId.set(t.itemId, t.index);
+  const searchMatches = searchPlainItems(visibleItems, searchQuery, searchRoleFilter);
+  const searchHitNavIds = new Set<string>();
+  if (searchOpen && searchQuery.trim()) {
+    for (const m of searchMatches) searchHitNavIds.add(m.navId);
+  }
   const isRunning = Boolean(threadData?.running);
   const canSend =
     daemonStatus.connected && (draft.trim().length > 0 || draftImages.length > 0);
 
-  useEffect(() => {
+  const scrollToNavId = (navId: string) => {
+    const container = companionStreamRef.current;
+    if (!container) return;
+    stickToBottomRef.current = false;
+    const nodes = container.querySelectorAll<HTMLElement>('[data-nav-id]');
+    for (const el of nodes) {
+      if (el.dataset.navId === navId) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedNavId(navId);
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => setHighlightedNavId(null), 2400);
+        return;
+      }
+    }
+  };
+
+  const handleCompanionScroll = () => {
+    const el = companionStreamRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = dist < 140;
+    setAwayFromBottom(dist > 140);
+    const containerTop = el.getBoundingClientRect().top + 96;
+    const turnEls = el.querySelectorAll<HTMLElement>('[data-turn-index]');
+    let current = 1;
+    for (const tEl of turnEls) {
+      if (tEl.getBoundingClientRect().top <= containerTop) {
+        const parsed = Number(tEl.dataset.turnIndex);
+        if (Number.isFinite(parsed) && parsed >= 1) current = parsed;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnIndex(current);
+  };
+
+  const scrollToTop = () => {
+    stickToBottomRef.current = false;
+    companionStreamRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const scrollToBottom = () => {
+    stickToBottomRef.current = true;
+    setAwayFromBottom(false);
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  };
+
+  const stepTurn = (delta: -1 | 1) => {
+    if (turnOutline.length === 0) return;
+    const nextIdx = Math.min(
+      turnOutline.length,
+      Math.max(1, (activeTurnIndex || 1) + delta),
+    );
+    const target = turnOutline[nextIdx - 1];
+    if (target) {
+      setActiveTurnIndex(nextIdx);
+      scrollToNavId(target.navId);
+    }
+  };
+
+  const selectSearchMatch = (idx: number) => {
+    if (searchMatches.length === 0) return;
+    const wrapped = ((idx % searchMatches.length) + searchMatches.length) % searchMatches.length;
+    setActiveMatchIdx(wrapped);
+    const target = searchMatches[wrapped];
+    if (target) scrollToNavId(target.navId);
+  };
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+    if (searchOpen && searchQuery.trim() && searchMatches.length > 0) {
+      scrollToNavId(searchMatches[0].navId);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, searchRoleFilter]);
+
+  useEffect(() => {
+    if (!jumpRequest || visibleItems.length === 0) return;
+    const raf = window.requestAnimationFrame(() => {
+      scrollToNavId(jumpRequest.itemId);
+      onJumpHandled?.();
+    });
+    return () => window.cancelAnimationFrame(raf);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpRequest, visibleItems.length]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        if (visibleItems.length > 0) {
+          e.preventDefault();
+          setSearchOpen(true);
+          window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        }
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'g') {
+        if (turnOutline.length > 0) {
+          e.preventDefault();
+          setOutlineOpen((v) => !v);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [turnOutline.length, visibleItems.length]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    const last = items[items.length - 1];
+    if (stickToBottomRef.current || last?.kind === 'user') {
+      streamEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
   }, [items.length, isRunning]);
 
   useEffect(() => {
@@ -601,6 +750,36 @@ export function CompanionView(props: CompanionViewProps) {
               <PictureInPicture2 size={12} />
               <span>桌宠</span>
             </button>
+            {visibleItems.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className={`icon-btn ${searchOpen ? 'icon-btn-active' : ''}`}
+                  onClick={() => {
+                    setSearchOpen((v) => {
+                      const next = !v;
+                      if (next) window.setTimeout(() => searchInputRef.current?.focus(), 0);
+                      return next;
+                    });
+                  }}
+                  title="搜索当前对话 (⌘F / Ctrl+F)"
+                  aria-label="搜索当前对话"
+                  aria-pressed={searchOpen}
+                >
+                  <Search size={15} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-btn ${outlineOpen ? 'icon-btn-active' : ''}`}
+                  onClick={() => setOutlineOpen((v) => !v)}
+                  title="对话目录与跳转 (⌘G / Ctrl+G)"
+                  aria-label="对话目录"
+                  aria-expanded={outlineOpen}
+                >
+                  <ListTree size={15} />
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="btn btn-xs btn-ghost"
@@ -647,6 +826,22 @@ export function CompanionView(props: CompanionViewProps) {
             </button>
           </div>
         </header>
+
+        <ChatSearchBar
+          open={searchOpen}
+          mode="companion"
+          assistantLabel={companionName}
+          query={searchQuery}
+          roleFilter={searchRoleFilter}
+          matches={searchMatches}
+          activeMatchIndex={activeMatchIdx}
+          inputRef={searchInputRef}
+          onQueryChange={setSearchQuery}
+          onRoleFilterChange={setSearchRoleFilter}
+          onStep={(delta) => selectSearchMatch(activeMatchIdx + delta)}
+          onSelectMatch={selectSearchMatch}
+          onClose={() => setSearchOpen(false)}
+        />
 
         {!daemonStatus.connected && (
           <div className="companion-banner companion-banner-warn">
@@ -742,42 +937,76 @@ export function CompanionView(props: CompanionViewProps) {
           </div>
         )}
 
-        <div className="companion-stream">
-          {items.length === 0 ? (
-            <div className="companion-empty">
-              <div className={`companion-empty-avatar ${mood.toneClass}`} aria-hidden="true">
-                {avatarChar}
+        <div className="companion-stream-wrap">
+          <ChatOutlinePopover
+            open={outlineOpen}
+            turns={turnOutline}
+            activeTurnIndex={activeTurnIndex}
+            onSelectTurn={(t: ChatTurnOutlineItem) => {
+              setActiveTurnIndex(t.index);
+              scrollToNavId(t.navId);
+            }}
+            onClose={() => setOutlineOpen(false)}
+          />
+          <ChatJumpRail
+            turnsCount={turnOutline.length}
+            activeTurnIndex={activeTurnIndex}
+            awayFromBottom={awayFromBottom}
+            isRunning={isRunning}
+            outlineOpen={outlineOpen}
+            onScrollTop={scrollToTop}
+            onPrevTurn={() => stepTurn(-1)}
+            onToggleOutline={() => setOutlineOpen((v) => !v)}
+            onNextTurn={() => stepTurn(1)}
+            onScrollBottom={scrollToBottom}
+          />
+          <div
+            ref={companionStreamRef}
+            onScroll={handleCompanionScroll}
+            className="companion-stream"
+          >
+            {items.length === 0 ? (
+              <div className="companion-empty">
+                <div className={`companion-empty-avatar ${mood.toneClass}`} aria-hidden="true">
+                  {avatarChar}
+                </div>
+                <h2 className="companion-empty-title">和 {companionName} 聊聊</h2>
+                <p className="companion-empty-sub">
+                  {snapshot?.lifeState.innerThought ||
+                    '这是一个安静的专属空间。她会记住你的偏好、读你放进书架的资料，也会拥有自己的日常节律。'}
+                </p>
+                <div className="companion-stat-strip">
+                  <span>卡片盒 {cards.length}</span>
+                  <span>记忆 {episodes.length}</span>
+                  <span>里程碑 {milestones.length}</span>
+                  <span>书架 {studyDocs.length}</span>
+                  <span>日记 {diaries.length}</span>
+                </div>
               </div>
-              <h2 className="companion-empty-title">和 {companionName} 聊聊</h2>
-              <p className="companion-empty-sub">
-                {snapshot?.lifeState.innerThought ||
-                  '这是一个安静的专属空间。她会记住你的偏好、读你放进书架的资料，也会拥有自己的日常节律。'}
-              </p>
-              <div className="companion-stat-strip">
-                <span>卡片盒 {cards.length}</span>
-                <span>记忆 {episodes.length}</span>
-                <span>里程碑 {milestones.length}</span>
-                <span>书架 {studyDocs.length}</span>
-                <span>日记 {diaries.length}</span>
-              </div>
-            </div>
-          ) : (
-            <div className="companion-messages">
-              {items
-                .filter((it) => it.kind === 'user' || it.kind === 'assistant' || it.kind === 'notice')
-                .map((it) => {
+            ) : (
+              <div className="companion-messages">
+                {visibleItems.map((it) => {
+                  const navHit = searchHitNavIds.has(it.id) ? 'chat-search-hit' : '';
+                  const navHl = highlightedNavId === it.id ? 'chat-jump-highlight' : '';
                   if (it.kind === 'notice') {
                     return (
-                      <div key={it.id} className="companion-notice">
+                      <div
+                        key={it.id}
+                        data-nav-id={it.id}
+                        className={`companion-notice ${navHit} ${navHl}`}
+                      >
                         {it.text}
                       </div>
                     );
                   }
                   const isUser = it.kind === 'user';
+                  const turnIdx = isUser ? turnIndexByItemId.get(it.id) : undefined;
                   return (
                     <div
                       key={it.id}
-                      className={`companion-msg ${isUser ? 'companion-msg-user' : 'companion-msg-assistant'}`}
+                      data-nav-id={it.id}
+                      data-turn-index={turnIdx}
+                      className={`companion-msg ${isUser ? 'companion-msg-user' : 'companion-msg-assistant'} ${navHit} ${navHl}`}
                     >
                       {!isUser && (
                         <div className={`companion-msg-avatar ${mood.toneClass}`} aria-hidden="true">
@@ -838,15 +1067,16 @@ export function CompanionView(props: CompanionViewProps) {
                     </div>
                   );
                 })}
-              {isRunning && (
-                <div className="companion-typing">
-                  <Loader2 size={13} className="spin" />
-                  <span>{companionName} 正在想怎么回复你…</span>
-                </div>
-              )}
-              <div ref={streamEndRef} />
-            </div>
-          )}
+                {isRunning && (
+                  <div className="companion-typing">
+                    <Loader2 size={13} className="spin" />
+                    <span>{companionName} 正在想怎么回复你…</span>
+                  </div>
+                )}
+                <div ref={streamEndRef} />
+              </div>
+            )}
+          </div>
         </div>
 
         <footer className="companion-composer-wrap">

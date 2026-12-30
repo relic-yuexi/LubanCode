@@ -114,6 +114,31 @@ export function Sidebar(props: SidebarProps) {
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renameBusy, setRenameBusy] = useState(false);
+  const [sidebarFilter, setSidebarFilter] = useState('');
+
+  const normalizedFilter = sidebarFilter.trim().toLowerCase();
+  const visibleGroups = normalizedFilter
+    ? groups
+        .map((g) => {
+          const wsMatch =
+            (g.workspace.displayName || '').toLowerCase().includes(normalizedFilter) ||
+            (g.workspace.rootPath || '').toLowerCase().includes(normalizedFilter);
+          if (wsMatch) return g;
+          const matchedThreads = g.threads.filter((t) => {
+            const label = (t.title || t.firstUserText || t.threadId || '').toLowerCase();
+            return label.includes(normalizedFilter);
+          });
+          if (matchedThreads.length === 0) return null;
+          return { ...g, threads: matchedThreads };
+        })
+        .filter((g): g is WorkspaceGroup => g !== null)
+    : groups;
+  const visibleUngrouped = normalizedFilter
+    ? ungroupedThreads.filter((t) => {
+        const label = (t.title || t.firstUserText || t.threadId || '').toLowerCase();
+        return label.includes(normalizedFilter);
+      })
+    : ungroupedThreads;
 
   const beginRename = (ws: WorkspaceSummary) => {
     setRenamingKey(ws.workspaceKey);
@@ -309,6 +334,37 @@ export function Sidebar(props: SidebarProps) {
             </button>
           </div>
 
+          {(groups.length > 0 || ungroupedThreads.length > 0) && (
+            <div className="sidebar-filter-box">
+              <Search size={12} className="text-muted shrink-0" />
+              <input
+                type="text"
+                className="sidebar-filter-input"
+                value={sidebarFilter}
+                onChange={(e) => setSidebarFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && sidebarFilter) {
+                    e.preventDefault();
+                    setSidebarFilter('');
+                  }
+                }}
+                placeholder="筛选项目或对话…"
+                aria-label="筛选项目或对话"
+              />
+              {sidebarFilter && (
+                <button
+                  type="button"
+                  className="icon-btn-xs"
+                  onClick={() => setSidebarFilter('')}
+                  title="清空筛选"
+                  aria-label="清空筛选"
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          )}
+
           {groups.length === 0 && ungroupedThreads.length === 0 ? (
             <button
               type="button"
@@ -318,10 +374,14 @@ export function Sidebar(props: SidebarProps) {
               <FolderPlus size={14} />
               <span>添加项目</span>
             </button>
+          ) : visibleGroups.length === 0 && visibleUngrouped.length === 0 ? (
+            <div className="sidebar-filter-empty text-muted">没有匹配的项目或对话</div>
           ) : (
             <div className="workspace-tree">
-              {groups.map(({ workspace: ws, threads, runningCount, pendingCount }) => {
-                const collapsed = Boolean(collapsedWorkspaces[ws.workspaceKey]);
+              {visibleGroups.map(({ workspace: ws, threads, runningCount, pendingCount }) => {
+                const collapsed = normalizedFilter
+                  ? false
+                  : Boolean(collapsedWorkspaces[ws.workspaceKey]);
                 const isSelected = selectedWorkspaceKey === ws.workspaceKey;
                 return (
                   <div
@@ -491,15 +551,15 @@ export function Sidebar(props: SidebarProps) {
                 );
               })}
 
-              {ungroupedThreads.length > 0 && (
+              {visibleUngrouped.length > 0 && (
                 <div className="ws-group">
-                  {groups.length > 0 && (
+                  {visibleGroups.length > 0 && (
                     <div className="ws-row ws-row-static">
                       <span className="sb-section-title">对话</span>
                     </div>
                   )}
                   <div className="ws-threads ws-threads-flat">
-                    {ungroupedThreads.map((t) => {
+                    {visibleUngrouped.map((t) => {
                       const active = focusedThreadId === t.threadId;
                       const label = t.title || t.firstUserText || t.threadId.slice(0, 14);
                       const relTime = formatRelativeTime(
