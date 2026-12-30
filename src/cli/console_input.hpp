@@ -449,6 +449,7 @@ void SetPromptHistoryProvider(PromptHistoryProvider provider);
 struct ComposerStashSnapshot {
     bool has = false;
     std::string text;
+    LineEditorCore::DraftSnapshot draft;
     int target_task_id = 0;
     std::string cwd;
 };

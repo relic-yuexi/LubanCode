@@ -4,16 +4,29 @@
 
 #include <algorithm>
 #include <cctype>
+#include <set>
 #include <utility>
 
 #include "cli/grapheme.hpp"
 #include "cli/i18n.hpp"
+#include "cli/image_input.hpp"
 
 namespace lubancode::cli {
 
 namespace {
 
 constexpr char32_t kPasteTokenBase = 0xF0000;
+constexpr char32_t kPasteTokenLimit = 0xFFFFE;
+constexpr char32_t kImageTokenBase = 0x100000;
+constexpr char32_t kImageTokenLimit = 0x10FFFE;
+
+bool IsPasteToken(char32_t c) {
+    return c >= kPasteTokenBase && c < kPasteTokenLimit;
+}
+
+bool IsImageToken(char32_t c) {
+    return c >= kImageTokenBase && c < kImageTokenLimit;
+}
 
 // @ 提及词元的终点标点(与 cli/mention_menu.cpp 的 IsMentionBoundary 同一
 // 口径,路径里不会出现的逗号顿号闭括号这批;'.' 不算——路径自己带点)。
@@ -533,7 +546,7 @@ void LineEditorCore::BeginLine(bool composer) {
 
 void LineEditorCore::ResetHistoryBrowsing() {
     history_index_.reset();
-    draft_.clear();
+    draft_ = HistoryEntry{};
 }
 
 void LineEditorCore::ClearBuffer() {
@@ -542,6 +555,8 @@ void LineEditorCore::ClearBuffer() {
     col_ = 0;
     pasted_contents_.clear();
     paste_run_.reset();
+    image_attachments_.clear();
+    pending_dedup_index_.reset();
 }
 
 void LineEditorCore::LoadJoined(const std::u32string& joined) {
@@ -549,6 +564,17 @@ void LineEditorCore::LoadJoined(const std::u32string& joined) {
     lines_ = SplitJoined(joined);
     row_ = lines_.size() - 1;
     col_ = lines_[row_].size();
+    PruneUnreferencedImages();
+}
+
+void LineEditorCore::LoadHistoryEntry(const HistoryEntry& entry) {
+    paste_run_.reset();
+    pasted_contents_ = entry.pasted_contents;
+    image_attachments_ = entry.image_attachments;
+    lines_ = SplitJoined(entry.raw_joined);
+    row_ = lines_.size() - 1;
+    col_ = lines_[row_].size();
+    PruneUnreferencedImages();
 }
 
 void LineEditorCore::LoadText(const std::u32string& joined) {
@@ -556,6 +582,7 @@ void LineEditorCore::LoadText(const std::u32string& joined) {
     tab_cycle_.reset();
     menu_selection_.reset();
     ResetHistoryBrowsing();
+    TryFoldInlineImagesInBuffer();
 }
 
 void LineEditorCore::LoadTextWithCursor(const std::u32string& joined, std::size_t cursor) {
@@ -564,14 +591,12 @@ void LineEditorCore::LoadTextWithCursor(const std::u32string& joined, std::size_
     menu_selection_.reset();
     ResetHistoryBrowsing();
     if (cursor > joined.size()) {
-        cursor = joined.size();  // 末尾(行数-1 的行尾)已是缺省,钳界即可
-        return;
+        cursor = joined.size();
     }
-    // 拼接串下标 -> (row, col):逐行走,越过一行要跨过它 + 换行符。
     std::size_t row = 0;
     std::size_t col = cursor;
     for (; row + 1 < lines_.size(); ++row) {
-        const std::size_t step = lines_[row].size() + 1;  // 行内容 + '\n'
+        const std::size_t step = lines_[row].size() + 1;
         if (col < step) {
             break;
         }
@@ -582,6 +607,302 @@ void LineEditorCore::LoadTextWithCursor(const std::u32string& joined, std::size_
     }
     row_ = row;
     col_ = (std::min)(col, lines_[row_].size());
+    TryFoldInlineImagesInBuffer();
+}
+
+agent::UserImageStore& LineEditorCore::EffectiveImageStore() const {
+    return image_store_ != nullptr ? *image_store_ : agent::DefaultUserImageStore();
+}
+
+std::optional<std::size_t> LineEditorCore::FindActiveImageSlotBySha(
+    std::string_view sha256) const {
+    if (sha256.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& line : lines_) {
+        for (char32_t c : line) {
+            if (!IsImageToken(c)) {
+                continue;
+            }
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < image_attachments_.size() && image_attachments_[slot].sha256 == sha256) {
+                return slot;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+int LineEditorCore::AllocateNextImageDisplayIndex() const {
+    std::set<int> used;
+    for (const auto& line : lines_) {
+        for (char32_t c : line) {
+            if (!IsImageToken(c)) {
+                continue;
+            }
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < image_attachments_.size() && image_attachments_[slot].display_index > 0) {
+                used.insert(image_attachments_[slot].display_index);
+            }
+        }
+    }
+    int candidate = 1;
+    while (used.count(candidate) != 0) {
+        ++candidate;
+    }
+    return candidate;
+}
+
+void LineEditorCore::PruneUnreferencedImages() {
+    if (image_attachments_.empty()) {
+        return;
+    }
+    bool any_active = false;
+    std::vector<bool> referenced(image_attachments_.size(), false);
+    for (const auto& line : lines_) {
+        for (char32_t c : line) {
+            if (!IsImageToken(c)) {
+                continue;
+            }
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < referenced.size()) {
+                referenced[slot] = true;
+                any_active = true;
+            }
+        }
+    }
+    if (!any_active) {
+        image_attachments_.clear();
+        return;
+    }
+    for (std::size_t i = 0; i < referenced.size(); ++i) {
+        if (!referenced[i]) {
+            image_attachments_[i] = EditorImageAttachment{};
+            image_attachments_[i].display_index = 0;
+        }
+    }
+}
+
+std::vector<EditorImageAttachment> LineEditorCore::ActiveImageAttachments() const {
+    std::vector<EditorImageAttachment> active;
+    std::set<std::size_t> seen_slots;
+    for (const auto& line : lines_) {
+        for (char32_t c : line) {
+            if (!IsImageToken(c)) {
+                continue;
+            }
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < image_attachments_.size() &&
+                image_attachments_[slot].display_index > 0 &&
+                !image_attachments_[slot].sha256.empty() &&
+                seen_slots.insert(slot).second) {
+                active.push_back(image_attachments_[slot]);
+            }
+        }
+    }
+    return active;
+}
+
+std::vector<agent::BoundImageAttachment> LineEditorCore::ActiveBoundAttachments() const {
+    std::vector<agent::BoundImageAttachment> out;
+    for (const auto& item : ActiveImageAttachments()) {
+        out.push_back(agent::BoundImageAttachment{
+            item.display_index, item.sha256, item.filename, item.media_type,
+            item.width, item.height, item.byte_size});
+    }
+    return out;
+}
+
+AttachImageResult LineEditorCore::InsertImageAttachment(const agent::CachedUserImage& image,
+                                                        bool append_trailing_space) {
+    if (const auto existing_slot = FindActiveImageSlotBySha(image.sha256);
+        existing_slot.has_value()) {
+        const int existing_idx = image_attachments_[*existing_slot].display_index;
+        pending_dedup_index_ = existing_idx;
+        return AttachImageResult{false, true, existing_idx};
+    }
+    if (image_attachments_.size() >= static_cast<std::size_t>(kImageTokenLimit - kImageTokenBase)) {
+        return AttachImageResult{};
+    }
+    const int display_idx = AllocateNextImageDisplayIndex();
+    const std::size_t slot = image_attachments_.size();
+    image_attachments_.push_back(EditorImageAttachment{
+        display_idx, image.sha256, image.filename, image.media_type,
+        image.width, image.height, image.byte_size});
+    const char32_t tok = kImageTokenBase + static_cast<char32_t>(slot);
+    lines_[row_].insert(col_, 1, tok);
+    ++col_;
+    if (append_trailing_space) {
+        if (col_ >= lines_[row_].size() || lines_[row_][col_] != U' ') {
+            lines_[row_].insert(col_, 1, U' ');
+            ++col_;
+        } else {
+            ++col_;
+        }
+    }
+    tab_cycle_.reset();
+    menu_selection_.reset();
+    focus_mode_ = false;
+    ResetHistoryBrowsing();
+    return AttachImageResult{true, false, display_idx};
+}
+
+std::optional<MentionToken> LineEditorCore::CurrentMentionToken() const {
+    if (row_ >= lines_.size()) {
+        return std::nullopt;
+    }
+    return FindMentionToken(lines_[row_], col_);
+}
+
+bool LineEditorCore::ReplaceActiveMentionWithText(const std::string& insertion) {
+    const auto token = CurrentMentionToken();
+    if (!token.has_value()) {
+        return false;
+    }
+    const std::u32string ins32 = Utf8ToUtf32(insertion);
+    lines_[row_].replace(token->start, token->end - token->start, ins32);
+    col_ = token->start + ins32.size();
+    tab_cycle_.reset();
+    menu_selection_.reset();
+    ResetHistoryBrowsing();
+    PruneUnreferencedImages();
+    return true;
+}
+
+AttachImageResult LineEditorCore::ReplaceActiveMentionWithImage(
+    const agent::CachedUserImage& image, bool append_trailing_space) {
+    const auto token = CurrentMentionToken();
+    if (!token.has_value()) {
+        return InsertImageAttachment(image, append_trailing_space);
+    }
+    lines_[row_].erase(token->start, token->end - token->start);
+    col_ = token->start;
+    PruneUnreferencedImages();
+    const auto res = InsertImageAttachment(image, append_trailing_space);
+    if (res.deduplicated && col_ > 0 && col_ == lines_[row_].size() &&
+        lines_[row_][col_ - 1] == U' ') {
+        // 去重移除了重复 @路径后不留多余孤立尾空格。
+    }
+    return res;
+}
+
+void LineEditorCore::InsertPlainText(std::string_view utf8_text) {
+    if (utf8_text.empty()) {
+        return;
+    }
+    const std::u32string decoded = Utf8ToUtf32(std::string(utf8_text));
+    for (char32_t c : decoded) {
+        if (c == U'\r') {
+            continue;
+        }
+        if (c == U'\n') {
+            InsertNewLine();
+        } else {
+            lines_[row_].insert(col_, 1, c);
+            ++col_;
+        }
+    }
+    ResetHistoryBrowsing();
+}
+
+void LineEditorCore::TryFoldInlineImagesOnRow(std::size_t r) {
+    if (!composer_ || !auto_fold_inline_images_ || r >= lines_.size()) {
+        return;
+    }
+    // 单行 slash 命令编辑中(如 `/image ...`)不在半途改写命令行。
+    if (lines_.size() == 1 && !lines_[0].empty() && lines_[0].front() == U'/') {
+        return;
+    }
+    if (lines_[r].find(U'@') == std::u32string::npos) {
+        return;
+    }
+
+    // 逐码点编码 UTF-8 并建立精确的 byte_offset -> u32_index 映射,保护同行已有的私有区 token。
+    std::string raw_utf8;
+    raw_utf8.reserve(lines_[r].size() * 4);
+    std::vector<std::size_t> byte_to_u32;
+    byte_to_u32.reserve(lines_[r].size() * 4 + 1);
+    for (std::size_t i = 0; i < lines_[r].size(); ++i) {
+        std::u32string single(1, lines_[r][i]);
+        const std::string encoded = Utf32ToUtf8(single);
+        for (std::size_t b = 0; b < encoded.size(); ++b) {
+            byte_to_u32.push_back(i);
+        }
+        raw_utf8 += encoded;
+    }
+    byte_to_u32.push_back(lines_[r].size());
+
+    const std::vector<InlineImageSpan> spans = FindInlineImageSpans(raw_utf8);
+    if (spans.empty()) {
+        return;
+    }
+
+    std::ptrdiff_t delta = 0;
+    for (const auto& sp : spans) {
+        if (sp.start >= byte_to_u32.size() || sp.end >= byte_to_u32.size() || sp.start >= sp.end) {
+            continue;
+        }
+        const std::size_t orig_u32_start = byte_to_u32[sp.start];
+        const std::size_t orig_u32_end = byte_to_u32[sp.end];
+        if (orig_u32_start >= orig_u32_end) {
+            continue;
+        }
+        const auto ingested = IngestImageAttachment(sp.path, &EffectiveImageStore());
+        if (!ingested.has_value()) {
+            // 文件尚不存在(可能仍在输入或拼写有误):保留原文供继续编辑,提交时若仍不存在再报错。
+            continue;
+        }
+
+        const std::size_t cur_start =
+            static_cast<std::size_t>(static_cast<std::ptrdiff_t>(orig_u32_start) + delta);
+        const std::size_t cur_end =
+            static_cast<std::size_t>(static_cast<std::ptrdiff_t>(orig_u32_end) + delta);
+        const std::size_t span_len = cur_end - cur_start;
+
+        if (const auto existing_slot = FindActiveImageSlotBySha(ingested->sha256);
+            existing_slot.has_value()) {
+            pending_dedup_index_ = image_attachments_[*existing_slot].display_index;
+            lines_[r].erase(cur_start, span_len);
+            if (r == row_) {
+                if (col_ >= cur_end) {
+                    col_ -= span_len;
+                } else if (col_ > cur_start) {
+                    col_ = cur_start;
+                }
+            }
+            delta -= static_cast<std::ptrdiff_t>(span_len);
+            continue;
+        }
+
+        if (image_attachments_.size() >=
+            static_cast<std::size_t>(kImageTokenLimit - kImageTokenBase)) {
+            break;
+        }
+        const int display_idx = AllocateNextImageDisplayIndex();
+        const std::size_t slot = image_attachments_.size();
+        image_attachments_.push_back(EditorImageAttachment{
+            display_idx, ingested->sha256, ingested->filename, ingested->media_type,
+            ingested->width, ingested->height, ingested->byte_size});
+        const char32_t tok = kImageTokenBase + static_cast<char32_t>(slot);
+        lines_[r].replace(cur_start, span_len, 1, tok);
+        if (r == row_) {
+            if (col_ >= cur_end) {
+                col_ = col_ - span_len + 1;
+            } else if (col_ > cur_start) {
+                col_ = cur_start + 1;
+            }
+        }
+        delta += 1 - static_cast<std::ptrdiff_t>(span_len);
+    }
+}
+
+void LineEditorCore::TryFoldInlineImagesInBuffer() {
+    if (!composer_ || !auto_fold_inline_images_) {
+        return;
+    }
+    for (std::size_t r = 0; r < lines_.size(); ++r) {
+        TryFoldInlineImagesOnRow(r);
+    }
 }
 
 LineEditorCore::DraftSnapshot LineEditorCore::ExportDraft() const {
@@ -592,11 +913,12 @@ LineEditorCore::DraftSnapshot LineEditorCore::ExportDraft() const {
     DraftSnapshot out;
     out.text = Utf32ToUtf8(render.line);
     out.cursor_chars = static_cast<int>(render.cursor);
-    if (!pasted_contents_.empty()) {
+    if (!pasted_contents_.empty() || !image_attachments_.empty()) {
         out.raw_lines = lines_;
         out.raw_row = row_;
         out.raw_col = col_;
         out.pasted_contents = pasted_contents_;
+        out.image_attachments = image_attachments_;
     }
     return out;
 }
@@ -607,8 +929,10 @@ void LineEditorCore::ImportDraft(const DraftSnapshot& draft) {
         BeginLine(/*composer=*/true);
         return;
     }
-    if (!draft.pasted_contents.empty() && !draft.raw_lines.empty()) {
+    if ((!draft.pasted_contents.empty() || !draft.image_attachments.empty()) &&
+        !draft.raw_lines.empty()) {
         pasted_contents_ = draft.pasted_contents;
+        image_attachments_ = draft.image_attachments;
         paste_run_.reset();
         const std::string expanded_utf8 = Utf32ToUtf8(ExpandPasteTokens(JoinLines(draft.raw_lines)));
         if (expanded_utf8 == draft.text) {
@@ -619,11 +943,14 @@ void LineEditorCore::ImportDraft(const DraftSnapshot& draft) {
             menu_selection_.reset();
             focus_mode_ = false;
             ResetHistoryBrowsing();
+            PruneUnreferencedImages();
             return;
         }
         pasted_contents_.clear();
+        image_attachments_.clear();
     }
     pasted_contents_.clear();
+    image_attachments_.clear();
     paste_run_.reset();
     focus_mode_ = false;
     const std::u32string decoded = Utf8ToUtf32(draft.text);
@@ -638,15 +965,17 @@ void LineEditorCore::InsertChar(char32_t ch) {
     lines_[row_].insert(col_, 1, ch);
     ++col_;
     ResetHistoryBrowsing();
+    if (!IsPasteToken(ch) && !IsImageToken(ch)) {
+        TryFoldInlineImagesOnRow(row_);
+    }
 }
 
 void LineEditorCore::InsertPaste(const std::string& text, std::size_t replace_before) {
     if (replace_before > 0) {
-        // ConPTY 已把 paste 首行逐字送进编辑器，直到回车才露出它是粘贴。
-        // 这些字都在当前行、紧贴光标；先原位撤下，再换成完整附件 token。
         const std::size_t erase_count = std::min(replace_before, col_);
         lines_[row_].erase(col_ - erase_count, erase_count);
         col_ -= erase_count;
+        PruneUnreferencedImages();
     }
     std::string normalized;
     normalized.reserve(text.size());
@@ -660,6 +989,32 @@ void LineEditorCore::InsertPaste(const std::string& text, std::size_t replace_be
             normalized += text[i];
         }
     }
+
+    // 终端拖拽图片 / Finder 粘贴图片路径识别:整段粘贴对应 1..N 个真实图片文件时,
+    // 自动入缓存并转为 [Image #N] 占位符,不插入冗长绝对路径,也不自动提交。
+    if (composer_ && auto_fold_inline_images_ && !paste_run_.has_value()) {
+        const std::vector<std::string> dropped = ParseDroppedImagePaths(normalized);
+        if (!dropped.empty()) {
+            bool attached_any_before = false;
+            for (const std::string& path : dropped) {
+                const auto cached = IngestImageAttachment(path, &EffectiveImageStore());
+                if (!cached.has_value()) {
+                    continue;
+                }
+                if (attached_any_before && col_ > 0 && lines_[row_][col_ - 1] != U' ') {
+                    lines_[row_].insert(col_, 1, U' ');
+                    ++col_;
+                }
+                const auto res = InsertImageAttachment(*cached, /*append_trailing_space=*/false);
+                if (res.attached) {
+                    attached_any_before = true;
+                }
+            }
+            ResetHistoryBrowsing();
+            return;
+        }
+    }
+
     const std::u32string decoded = Utf8ToUtf32(normalized);
     if (decoded.empty()) {
         return;
@@ -673,7 +1028,10 @@ void LineEditorCore::InsertPaste(const std::string& text, std::size_t replace_be
         return;
     }
 
-    if (decoded.size() <= kLargePasteCharThreshold || pasted_contents_.size() >= 0xFFFE) {
+    if (decoded.size() <= kLargePasteCharThreshold ||
+        pasted_contents_.size() >= static_cast<std::size_t>(kPasteTokenLimit - kPasteTokenBase)) {
+        const bool saved_auto_fold = auto_fold_inline_images_;
+        auto_fold_inline_images_ = false;
         for (const char32_t c : decoded) {
             if (c == U'\n') {
                 InsertNewLine();
@@ -681,6 +1039,8 @@ void LineEditorCore::InsertPaste(const std::string& text, std::size_t replace_be
                 InsertChar(c);
             }
         }
+        auto_fold_inline_images_ = saved_auto_fold;
+        TryFoldInlineImagesInBuffer();
         return;
     }
     const char32_t token = kPasteTokenBase + static_cast<char32_t>(pasted_contents_.size());
@@ -693,13 +1053,20 @@ void LineEditorCore::InsertPaste(const std::string& text, std::size_t replace_be
 std::u32string LineEditorCore::ExpandPasteTokens(const std::u32string& text) const {
     std::u32string out;
     for (const char32_t c : text) {
-        const std::size_t index = c >= kPasteTokenBase ? static_cast<std::size_t>(c - kPasteTokenBase)
-                                                       : pasted_contents_.size();
-        if (index < pasted_contents_.size()) {
-            out += pasted_contents_[index];
-        } else {
-            out += c;
+        if (IsPasteToken(c)) {
+            const std::size_t index = static_cast<std::size_t>(c - kPasteTokenBase);
+            if (index < pasted_contents_.size()) {
+                out += pasted_contents_[index];
+                continue;
+            }
+        } else if (IsImageToken(c)) {
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < image_attachments_.size() && image_attachments_[slot].display_index > 0) {
+                out += AsciiToU32(FormatImagePlaceholder(image_attachments_[slot].display_index));
+                continue;
+            }
         }
+        out += c;
     }
     return out;
 }
@@ -707,13 +1074,20 @@ std::u32string LineEditorCore::ExpandPasteTokens(const std::u32string& text) con
 std::u32string LineEditorCore::DisplayPasteTokens(const std::u32string& text) const {
     std::u32string out;
     for (const char32_t c : text) {
-        const std::size_t index = c >= kPasteTokenBase ? static_cast<std::size_t>(c - kPasteTokenBase)
-                                                       : pasted_contents_.size();
-        if (index < pasted_contents_.size()) {
-            out += Utf8ToUtf32(trf("input.pasted_content", pasted_contents_[index].size()));
-        } else {
-            out += c;
+        if (IsPasteToken(c)) {
+            const std::size_t index = static_cast<std::size_t>(c - kPasteTokenBase);
+            if (index < pasted_contents_.size()) {
+                out += Utf8ToUtf32(trf("input.pasted_content", pasted_contents_[index].size()));
+                continue;
+            }
+        } else if (IsImageToken(c)) {
+            const std::size_t slot = static_cast<std::size_t>(c - kImageTokenBase);
+            if (slot < image_attachments_.size() && image_attachments_[slot].display_index > 0) {
+                out += AsciiToU32(FormatImagePlaceholder(image_attachments_[slot].display_index));
+                continue;
+            }
         }
+        out += c;
     }
     return out;
 }
@@ -725,17 +1099,26 @@ void LineEditorCore::InsertNewLine() {
     ++row_;
     col_ = 0;
     ResetHistoryBrowsing();
+    if (row_ > 0) {
+        TryFoldInlineImagesOnRow(row_ - 1);
+    }
 }
 
-void LineEditorCore::DeleteBackward() {    if (col_ > 0) {
-        // 0.30.x @ 提及词元整枚删:光标恰在词元尾(删一个字会留下半个词
-        // 元)时整枚拿走;光标在词元中间(正改查询)仍是普通退格。词元
-        // 由前向解析定位(与 mention_menu 同一套判定:'@' 在词首、后随
-        // 非空白段;@<...> 形式闭角收口,内容允许空白)。
+void LineEditorCore::DeleteBackward() {
+    if (col_ > 0) {
+        // 图片占位符 [Image #N] 作为不可拆分原子单元:Backspace 一次整枚删除,并同步更新待发送附件。
+        if (IsImageToken(lines_[row_][col_ - 1])) {
+            lines_[row_].erase(col_ - 1, 1);
+            --col_;
+            PruneUnreferencedImages();
+            ResetHistoryBrowsing();
+            return;
+        }
+        // 0.30.x @ 提及词元整枚删:光标恰在词元尾时整枚拿走;光标在词元中间仍是普通退格。
         const std::u32string& line = lines_[row_];
         for (std::size_t at = 0; at < col_; ++at) {
             if (line[at] != U'@' || (at > 0 && line[at - 1] != U' ' && line[at - 1] != U'\t')) {
-                continue;  // 不在词首的 '@' 是正文
+                continue;
             }
             std::size_t end = at + 1;
             if (end < line.size() && line[end] == U'<') {
@@ -743,11 +1126,9 @@ void LineEditorCore::DeleteBackward() {    if (col_ > 0) {
                 if (close != std::u32string::npos) {
                     end = close + 1;
                 } else {
-                    continue;  // 闭角没配上的还在编辑,不算完整词元
+                    continue;
                 }
             } else {
-                // 词元终点与 mention_menu 的 IsMentionBoundary 同一套口径
-                // (空白 + 逗号顿号这类路径里不会出现的标点),两边一起改。
                 while (end < line.size() && line[end] != U' ' && line[end] != U'\t' &&
                        !MentionBoundaryChar(line[end])) {
                     ++end;
@@ -756,23 +1137,21 @@ void LineEditorCore::DeleteBackward() {    if (col_ > 0) {
             if (end == col_) {
                 lines_[row_].erase(at, end - at);
                 col_ = at;
+                PruneUnreferencedImages();
                 ResetHistoryBrowsing();
                 return;
             }
         }
-        // 普通退格按整簇删(Unicode emoji 治理单 P1):光标前一簇整枚拿
-        // 走——👨‍👩‍👧‍👦 一次退干净,组合重音 é 不会只删掉不可独立显示
-        // 的重音留下裸 e。@ 词元整删在上面的前向扫描里,优先级更高。
         const std::size_t prev = PrevGraphemeBoundary(lines_[row_], col_);
         lines_[row_].erase(prev, col_ - prev);
         col_ = prev;
+        PruneUnreferencedImages();
         ResetHistoryBrowsing();
         return;
     }
     if (row_ == 0) {
-        return;  // 整个 composer 的开头,退无可退——跟单行时代行首退格一个样,什么都不发生
+        return;
     }
-    // 行首退格:把这一行整个并进上一行,光标落在缝合点上。
     col_ = lines_[row_ - 1].size();
     lines_[row_ - 1] += lines_[row_];
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row_));
@@ -786,24 +1165,24 @@ void LineEditorCore::MoveHistory(bool up) {
             return;
         }
         if (!history_index_.has_value()) {
-            draft_ = JoinLines(lines_);
+            draft_ = HistoryEntry{JoinLines(lines_), pasted_contents_, image_attachments_};
             history_index_ = 0;
         } else if (*history_index_ + 1 < history_.size()) {
             ++(*history_index_);
         } else {
-            return;  // 已经翻到最老的一条,到头了
+            return;
         }
-        LoadJoined(history_[history_.size() - 1 - *history_index_]);
+        LoadHistoryEntry(history_[history_.size() - 1 - *history_index_]);
     } else {
         if (!history_index_.has_value()) {
-            return;  // 已经在底部,没什么好往下翻的
+            return;
         }
         if (*history_index_ == 0) {
-            LoadJoined(draft_);
+            LoadHistoryEntry(draft_);
             history_index_.reset();
         } else {
             --(*history_index_);
-            LoadJoined(history_[history_.size() - 1 - *history_index_]);
+            LoadHistoryEntry(history_[history_.size() - 1 - *history_index_]);
         }
     }
 }
@@ -981,6 +1360,11 @@ RenderState LineEditorCore::BuildRenderState(bool submitted, bool cleared, bool 
     state.mode_changed = mode_changed;
     state.mode = confirm_mode_;
     state.focus_active = focus_mode_;
+    state.active_images = ActiveImageAttachments();
+    if (pending_dedup_index_.has_value()) {
+        state.deduplicated_image_index = pending_dedup_index_;
+        pending_dedup_index_.reset();
+    }
 
     // UI-A:提示区只在"composer 恰好一行、且以 / 开头"时出现;多行时 / 是
     // 正文,不当命令,不出提示。
@@ -1223,20 +1607,24 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             break;
         case KeyKind::Left:
             if (col_ > 0) {
-                // 按整簇左移:光标从不在 👩‍💻 的七个码点中间停——一步跨
-                // 完一个用户看见的字(Unicode emoji 治理单 P1)。
-                col_ = PrevGraphemeBoundary(lines_[row_], col_);
+                if (IsImageToken(lines_[row_][col_ - 1])) {
+                    --col_;
+                } else {
+                    col_ = PrevGraphemeBoundary(lines_[row_], col_);
+                }
             } else if (row_ > 0) {
-                // 行首再按左:跨过行边界,落到上一行行尾。
                 --row_;
                 col_ = lines_[row_].size();
             }
             break;
         case KeyKind::Right:
             if (col_ < lines_[row_].size()) {
-                col_ = NextGraphemeBoundary(lines_[row_], col_);
+                if (IsImageToken(lines_[row_][col_])) {
+                    ++col_;
+                } else {
+                    col_ = NextGraphemeBoundary(lines_[row_], col_);
+                }
             } else if (row_ + 1 < lines_.size()) {
-                // 行尾再按右:落到下一行行首。
                 ++row_;
                 col_ = 0;
             }
@@ -1248,10 +1636,6 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             col_ = lines_[row_].size();  // 当前行行尾
             break;
         case KeyKind::Up:
-            // UI-A 的取舍:光标不在第一行,就是行间移动;在第一行,才翻历史。
-            // 单行 composer 恒在"第一行",跟升级前"上键=翻历史"完全一致;
-            // 多行时规则统一("第一行再上=翻历史"),不用记"多行就翻不了
-            // 历史"这种特例——翻走了 draft 也存着,Down 到底就回来,不丢字。
             if (row_ > 0) {
                 --row_;
                 col_ = std::min(col_, lines_[row_].size());
@@ -1265,10 +1649,6 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
                 col_ = std::min(col_, lines_[row_].size());
             } else if (menu_select_enabled_ && lines_.size() == 1 && !lines_[0].empty() &&
                        lines_[0].front() == U'/') {
-                // 0.16.0:单行、以 / 开头、候选非空——↓ 进入菜单选择态,选中
-                // 第一条。候选为空(比如 /zzz)不进菜单,↓ 保持翻历史的老
-                // 语义;多行 composer 里 / 是正文,走不到这个分支(上面的
-                // 行间移动先接住了)。
                 const std::u32string word = CurrentWord(lines_[0]);
                 std::vector<std::string> matches = MatchingCandidateNames(word);
                 if (!matches.empty()) {
@@ -1281,10 +1661,6 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             }
             break;
         case KeyKind::Tab:
-            // 0.17.0 键位矫正:composer 整个为空时,Tab 进入焦点态、顺带发
-            // 一个"选最近条目"的焦点请求(focus_move=+1,应用层起手落在最近
-            // 一条上);之后的移动全在上面的焦点态分支里。有内容时补全/轮转
-            // 职责一字不变。
             if (composer_ && lines_.size() == 1 && lines_[0].empty()) {
                 focus_mode_ = true;
                 RenderState state = BuildRenderState(false, false, false, false);
@@ -1294,10 +1670,6 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             HandleTab();
             break;
         case KeyKind::ShiftTab:
-            // 0.17.0 键位矫正:Shift+Tab 任何时候都是切确认档(跟常驻状态行
-            // 的 "shift+tab 切换" 提示一致)——UI-D 曾把空 composer 的这一下
-            // 划给焦点导航,害得切档要先打个字,改回来。焦点态内的
-            // Shift+Tab(往新走)在上面的焦点态分支里,走不到这儿。
             confirm_mode_ = NextConfirmMode(confirm_mode_);
             return BuildRenderState(false, false, false, true);
         case KeyKind::Enter: {
@@ -1306,20 +1678,20 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             if (composer_ && AllWhitespace(expanded)) {
                 break;  // UI-A:空 composer(全空白)不发送,原地不动
             }
+            std::vector<agent::BoundImageAttachment> submitted_images = ActiveBoundAttachments();
+            if (!submitted_images.empty()) {
+                EffectiveImageStore().BindSubmission(Utf32ToUtf8(expanded), submitted_images);
+            }
             if (!expanded.empty()) {
-                history_.push_back(expanded);
+                history_.push_back(HistoryEntry{joined, pasted_contents_, image_attachments_});
                 if (history_.size() > kHistoryCapacity) {
                     history_.erase(history_.begin());
                 }
             }
-            // Codex 的占位符只活在 composer：提交时展开，历史回显也留下
-            // 全文。短 paste 本来就是明文；大 paste 到这里才从 token 还原。
             std::vector<std::u32string> submitted_lines = SplitJoined(expanded);
             ClearBuffer();
             ResetHistoryBrowsing();
             RenderState state = BuildRenderState(true, false, false, false);
-            // 提交帧画的是"刚提交的完整内容"(终端层靠它把整段留在屏幕上),
-            // 不是清空后的缓冲;光标摆到末行末尾,终端层从那儿换行接下文。
             state.lines = submitted_lines;
             state.cursor_row = submitted_lines.size() - 1;
             state.cursor_col = submitted_lines.back().size();
@@ -1327,13 +1699,13 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
             state.cursor = expanded.size();
             state.cursor_display_col = DisplayWidth(submitted_lines.back());
             state.hint_lines.clear();
+            state.submitted_images = std::move(submitted_images);
             return state;
         }
         case KeyKind::CtrlC: {
             if (lines_.size() == 1 && lines_[0].empty()) {
                 return BuildRenderState(false, false, true, false);
             }
-            // 非空:清空整个 composer(所有行),留在同一次 ReadLine 里继续。
             ClearBuffer();
             ResetHistoryBrowsing();
             return BuildRenderState(false, true, false, false);
@@ -1341,15 +1713,14 @@ RenderState LineEditorCore::HandleKey(const KeyEvent& event) {
         case KeyKind::CtrlD:
             return BuildRenderState(false, false, true, false);
         case KeyKind::Delete:
-            // Del 键向前删除(Unicode emoji 治理单 §9.4):此前是显式
-            // no-op,"Home 后按 Delete 没反应"不是 Unicode 问题而是按键
-            // 没实现。生来就按字素簇删——光标右侧一个完整簇(附标/ZWJ/
-            // 肤色跟基础字同进同出),ASCII 与 emoji 走同一把尺。行尾的
-            // Del 把下一行并上来(与 Backspace 在行首并上一行对称);
-            // 整个 composer 的末尾按了没东西可删,保持不动。
             if (col_ < lines_[row_].size()) {
-                const std::size_t next = NextGraphemeBoundary(lines_[row_], col_);
-                lines_[row_].erase(col_, next - col_);
+                if (IsImageToken(lines_[row_][col_])) {
+                    lines_[row_].erase(col_, 1);
+                } else {
+                    const std::size_t next = NextGraphemeBoundary(lines_[row_], col_);
+                    lines_[row_].erase(col_, next - col_);
+                }
+                PruneUnreferencedImages();
             } else if (row_ + 1 < lines_.size()) {
                 lines_[row_] += lines_[row_ + 1];
                 lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row_) + 1);

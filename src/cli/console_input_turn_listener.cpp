@@ -899,6 +899,10 @@ void TurnInputListener::ThreadMain() {
                         RunStreamScreenPrintHook();  // 插打了整行,正文块的行数账作废(锁还攥着)
                     });
                 } else {
+                    const auto bound_images = editor.ActiveBoundAttachments();
+                    if (!bound_images.empty()) {
+                        agent::DefaultUserImageStore().BindSubmission(text, bound_images);
+                    }
                     steering.Enqueue(target, text);
                     // 用户排入待发消息也是"用户输入到了"(监督器单 P1-0):
                     // 叫醒睡在 agent_watch 等待里的 watcher,单子 §9.2。
@@ -938,6 +942,104 @@ void TurnInputListener::ThreadMain() {
         // 一下 Tab 照常补全,不受任何残留状态影响。
         if (key->kind == PK::Tab && editor.CurrentRenderState().line.empty()) {
             continue;
+        }
+
+        // 忙碌期输入框也支持 Ctrl+V 智能粘贴、Alt+V 贴图及 macOS ⌘+V 空 bracketed paste 贴图,
+        // 与空闲 composer 保持一致:有图插 [Image #N] 附件,无图粘贴文本。
+        const auto paste_stream_clip = [&](const platform::ClipboardImage& clip) -> bool {
+            static unsigned busy_paste_seq = 0;
+            const std::string ext = clip.extension.empty() ? "png" : clip.extension;
+            const auto cached = IngestClipboardImageAttachment(
+                std::span<const std::uint8_t>(clip.bytes.data(), clip.bytes.size()),
+                "clipboard-busy-" + std::to_string(++busy_paste_seq) + "." + ext);
+            if (!cached.has_value()) {
+                return false;
+            }
+            delete_armed = false;
+            (void)editor.InsertImageAttachment(*cached, /*append_trailing_space=*/false);
+            if (!editor.CurrentRenderState().line.empty() && StreamFooterEnabled()) {
+                const std::vector<int> ids = panel_ids_now();
+                if (!ids.empty() && PanelSessionSlot().SnapshotFor(ids).viewed_task_id == 0) {
+                    PanelSessionSlot().Reset();
+                }
+            }
+            refresh_footer();
+            return true;
+        };
+
+        if (key->kind == PK::Paste && key->text.empty() && platform::ClipboardHasImage()) {
+            std::string paste_error;
+            if (const auto clip = platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+                clip.has_value() && paste_stream_clip(*clip)) {
+                continue;
+            }
+        }
+
+        if (const auto chord = keymap::ChordFromKeyInput(*key); chord.has_value()) {
+            using keymap::ActionId;
+            const ActionId action =
+                keymap::ActiveKeymap().Lookup(keymap::KeyScope::Composer, *chord);
+            if (action == ActionId::ImagePasteClipboard) {
+                std::string paste_error;
+                const auto clip = platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+                if (!clip.has_value() || !paste_stream_clip(*clip)) {
+                    RunUiSync([&] {
+                        std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+                        EraseStreamFooterLocked();
+                        TermOut() << "\n"
+                                  << theme_.error
+                                  << trf("image.paste_failed",
+                                         paste_error.empty() ? std::string("图片格式校验失败")
+                                                             : paste_error)
+                                  << theme_.reset << "\n";
+                        TermOut().flush();
+                        RunStreamScreenPrintHook();
+                    });
+                    refresh_footer();
+                }
+                continue;
+            }
+            if (action == ActionId::ClipboardSmartPaste) {
+                if (platform::ClipboardHasImage()) {
+                    std::string paste_error;
+                    const auto clip = platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+                    if (!clip.has_value() || !paste_stream_clip(*clip)) {
+                        RunUiSync([&] {
+                            std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+                            EraseStreamFooterLocked();
+                            TermOut() << "\n"
+                                      << theme_.error
+                                      << trf("image.paste_failed",
+                                             paste_error.empty() ? std::string("图片格式校验失败")
+                                                                 : paste_error)
+                                      << theme_.reset << "\n";
+                            TermOut().flush();
+                            RunStreamScreenPrintHook();
+                        });
+                        refresh_footer();
+                    }
+                    continue;
+                }
+                std::string text_error;
+                const auto text = platform::ReadClipboardTextUtf8(text_error);
+                if (!text.has_value()) {
+                    RunUiSync([&] {
+                        std::lock_guard<std::mutex> stdout_lock(StdoutWriteMutex());
+                        EraseStreamFooterLocked();
+                        TermOut() << "\n"
+                                  << theme_.error << trf("clipboard.paste_text_failed", text_error)
+                                  << theme_.reset << "\n";
+                        TermOut().flush();
+                        RunStreamScreenPrintHook();
+                    });
+                    refresh_footer();
+                    continue;
+                }
+                delete_armed = false;
+                editor.HandleKey(KeyEvent::Paste(*text, 0));
+                refresh_footer();
+                continue;
+            }
         }
 
         // 其余按键统一喂编辑器(字符/粘贴/退格/左右/Home/End;非空的 Tab

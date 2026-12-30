@@ -32,6 +32,10 @@ agent::AgentRuntimeProfile BuildMainRuntimeProfile(const config::Config& config,
     profile.tool_batch_strategy =
         agent::ParseToolBatchStrategy(config.agent.tool_execution).value_or(agent::ToolBatchStrategy::Exclusive);
     profile.parallel_read_concurrency = agent::ClampParallelReadConcurrency(config.agent.parallel_read_concurrency);
+    profile.history_image_policy =
+        agent::ParseHistoryImagePolicy(config.agent.history_image_policy).value_or(agent::HistoryImagePolicy::Recent);
+    profile.history_image_recent_turns =
+        agent::ClampHistoryImageRecentTurns(config.agent.history_image_recent_turns);
     return profile;
 }
 

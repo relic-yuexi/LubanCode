@@ -3387,3 +3387,216 @@ TEST_CASE("stop_reason=tool_use 但无 ToolUseBlock 时按无工具收口,不续
     REQUIRE(backend.captured_requests.size() == 1);
     CHECK(backend.captured_requests.front().messages.back().role == api::Role::User);
 }
+
+#include "api/gemini/request.hpp"
+#include "api/responses/request.hpp"
+#include "app/runtime_profile.hpp"
+#include "config/config.hpp"
+
+namespace {
+
+std::size_t CountTransmittedImagesInRequest(const api::Request& req) {
+    std::size_t count = 0;
+    for (const auto& msg : req.messages) {
+        for (const auto& blk : msg.content) {
+            if (std::holds_alternative<api::ImageBlock>(blk)) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+}  // namespace
+
+TEST_CASE("历史图片生命周期策略: recent/current/always/adaptive、按需恢复原图、工具循环不断前缀与请求统计验账") {
+    const std::filesystem::path cache_dir =
+        std::filesystem::temp_directory_path() / "lubancode-loop-image-policy-tests";
+    std::filesystem::remove_all(cache_dir);
+    auto& store = agent::DefaultUserImageStore();
+    store.ClearForTest();
+    store.SetCacheDirOverride(cache_dir);
+
+    const std::vector<std::uint8_t> png_a{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I',  'H',  'D',  'R',
+        0x00, 0x00, 0x02, 0x80, 0x00, 0x00, 0x01, 0xe0,
+        0x11,
+    };
+    const auto cached_a = store.IngestBytes(png_a, "err_terminal.png", "image/png");
+    REQUIRE(cached_a.has_value());
+
+    // 1. recent(recent_turns=2) + 按需恢复原图 + 请求实际携带图片数与字节数验账
+    {
+        FakeBackend backend;
+        backend.scripts = {
+            TextOnlyScript("第一轮看图回答"),
+            TextOnlyScript("第二轮保留图片"),
+            TextOnlyScript("第三轮超出窗口省略为文本引用"),
+            TextOnlyScript("第四轮重新提及 [Image #1] 按需恢复原图"),
+        };
+        tools::ToolRegistry registry;
+        agent::AgentProfile profile;
+        profile.provider = "openai";
+        profile.request.model = "gpt-5";
+        profile.system_prompt = "sys";
+        profile.runtime.context_window_tokens = 128000;
+        profile.runtime.history_image_policy = agent::HistoryImagePolicy::Recent;
+        profile.runtime.history_image_recent_turns = 2;
+        agent::Agent loop(backend, registry, std::move(profile));
+
+        api::Message turn1;
+        turn1.role = api::Role::User;
+        api::ImageBlock img_block = agent::UserImageStore::ToImageBlock(*cached_a, 1);
+        img_block.description = "用户提供的终端报错截图";
+        turn1.content.push_back(std::move(img_block));
+        turn1.content.push_back(api::TextBlock{"[Image #1] 帮我分析这个报错"});
+
+        // 第一轮:1 张附加、1 张传输、0 张省略
+        REQUIRE(loop.Run(std::move(turn1), agent::TurnWiring{}).has_value());
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[0]) == 1);
+        CHECK(loop.last_image_stats().cached_images == 1);
+        CHECK(loop.last_image_stats().current_attached_images == 1);
+        CHECK(loop.last_image_stats().transmitted_images == 1);
+        CHECK(loop.last_image_stats().omitted_history_images == 0);
+        CHECK(loop.last_image_stats().payload_bytes == cached_a->base64_data.size());
+
+        // 第二轮(recent_turns=2 内):仍保留原图,不省略,cache_epoch 不断
+        const int epoch_before_turn2 = loop.cache_epoch();
+        REQUIRE(loop.Run("怎么解决？", agent::TurnWiring{}).has_value());
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[1]) == 1);
+        CHECK(loop.last_image_stats().current_attached_images == 0);
+        CHECK(loop.last_image_stats().transmitted_images == 1);
+        CHECK(loop.last_image_stats().omitted_history_images == 0);
+        CHECK(loop.cache_epoch() == epoch_before_turn2);
+
+        // 第三轮(距离第 1 轮已达第 3 轮 > recent_turns=2):历史原图降级为文本引用标记,0 张传输
+        REQUIRE(loop.Run("帮我修改代码", agent::TurnWiring{}).has_value());
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[2]) == 0);
+        CHECK(loop.last_image_stats().transmitted_images == 0);
+        CHECK(loop.last_image_stats().omitted_history_images == 1);
+        CHECK(loop.last_image_stats().payload_bytes == 0);
+        CHECK(loop.cache_epoch() == epoch_before_turn2 + 1);
+        // 检查降级后的文本标记包含编号与已有描述,不携带 Base64
+        const auto* degraded_text = std::get_if<api::TextBlock>(&backend.captured_requests[2].messages[0].content[0]);
+        REQUIRE(degraded_text != nullptr);
+        CHECK(degraded_text->text.find("[Image #1:") != std::string::npos);
+        CHECK(degraded_text->text.find("用户提供的终端报错截图") != std::string::npos);
+
+        const std::string debug_text = agent::FormatImageDebugStats(loop.last_image_stats());
+        CHECK(debug_text.find("Images: 1 cached / 0 attached / 0 transmitted") != std::string::npos);
+        CHECK(debug_text.find("Image payload: 0 KB") != std::string::npos);
+        CHECK(debug_text.find("History images omitted: 1") != std::string::npos);
+
+        // 第四轮:用户再次提及 [Image #1] -> 从本地 UserImageStore 按需恢复原图!
+        REQUIRE(loop.Run("请再对照一下 [Image #1] 里的报错行号", agent::TurnWiring{}).has_value());
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[3]) == 1);
+        CHECK(loop.last_image_stats().transmitted_images == 1);
+        CHECK(loop.last_image_stats().recovered_history_images == 1);
+        CHECK(loop.last_image_stats().omitted_history_images == 0);
+        const auto* recovered_img = std::get_if<api::ImageBlock>(&backend.captured_requests[3].messages[0].content[0]);
+        REQUIRE(recovered_img != nullptr);
+        CHECK(recovered_img->data == cached_a->base64_data);
+    }
+
+    // 2. current 策略(仅当前轮携带图片) + 同一轮内多步工具调用期间绝不中途剥离当轮图片
+    {
+        FakeBackend backend;
+        backend.scripts = {
+            ToolUseScript("t_1", "echo_tool"),
+            TextOnlyScript("工具跑完继续看当轮图"),
+            TextOnlyScript("下一轮 current 策略立即省略历史图"),
+        };
+        tools::ToolRegistry registry;
+        registry.Register(std::make_unique<FakeTool>("echo_tool", tools::Tool::Result{"ok", false}, false));
+
+        agent::AgentProfile profile;
+        profile.provider = "anthropic";
+        profile.request.model = "claude-sonnet";
+        profile.system_prompt = "sys";
+        profile.runtime.context_window_tokens = 128000;
+        profile.runtime.history_image_policy = agent::HistoryImagePolicy::Current;
+        agent::Agent loop(backend, registry, std::move(profile));
+
+        api::Message turn1;
+        turn1.role = api::Role::User;
+        turn1.content.push_back(agent::UserImageStore::ToImageBlock(*cached_a, 1));
+        turn1.content.push_back(api::TextBlock{"[Image #1] 调工具排查"});
+        REQUIRE(loop.Run(std::move(turn1), agent::TurnWiring{}).has_value());
+        // 同一轮的两次模型请求(step 0 与 tool_result 后的 step 1)都保留原图且 cache_epoch 恒为 1
+        REQUIRE(backend.captured_requests.size() == 2);
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[0]) == 1);
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[1]) == 1);
+        CHECK(loop.cache_epoch() == 1);
+
+        // 进入第二轮:current 策略立即省略上一轮图片
+        REQUIRE(loop.Run("继续", agent::TurnWiring{}).has_value());
+        REQUIRE(backend.captured_requests.size() == 3);
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[2]) == 0);
+        CHECK(loop.last_image_stats().omitted_history_images == 1);
+    }
+
+    // 3. always 策略与 Provider 服务端文件 ID 复用(Responses / Gemini)
+    {
+        store.RememberProviderFileRef("openai", cached_a->sha256, "file-abc123xyz");
+
+        FakeBackend backend;
+        backend.scripts = {
+            TextOnlyScript("r1"),
+            TextOnlyScript("r2"),
+            TextOnlyScript("r3"),
+            TextOnlyScript("r4"),
+        };
+        tools::ToolRegistry registry;
+        agent::AgentProfile profile;
+        profile.provider = "openai";
+        profile.request.model = "gpt-5";
+        profile.system_prompt = "sys";
+        profile.runtime.history_image_policy = agent::HistoryImagePolicy::Always;
+        agent::Agent loop(backend, registry, std::move(profile));
+
+        api::Message turn1;
+        turn1.role = api::Role::User;
+        turn1.content.push_back(agent::UserImageStore::ToImageBlock(*cached_a, 1));
+        turn1.content.push_back(api::TextBlock{"[Image #1] 第一轮"});
+        REQUIRE(loop.Run(std::move(turn1), agent::TurnWiring{}).has_value());
+        REQUIRE(loop.Run("第二轮", agent::TurnWiring{}).has_value());
+        REQUIRE(loop.Run("第三轮", agent::TurnWiring{}).has_value());
+        REQUIRE(loop.Run("第四轮", agent::TurnWiring{}).has_value());
+
+        // always 策略在第 4 轮仍保留图片,且命中服务端 file_id 后载荷字节仅为 file_id 长度(不再重传 Base64)
+        CHECK(CountTransmittedImagesInRequest(backend.captured_requests[3]) == 1);
+        CHECK(loop.last_image_stats().omitted_history_images == 0);
+        CHECK(loop.last_image_stats().provider_ref_images == 1);
+        CHECK(loop.last_image_stats().payload_bytes == std::string("file-abc123xyz").size());
+
+        const nlohmann::json responses_wire = api::responses::BuildRequestJson(backend.captured_requests[3]);
+        const std::string dumped = responses_wire.dump();
+        CHECK(dumped.find("\"file_id\":\"file-abc123xyz\"") != std::string::npos);
+        CHECK(dumped.find("data:image/png;base64") == std::string::npos);
+
+        const nlohmann::json gemini_wire = api::gemini::BuildRequestJson(backend.captured_requests[3]);
+        const std::string gemini_dumped = gemini_wire.dump();
+        CHECK(gemini_dumped.find("\"fileUri\":\"file-abc123xyz\"") != std::string::npos);
+    }
+
+    // 4. 配置文件与环境变量合并到 AgentRuntimeProfile
+    {
+        config::FileConfig project_cfg;
+        project_cfg.agent_history_image_policy = "adaptive";
+        project_cfg.agent_history_image_recent_turns = 5;
+        config::LubancodeEnvValues env;
+        const auto merged = config::MergeConfig(env, project_cfg, std::nullopt);
+        REQUIRE(merged.has_value());
+        CHECK(merged->config.agent.history_image_policy == "adaptive");
+        CHECK(merged->config.agent.history_image_recent_turns == 5);
+
+        const auto rt = app::BuildMainRuntimeProfile(merged->config, nullptr, "gpt-5");
+        CHECK(rt.history_image_policy == agent::HistoryImagePolicy::Adaptive);
+        CHECK(rt.history_image_recent_turns == 5);
+    }
+
+    store.ClearForTest();
+    store.SetCacheDirOverride(std::nullopt);
+}
+

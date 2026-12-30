@@ -861,7 +861,7 @@ RunTurnResult RunTurn(TurnContext ctx) {
     // 以下一切照旧;非空 = 事件提交调度、统一提交锁内落笔。
     lubancode::app::SessionUiDispatcher* ui_dispatcher = ctx.ui_dispatcher;
 
-    auto prepared_input = lubancode::cli::PrepareImageInput(user_input);
+    auto prepared_input = lubancode::cli::PrepareImageInput(user_input, /*consume_binding=*/false);
     if (!silent) {
         // 查看帧跨读取账作废(查看态回流零扰动单):非静默轮的正文/工具画面
         // 会在屏上落笔,查看帧区的绝对行号从此不可信——静默轮零输出,不
@@ -869,6 +869,7 @@ RunTurnResult RunTurn(TurnContext ctx) {
         lubancode::cli::InvalidateViewFrameLedger();
     }
     if (!prepared_input.has_value()) {
+        (void)lubancode::agent::DefaultUserImageStore().ConsumeSubmission(user_input);
         TermErr() << theme.error << tr("error.prefix") << ImageInputErrorText(prepared_input.error())
                   << theme.reset << "\n";
         return RunTurnResult{1};
@@ -881,6 +882,7 @@ RunTurnResult RunTurn(TurnContext ctx) {
         const auto* entry = ctx.model_catalog->FindByProviderAndSlug(ctx.active_provider, ctx.model_id);
         if (lubancode::config::ClassifyImageInputSupport(entry) ==
             lubancode::config::ImageInputSupport::TextOnly) {
+            (void)lubancode::agent::DefaultUserImageStore().ConsumeSubmission(user_input);
             TermErr() << theme.error << tr("error.prefix") << "模型 " << ctx.model_id
                       << " 在目录里声明为纯文本,不吃图片输入,本轮未发送。"
                          "要改声明,编辑 ~/.lubancode/models.json 里该条目的 capabilities.image。"
@@ -888,9 +890,13 @@ RunTurnResult RunTurn(TurnContext ctx) {
             return RunTurnResult{1};
         }
     }
-    for (const auto& image : prepared_input->attachments) {
+    for (std::size_t idx = 0; idx < prepared_input->attachments.size(); ++idx) {
+        const auto& image = prepared_input->attachments[idx];
         if (!silent) {
-            TermOut() << theme.stats << trf("image.attached", image.filename, image.width, image.height)
+            const int display_idx = image.index > 0 ? image.index : static_cast<int>(idx + 1);
+            TermOut() << theme.stats
+                      << trf("image.attached_indexed", display_idx, image.filename, image.width,
+                             image.height)
                       << theme.reset << "\n";
         }
     }
@@ -945,13 +951,16 @@ RunTurnResult RunTurn(TurnContext ctx) {
     const lubancode::runtime::PreUserGate pre_user = lubancode::runtime::RunPreUserMiddleware(
         hook_dispatcher, user_input, middleware_context);
     if (pre_user.blocked) {
+        (void)lubancode::agent::DefaultUserImageStore().ConsumeSubmission(user_input);
         TermErr() << theme.error << tr("error.prefix") << "PreUser 钩子阻断本轮: " << pre_user.block_reason
                   << theme.reset << "\n";
         return RunTurnResult{0};
     }
+    (void)lubancode::agent::DefaultUserImageStore().ConsumeSubmission(user_input);
     if (pre_user.dispatched && pre_user.rewritten) {
         effective_user_input = pre_user.prompt;
-        auto reparsed = lubancode::cli::PrepareImageInput(effective_user_input);
+        auto reparsed =
+            lubancode::cli::PrepareImageInput(effective_user_input, /*consume_binding=*/true);
         if (!reparsed.has_value()) {
             TermErr() << theme.error << tr("error.prefix")
                       << ImageInputErrorText(reparsed.error()) << theme.reset << "\n";
@@ -1816,6 +1825,14 @@ RunTurnResult RunTurn(TurnContext ctx) {
                          usage_stats.request_count(), context_tracker.UsagePercent() >= 0
                              ? std::to_string(context_tracker.UsagePercent()) : std::string("?"))
                   << theme.reset << "\n";
+    }
+    if (main_chrome_visible() && lubancode::platform::GetEnvVar("LUBANCODE_DEBUG_IMAGES").has_value()) {
+        const auto& img_stats = loop.last_image_stats();
+        if (img_stats.cached_images > 0 || img_stats.current_attached_images > 0 ||
+            img_stats.transmitted_images > 0 || img_stats.omitted_history_images > 0) {
+            TermOut() << theme.stats << lubancode::agent::FormatImageDebugStats(img_stats) << theme.reset
+                      << "\n";
+        }
     }
     // 回合正常结束(不是上面那条 !result.has_value() 的报错早退)——统计行
     // 之后再打一条分界线,跟开头那条首尾呼应,把这一问一答框完整。

@@ -145,6 +145,19 @@ bool EnterRawTermios(struct termios* saved) {
     struct termios raw = *saved;
     raw.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO | ISIG | IEXTEN);
     raw.c_iflag &= ~static_cast<tcflag_t>(IXON | ICRNL | INLCR);
+#ifdef _POSIX_VDISABLE
+#ifdef VLNEXT
+    // macOS/BSD termios 默认把 Ctrl+V(0x16)绑在 c_cc[VLNEXT](literal-next):
+    // 显式置 _POSIX_VDISABLE 双保险,确保首下 Ctrl+V 立即作为 0x16 送达应用而非挂起等下一键。
+    raw.c_cc[VLNEXT] = _POSIX_VDISABLE;
+#endif
+#ifdef VDISCARD
+    raw.c_cc[VDISCARD] = _POSIX_VDISABLE;
+#endif
+#ifdef VDSUSP
+    raw.c_cc[VDSUSP] = _POSIX_VDISABLE;
+#endif
+#endif
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
     return tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0;
@@ -231,8 +244,8 @@ KeyInput ParseCsi(const std::atomic<bool>* cancel_flag) {
             return MapCsiToKey(params, static_cast<char>(b));
         }
         params.push_back(static_cast<char>(b));
-        if (params.size() > 16) {
-            return KeyInput{};  // 序列长得不像话,放弃
+        if (params.size() > 64) {
+            return KeyInput{};  // 序列超长,放弃
         }
     }
 }

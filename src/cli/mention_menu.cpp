@@ -103,8 +103,12 @@ std::optional<MentionToken> FindMentionToken(const std::u32string& line, std::si
         if (line[at] != U'@') {
             continue;
         }
-        // '@' 必须在行首或前面是空白/闭角,不然是邮箱一类的正文。
-        if (at > 0 && !IsSpaceChar(line[at - 1]) && line[at - 1] != U'>') {
+        // '@' 必须在行首或前面是空白/闭角/句读或开括号(如"修改前，@src/main.cpp"),
+        // 邮箱样式(a@b.com)前接字母数字不命中。
+        if (at > 0 && !IsSpaceChar(line[at - 1]) && line[at - 1] != U'>' &&
+            !IsMentionBoundary(line[at - 1]) && line[at - 1] != U'(' &&
+            line[at - 1] != U'[' && line[at - 1] != U'（' && line[at - 1] != U'【' &&
+            line[at - 1] != U'《' && line[at - 1] != U'「') {
             continue;
         }
         std::size_t end = at + 1;

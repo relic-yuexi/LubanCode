@@ -290,6 +290,14 @@ std::optional<std::vector<unsigned char>> ReadClipboardImagePng(std::size_t max_
     return png;
 }
 
+std::optional<ClipboardImage> ReadClipboardImage(std::size_t max_bytes, std::string& error) {
+    auto png = ReadClipboardImagePng(max_bytes, error);
+    if (!png.has_value()) {
+        return std::nullopt;
+    }
+    return ClipboardImage{std::move(*png), "image/png", "png"};
+}
+
 bool ClipboardHasImage() {
     std::lock_guard<std::mutex> lock(ClipboardMutex());
     // 只查格式可用性,不搬数据:没图的日常粘贴(高频)这一下就完,不进

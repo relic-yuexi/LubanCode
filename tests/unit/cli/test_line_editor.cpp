@@ -2248,3 +2248,162 @@ TEST_CASE("草稿快照: 超千字折叠粘贴跨忙闲交接保持折叠占位�
     CHECK(submitted.submitted);
     CHECK(Utf32ToUtf8(submitted.line) == large + "!");
 }
+
+#include <filesystem>
+#include <fstream>
+
+#include "cli/image_input.hpp"
+
+namespace {
+
+std::vector<std::uint8_t> MakeEditorTestPng(std::uint32_t width, std::uint32_t height, std::uint8_t tag) {
+    return {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 'I',  'H',  'D',  'R',
+        static_cast<std::uint8_t>(width >> 24U), static_cast<std::uint8_t>(width >> 16U),
+        static_cast<std::uint8_t>(width >> 8U), static_cast<std::uint8_t>(width),
+        static_cast<std::uint8_t>(height >> 24U), static_cast<std::uint8_t>(height >> 16U),
+        static_cast<std::uint8_t>(height >> 8U), static_cast<std::uint8_t>(height),
+        tag,
+    };
+}
+
+std::filesystem::path WriteEditorTestPng(const std::string& subdir, const std::string& filename,
+                                         std::uint32_t width, std::uint32_t height, std::uint8_t tag) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "lubancode-editor-image-tests" / subdir;
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path file = dir / filename;
+    const auto bytes = MakeEditorTestPng(width, height, tag);
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(out.good());
+    return file;
+}
+
+}  // namespace
+
+TEST_CASE("图片附件交互: @图片路径自动折叠为 [Image #1] 且不自动发送,普通代码文件 @引用保持不变") {
+    lubancode::agent::UserImageStore store(
+        std::filesystem::temp_directory_path() / "lubancode-editor-image-tests" / "cache-fold");
+    store.ClearForTest();
+
+    const auto png = WriteEditorTestPng("fold 空格", "PixPin_报错 截图.png", 1448, 840, 1);
+    const std::filesystem::path normal_file = png.parent_path() / "main.cpp";
+    {
+        std::ofstream f(normal_file, std::ios::binary | std::ios::trunc);
+        f << "int main() {}\n";
+    }
+
+    LineEditorCore editor;
+    editor.set_image_store(&store);
+    editor.BeginLine(/*composer=*/true);
+
+    // 粘贴含中文与空格的 @图片路径 + 普通文件 @引用
+    const std::string typed = "@\"" + png.string() + "\" 结合 @" + normal_file.filename().string() + " 帮我看看报错";
+    const RenderState state = editor.HandleKey(KeyEvent::Paste(typed));
+    CHECK_FALSE(state.submitted);  // 绝不自动发送
+    CHECK(Utf32ToUtf8(state.line) == "[Image #1] 结合 @main.cpp 帮我看看报错");
+    REQUIRE(state.active_images.size() == 1);
+    CHECK(state.active_images[0].display_index == 1);
+    CHECK(state.active_images[0].width == 1448);
+    CHECK(state.active_images[0].height == 840);
+
+    // 用户主动按回车才提交,且提交文本绑定到 store 可还原完整图文消息
+    const RenderState submitted = editor.HandleKey(KeyEvent::Simple(KeyKind::Enter));
+    CHECK(submitted.submitted);
+    CHECK(Utf32ToUtf8(submitted.line) == "[Image #1] 结合 @main.cpp 帮我看看报错");
+    REQUIRE(submitted.submitted_images.size() == 1);
+
+    const auto prepared = PrepareImageInput(Utf32ToUtf8(submitted.line), /*consume_binding=*/true, &store);
+    REQUIRE(prepared.has_value());
+    REQUIRE(prepared->attachments.size() == 1);
+    REQUIRE(prepared->message.content.size() == 3);
+    CHECK(std::get<lubancode::api::TextBlock>(prepared->message.content[0]).text == "[Image #1]");
+    CHECK(std::holds_alternative<lubancode::api::ImageBlock>(prepared->message.content[1]));
+    CHECK(std::get<lubancode::api::TextBlock>(prepared->message.content[2]).text ==
+          " 结合 @main.cpp 帮我看看报错");
+}
+
+TEST_CASE("图片附件交互: 拖拽图片自动折叠为 [Image #N],支持多图混排与原子编辑(Backspace/Delete/左右键/去重/清空)") {
+    lubancode::agent::UserImageStore store(
+        std::filesystem::temp_directory_path() / "lubancode-editor-image-tests" / "cache-atomic");
+    store.ClearForTest();
+
+    const auto img1_path = WriteEditorTestPng("atomic", "before.png", 200, 100, 11);
+    const auto img2_path = WriteEditorTestPng("atomic", "after.png", 300, 150, 22);
+
+    LineEditorCore editor;
+    editor.set_image_store(&store);
+    editor.BeginLine(/*composer=*/true);
+
+    // 1. 拖入第一张图片(Paste 真实图片路径) -> 自动折叠为 [Image #1] 且不发送
+    RenderState st = editor.HandleKey(KeyEvent::Paste(img1_path.string()));
+    CHECK_FALSE(st.submitted);
+    CHECK(Utf32ToUtf8(st.line) == "[Image #1]");
+    REQUIRE(st.active_images.size() == 1);
+
+    // 2. 重复添加同一张图片(相同 SHA-256) -> 自动去重并报告 deduplicated_image_index = 1
+    const auto cached1 = store.IngestFile(img1_path.string());
+    REQUIRE(cached1.has_value());
+    const AttachImageResult dup = editor.InsertImageAttachment(*cached1, true);
+    CHECK_FALSE(dup.attached);
+    CHECK(dup.deduplicated);
+    CHECK(dup.display_index == 1);
+    st = editor.CurrentRenderState();
+    REQUIRE(st.deduplicated_image_index.has_value());
+    CHECK(*st.deduplicated_image_index == 1);
+    CHECK(st.active_images.size() == 1);
+
+    // 3. 左右方向键一次跨越整个 [Image #1] 原子占位符
+    // 当前光标在 "[Image #1]" 末尾(显示码点长度 10)
+    CHECK(st.cursor == 10);
+    st = editor.HandleKey(KeyEvent::Simple(KeyKind::Left));
+    CHECK(st.cursor == 0);  // 一步跨越到开头
+    st = editor.HandleKey(KeyEvent::Simple(KeyKind::Right));
+    CHECK(st.cursor == 10);  // 一步跨越到末尾
+
+    // 4. 追加文字 + @文件选择器选中第二张图片(ReplaceActiveMentionWithImage)
+    editor.InsertPlainText(" 修改前，@aft");
+    const auto mention = editor.CurrentMentionToken();
+    REQUIRE(mention.has_value());
+    CHECK(mention->query == "aft");
+
+    const auto cached2 = store.IngestFile(img2_path.string());
+    REQUIRE(cached2.has_value());
+    const AttachImageResult added2 = editor.ReplaceActiveMentionWithImage(*cached2, true);
+    CHECK(added2.attached);
+    CHECK(added2.display_index == 2);
+    editor.InsertPlainText("修改后");
+
+    st = editor.CurrentRenderState();
+    CHECK(Utf32ToUtf8(st.line) == "[Image #1] 修改前，[Image #2] 修改后");
+    REQUIRE(st.active_images.size() == 2);
+
+    // 5. 草稿快照无损保留图片原子占位符
+    const LineEditorCore::DraftSnapshot snap = editor.ExportDraft();
+    LineEditorCore restored;
+    restored.set_image_store(&store);
+    restored.BeginLine(/*composer=*/true);
+    restored.ImportDraft(snap);
+    CHECK(Utf32ToUtf8(restored.CurrentRenderState().line) == "[Image #1] 修改前，[Image #2] 修改后");
+    CHECK(restored.ActiveImageAttachments().size() == 2);
+
+    // 6. Backspace 一次删除整个图片占位符(将光标移到 [Image #1] 后按一次 Backspace)
+    editor.HandleKey(KeyEvent::Simple(KeyKind::Home));
+    st = editor.HandleKey(KeyEvent::Simple(KeyKind::Right));
+    CHECK(st.cursor == 10);
+    st = editor.HandleKey(KeyEvent::Simple(KeyKind::Backspace));
+    CHECK(Utf32ToUtf8(st.line) == " 修改前，[Image #2] 修改后");
+    REQUIRE(st.active_images.size() == 1);
+    CHECK(st.active_images[0].display_index == 2);
+
+    // 7. Ctrl+C 清空输入框时同步清空全部待发送附件
+    st = editor.HandleKey(KeyEvent::Simple(KeyKind::CtrlC));
+    CHECK(st.cleared);
+    CHECK(st.line.empty());
+    CHECK(st.active_images.empty());
+    CHECK(editor.ActiveImageAttachments().empty());
+}
+

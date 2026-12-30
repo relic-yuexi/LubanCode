@@ -37,6 +37,10 @@ json ContentBlockToJson(const ContentBlock& block) {
             if constexpr (std::is_same_v<T, TextBlock>) {
                 return json{{"type", "text"}, {"text", b.text}};
             } else if constexpr (std::is_same_v<T, ImageBlock>) {
+                if (!b.provider_file_ref.empty()) {
+                    return json{{"type", "image"},
+                                {"source", json{{"type", "file"}, {"file_id", b.provider_file_ref}}}};
+                }
                 return json{{"type", "image"},
                             {"source", json{{"type", "base64"}, {"media_type", b.media_type}, {"data", b.data}}}};
             } else if constexpr (std::is_same_v<T, ToolUseBlock>) {

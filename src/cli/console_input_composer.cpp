@@ -40,6 +40,7 @@
 #include "platform/process.hpp"
 #include "platform/terminal_batch.hpp"
 #include "platform/text_encoding.hpp"
+#include "runtime/worktree.hpp"
 #include "tools/path_utils.hpp"
 #include "cli/console_input_internal.hpp"
 
@@ -1549,63 +1550,54 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
         // 取消)与 ↑/↓ 选位都在这里消费;其余键(打字、退格、左右移)落到
         // 编辑器当查询输入,命中清单随重画自然刷新。
         if (composer) {
-            // Alt+V / Ctrl+V 共用的"PNG 在手,落盘插路径"段:PNG 落受限临时
-            // 文件,光标处插 @<路径>(提交时走既有视觉附件路,尺寸/超限校验
-            // 在那头还有一道),打一行回执再重画。落盘失败只报错,原草稿
-            // 不动。
-            const auto paste_clipboard_png = [&](const std::vector<unsigned char>& png) {
-                namespace fs = std::filesystem;
+            // Alt+V / Ctrl+V / ⌘+V 共用的剪贴板图片入仓:原字节(PNG/JPEG/WebP/GIF)进内容寻址
+            // 图片缓存(UserImageStore,SHA-256 去重),光标处直接插原子占位符 [Image #N],
+            // 不再往输入框塞冗长临时文件路径。
+            const auto paste_clipboard_image = [&](const platform::ClipboardImage& clip) {
                 static unsigned paste_seq = 0;
-                fs::path file;
-                try {
-                    file = fs::temp_directory_path() /
-                           ("lubancode-paste-" + std::to_string(platform::CurrentProcessId()) +
-                            "-" + std::to_string(++paste_seq) + ".png");
-                } catch (const std::exception&) {
-                    TermOut() << theme.error << tr("editor.no_temp") << theme.reset << "\n";
+                const std::string ext = clip.extension.empty() ? "png" : clip.extension;
+                const std::string preferred_name =
+                    "clipboard-" + std::to_string(++paste_seq) + "." + ext;
+                const auto cached = IngestClipboardImageAttachment(
+                    std::span<const std::uint8_t>(clip.bytes.data(), clip.bytes.size()),
+                    preferred_name);
+                if (!cached.has_value()) {
+                    panel_notice = trf("image.paste_failed", std::string("图片格式校验失败"));
+                    panel_notice_until =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(3);
                     redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
                     return;
                 }
-                {
-                    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-                    if (!out) {
-                        TermOut() << theme.error << tr("editor.write_failed") << theme.reset << "\n";
-                        redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
-                        return;
-                    }
-                    out.write(reinterpret_cast<const char*>(png.data()),
-                              static_cast<std::streamsize>(png.size()));
+                const auto attached =
+                    editor.InsertImageAttachment(*cached, /*append_trailing_space=*/false);
+                if (attached.deduplicated) {
+                    panel_notice = trf("image.duplicate", attached.display_index);
+                } else {
+                    panel_notice =
+                        trf("image.pasted_chip", attached.display_index, clip.bytes.size() / 1024);
                 }
-                // 光标处插 @<路径>(临时路径常带空格,一律角括号形)。
-                const RenderState before = editor.CurrentRenderState();
-                const std::string token = "@<" + lubancode::tools::PathToUtf8(file) + "> ";
-                std::string joined = Utf32ToUtf8(before.line);
-                const std::size_t at = (std::min)(before.cursor, joined.size());
-                joined.insert(at, token);
-                editor.LoadTextWithCursor(Utf8ToUtf32(joined), at + token.size());
-                TermOut() << theme.stats
-                          << trf("image.pasted", png.size() / 1024,
-                                 lubancode::tools::PathToUtf8(file))
-                          << theme.reset << "\n";
+                panel_notice_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                help_visible = HelpOverlayNext(help_visible, HelpOverlayEvent::DraftFilled);
                 redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
             };
             const auto search_chord = keymap::ChordFromKeyInput(*raw_key);
-            if (!history_search.active() && !queue_edit.has_value() && search_chord.has_value()) {
-                // 帮助层开着时 Esc 优先收帮助(改绑 help.show 后的确定出口),
-                // 不落给编辑器(老语义清草稿/停 loop)也不落给面板(逐层退)。
+            if (!history_search.active() && search_chord.has_value()) {
+                using keymap::ActionId;
+                const ActionId composer_action =
+                    keymap::ActiveKeymap().Lookup(keymap::KeyScope::Composer, *search_chord);
+                // 队列编辑态下仅放行 Ctrl+V / Alt+V 剪贴板粘贴,其余全局切换动作仍锁定。
+                if (queue_edit.has_value() && composer_action != ActionId::ClipboardSmartPaste &&
+                    composer_action != ActionId::ImagePasteClipboard) {
+                    // fall through to normal queue_edit key handling below
+                } else {
                 if (help_visible && search_chord->key == keymap::KeyChord::Key::Esc &&
                     !search_chord->ctrl && !search_chord->alt) {
                     help_visible = HelpOverlayNext(help_visible, HelpOverlayEvent::EscapePressed);
                     rebuild_screen();
                     continue;
                 }
-                using keymap::ActionId;
-                switch (keymap::ActiveKeymap().Lookup(keymap::KeyScope::Composer, *search_chord)) {
+                switch (composer_action) {
                     case ActionId::ChatSearchHistory: {
-                        // Ctrl+R 反向搜索:原草稿整份存起(取消时一字不少装
-                        // 回),编辑器清成空查询。没有数据源(单发/管道/未注册)
-                        // 时这个键不消费,落回编辑器原语义。场景换了,帮助层
-                        // 先收(它列的是空闲场景的键,搜索开着便词不达意)。
                         if (!PromptHistoryProviderSlot()) {
                             break;
                         }
@@ -1618,14 +1610,10 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         continue;
                     }
                     case ActionId::ChatExternalEditor: {
-                        // Ctrl+G 外部编辑器:草稿写临时文件,$VISUAL/$EDITOR
-                        // 继承控制台编辑;读回保多行,失败原草稿一字不动。
                         run_external_editor();
                         continue;
                     }
                     case ActionId::ComposerStash: {
-                        // 草稿收起/取回(一格):存下收件目标与 cwd,取回对
-                        // 不上就拒,给甲写的话不送给乙。
                         const RenderState now = editor.CurrentRenderState();
                         ComposerStashSnapshot& stash = ComposerStashSlot();
                         if (stash.has) {
@@ -1635,8 +1623,11 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                             if (stash.target_task_id != target.value_or(0) || stash.cwd != cwd_now) {
                                 panel_notice = tr("stash.restore_refused");
                             } else {
-                                editor.LoadText(Utf8ToUtf32(stash.text));
-                                // 取回的正文一进草稿,帮助层就让位(场景换了)。
+                                if (!stash.draft.empty()) {
+                                    editor.ImportDraft(stash.draft);
+                                } else {
+                                    editor.LoadText(Utf8ToUtf32(stash.text));
+                                }
                                 help_visible =
                                         HelpOverlayNext(help_visible, HelpOverlayEvent::DraftFilled);
                                 ComposerStashSlot() = ComposerStashSnapshot{};
@@ -1647,6 +1638,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         } else {
                             stash.has = true;
                             stash.text = Utf32ToUtf8(now.line);
+                            stash.draft = editor.ExportDraft();
                             stash.target_task_id = GetComposerTarget().value_or(0);
                             stash.cwd = lubancode::tools::PathToUtf8(std::filesystem::current_path());
                             editor.BeginLine(/*composer=*/true);
@@ -1657,21 +1649,12 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         continue;
                     }
                     case ActionId::HelpShow: {
-                        // '?' 场景帮助(可开可合的临时层):只列当前场景有效键,
-                        // 键位从 keymap 反查,用户改键后表头/表尾跟着改。空
-                        // composer 才当帮助,有正文时 '?' 是普通字符。展开=
-                        // 帮助行进底栏帧最顶(覆写可视对话,不写滚屏);收起=
-                        // 整屏重建恢复可视对话。同一枚键,同一个动作。
                         if (!editor.CurrentRenderState().line.empty()) {
                             break;
                         }
                         const bool next_visible =
                                 HelpOverlayNext(help_visible, HelpOverlayEvent::TogglePressed);
                         if (next_visible) {
-                            // 展开:短会话里提示符若停在窗腰,先把底栏帧沉到
-                            // 窗底,给整张表腾出净空(装不下的尾巴由高度预算
-                            // 钳制,保头舍尾)。行内容在 build_model 里按
-                            // help_visible 现拼,重画自会带上。
                             dock_chrome_to_bottom_for_help(
                                     static_cast<int>(keymap::BuildSceneHelpLines(
                                                              keymap::ActiveKeymap())
@@ -1679,7 +1662,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                             help_visible = true;
                             redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
                         } else {
-                            help_visible = next_visible;  // 状态机翻面(false)
+                            help_visible = next_visible;
                             rebuild_screen();
                         }
                         continue;
@@ -1688,15 +1671,12 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                     case ActionId::TranscriptNextUserTurn:
                     case ActionId::TranscriptToScrollback:
                     case ActionId::TranscriptViewInEditor: {
-                        // 转录导航(空 composer 的 { } [ v):有正文时全是
-                        // 普通字符。动作交应用层(HandleTranscriptUi),没
-                        // 人认(空会话)就补帧了事。
                         if (!editor.CurrentRenderState().line.empty() || search_chord->ctrl ||
                             search_chord->alt) {
                             break;
                         }
                         UiKeyAction action = UiKeyAction::PrevUserTurn;
-                        switch (keymap::ActiveKeymap().Lookup(keymap::KeyScope::Composer, *search_chord)) {
+                        switch (composer_action) {
                             case ActionId::TranscriptPrevUserTurn: action = UiKeyAction::PrevUserTurn; break;
                             case ActionId::TranscriptNextUserTurn: action = UiKeyAction::NextUserTurn; break;
                             case ActionId::TranscriptToScrollback: action = UiKeyAction::ToScrollback; break;
@@ -1712,43 +1692,35 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                         continue;
                     }
                     case ActionId::ImagePasteClipboard: {
-                        // Alt+V 剪贴板位图直贴(0.30.x 第三批):取剪贴板图,
-                        // PNG 落受限临时文件,光标处插 @路径(提交时走既有
-                        // 视觉附件路,尺寸/超限校验在那头还有一道)。无图/
-                        // 超限/平台不支持明报错,不暗降糊图,原草稿不动。
                         std::string paste_error;
-                        const auto png =
-                            platform::ReadClipboardImagePng(kMaxImageBytes, paste_error);
-                        if (!png.has_value()) {
+                        const auto clip =
+                            platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+                        if (!clip.has_value()) {
                             TermOut() << theme.error
                                       << trf("image.paste_failed", paste_error)
                                       << theme.reset << "\n";
                             redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
                             continue;
                         }
-                        paste_clipboard_png(*png);
+                        paste_clipboard_image(*clip);
                         continue;
                     }
                     case ActionId::ClipboardSmartPaste: {
-                        // Ctrl+V 智能粘贴:先探剪贴板位图——有图走 Alt+V 同
-                        // 一条直贴路;没图读剪贴板文本,交编辑器的 Paste 事件
-                        //(与终端 bracketed paste 同一条正文插入路,多行/大段
-                        // 折附件的手感分毫不差)。两头都读不了才如实报一行,
-                        // 不装作贴过。终端把 Ctrl+V 拦去自己粘贴(Windows
-                        // Terminal 等)的场合根本收不到这枚和弦,日常文本粘贴
-                        // 手感不变;Alt+V 保留不撤。
+                        // Ctrl+V 智能粘贴:优先探剪贴板图片(macOS NSPasteboard 按 PNG > JPEG >
+                        // TIFF转PNG 优选;Windows 按 PNG > CF_DIB 转PNG),命中即添加为 [Image #N]
+                        // 待发附件;无图时读取剪贴板文本正常粘贴。
                         if (platform::ClipboardHasImage()) {
                             std::string paste_error;
-                            const auto png =
-                                platform::ReadClipboardImagePng(kMaxImageBytes, paste_error);
-                            if (!png.has_value()) {
+                            const auto clip =
+                                platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+                            if (!clip.has_value()) {
                                 TermOut() << theme.error
                                           << trf("image.paste_failed", paste_error)
                                           << theme.reset << "\n";
                                 redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
                                 continue;
                             }
-                            paste_clipboard_png(*png);
+                            paste_clipboard_image(*clip);
                             continue;
                         }
                         std::string text_error;
@@ -1766,6 +1738,7 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                     }
                     default:
                         break;
+                }
                 }
             } else if (history_search.active() && search_chord.has_value()) {
                 using keymap::ActionId;
@@ -1869,29 +1842,32 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
                     continue;
                 }
                 if (raw_key->kind == PK::Enter || raw_key->kind == PK::Tab) {
-                    const auto token =
-                        FindMentionToken(mention_preview.lines[mention_preview.cursor_row],
-                                         mention_preview.cursor_col);
-                    if (token.has_value()) {
+                    if (editor.CurrentMentionToken().has_value()) {
                         const FileMentionEntry& entry =
                             mention_entries[(*mention_matches)[mention_selected]];
-                        const std::string insertion = MentionInsertionString(entry) + " ";
-                        // 整份重装:替换光标行,光标落词元尾(替换串末尾)。
-                        std::u32string joined;
-                        std::size_t cursor_abs = 0;
-                        for (std::size_t r = 0; r < mention_preview.lines.size(); ++r) {
-                            if (r > 0) {
-                                joined.push_back(U'\n');
-                            }
-                            if (r == mention_preview.cursor_row) {
-                                joined += ReplaceMentionToken(
-                                    mention_preview.lines[mention_preview.cursor_row], *token, insertion);
-                                cursor_abs = joined.size();
+                        if (!entry.is_dir && LooksLikeImagePath(entry.relative_path)) {
+                            const std::filesystem::path cwd = std::filesystem::current_path();
+                            const auto repo_root = FindRepositoryRoot(cwd);
+                            const std::filesystem::path base = repo_root.value_or(cwd);
+                            const std::string resolved_path = platform::PathToUtf8(
+                                base / platform::Utf8ToPath(entry.relative_path));
+                            const auto cached = IngestImageAttachment(resolved_path);
+                            if (cached.has_value()) {
+                                const auto res = editor.ReplaceActiveMentionWithImage(
+                                    *cached, /*append_trailing_space=*/true);
+                                if (res.deduplicated) {
+                                    panel_notice = trf("image.duplicate", res.display_index);
+                                    panel_notice_until =
+                                        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                                }
                             } else {
-                                joined += mention_preview.lines[r];
+                                (void)editor.ReplaceActiveMentionWithText(
+                                    MentionInsertionString(entry) + " ");
                             }
+                        } else {
+                            (void)editor.ReplaceActiveMentionWithText(
+                                MentionInsertionString(entry) + " ");
                         }
-                        editor.LoadTextWithCursor(joined, cursor_abs);
                     }
                     mention_dismissed = true;  // 插完收菜单;再敲 @ 会重开
                     redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
@@ -2113,12 +2089,110 @@ std::optional<std::string> ReadLineKeyByKey(const std::string& prompt, const The
             }
         }
 
+        // macOS 等终端在剪贴板只有位图时按 ⌘+V 可能送出一帧空 bracketed paste:
+        // 当场探原生剪贴板位图并作为附件贴入,无需用户再记另一组快捷键。
+        if (composer && !history_search.active() &&
+            raw_key->kind == platform::KeyInput::Kind::Paste && raw_key->text.empty() &&
+            platform::ClipboardHasImage()) {
+            std::string paste_error;
+            const auto clip = platform::ReadClipboardImage(kMaxImageBytes, paste_error);
+            if (clip.has_value()) {
+                static unsigned cmd_v_seq = 0;
+                const std::string ext = clip->extension.empty() ? "png" : clip->extension;
+                const auto cached = IngestClipboardImageAttachment(
+                    std::span<const std::uint8_t>(clip->bytes.data(), clip->bytes.size()),
+                    "clipboard-cmdv-" + std::to_string(++cmd_v_seq) + "." + ext);
+                if (cached.has_value()) {
+                    const auto attached =
+                        editor.InsertImageAttachment(*cached, /*append_trailing_space=*/false);
+                    panel_notice = attached.deduplicated
+                                       ? trf("image.duplicate", attached.display_index)
+                                       : trf("image.pasted_chip", attached.display_index,
+                                             clip->bytes.size() / 1024);
+                    panel_notice_until =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                    help_visible = HelpOverlayNext(help_visible, HelpOverlayEvent::DraftFilled);
+                    redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
+                    continue;
+                }
+            }
+        }
+
         const std::optional<KeyEvent> mapped = MapKey(*raw_key);
         if (!mapped.has_value()) {
             continue;  // 修饰键、没映射到的键、半个组合序列,跳过
         }
 
+        // /image 兼容入口(交互式输入框):回车仅把图片转换进待发送附件列表([Image #N])并保留
+        // 命令后附加的描述文字在输入框中,不立即发送消息,由用户继续编辑后主动提交。
+        if (composer && !history_search.active() && !queue_edit.has_value() &&
+            mapped->kind == KeyKind::Enter) {
+            const std::string draft_line = Utf32ToUtf8(editor.CurrentRenderState().line);
+            const ParsedImageSlashCommand slash_img = ParseImageSlashCommand(draft_line);
+            if (slash_img.is_image_command) {
+                auto format_err = [](const ImageInputError& err) -> std::string {
+                    switch (err.kind) {
+                        case ImageInputErrorKind::MissingPath:
+                            return tr("error.image.missing_path");
+                        case ImageInputErrorKind::NotFound:
+                            return trf("error.image.not_found", err.path);
+                        case ImageInputErrorKind::NotRegularFile:
+                            return trf("error.image.not_regular", err.path);
+                        case ImageInputErrorKind::UnsupportedType:
+                            return trf("error.image.unsupported", err.path);
+                        case ImageInputErrorKind::TooLarge:
+                            return trf("error.image.too_large", err.path);
+                        case ImageInputErrorKind::ReadFailed:
+                            return trf("error.image.read_failed", err.path);
+                        case ImageInputErrorKind::InvalidImage:
+                            return trf("error.image.invalid", err.path);
+                    }
+                    return trf("error.image.read_failed", err.path);
+                };
+                if (slash_img.paths.empty()) {
+                    panel_notice = format_err(ImageInputError{ImageInputErrorKind::MissingPath, {}});
+                    panel_notice_until =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
+                    continue;
+                }
+                std::vector<agent::CachedUserImage> loaded_imgs;
+                std::optional<ImageInputError> first_err;
+                for (const std::string& p : slash_img.paths) {
+                    auto cached = IngestImageAttachment(p);
+                    if (!cached.has_value()) {
+                        first_err = cached.error();
+                        break;
+                    }
+                    loaded_imgs.push_back(std::move(*cached));
+                }
+                if (first_err.has_value()) {
+                    panel_notice = format_err(*first_err);
+                    panel_notice_until =
+                        std::chrono::steady_clock::now() + std::chrono::seconds(4);
+                    redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
+                    continue;
+                }
+                editor.BeginLine(/*composer=*/true);
+                for (const auto& img : loaded_imgs) {
+                    (void)editor.InsertImageAttachment(img, /*append_trailing_space=*/true);
+                }
+                if (!slash_img.trailing_text.empty()) {
+                    editor.InsertPlainText(slash_img.trailing_text);
+                }
+                panel_notice = tr("image.slash_staged");
+                panel_notice_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                help_visible = HelpOverlayNext(help_visible, HelpOverlayEvent::DraftFilled);
+                redraw_with_panel(editor.CurrentRenderState(), entries_before_key);
+                continue;
+            }
+        }
+
         RenderState state = editor.HandleKey(*mapped);
+        if (state.deduplicated_image_index.has_value()) {
+            panel_notice = trf("image.duplicate", *state.deduplicated_image_index);
+            panel_notice_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        }
         if (state.mode_changed) {
             ModeNoticeSlot().Show(state.mode);
             // 切档即写(单子 §七):核心层已把 SharedEditor 切到新档,这里

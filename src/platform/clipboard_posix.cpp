@@ -5,7 +5,7 @@
 
 #include "platform/clipboard.hpp"
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 
 #include <cstdio>
 #include <optional>
@@ -28,6 +28,14 @@ std::string Base64Encode(const std::string& bytes) {
 bool ClipboardLikelyAvailable() {
     // OSC 52 只对真终端有意义;管道/重定向写出去就是污染。
     return StdinIsInteractive();
+}
+
+std::optional<ClipboardImage> ReadClipboardImage(std::size_t max_bytes, std::string& error) {
+    auto png = ReadClipboardImagePng(max_bytes, error);
+    if (!png.has_value()) {
+        return std::nullopt;
+    }
+    return ClipboardImage{std::move(*png), "image/png", "png"};
 }
 
 std::optional<std::vector<unsigned char>> ReadClipboardImagePng(std::size_t max_bytes, std::string& error) {

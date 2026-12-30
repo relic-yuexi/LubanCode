@@ -154,6 +154,10 @@ ImageDimensions JpegDimensions(const std::string& bytes) {
             continue;
         }
         const unsigned char marker = static_cast<unsigned char>(bytes[at + 1]);
+        if (marker == 0xFF) {
+            ++at;  // ISO/IEC 10918-1 B.1.1.2:连续 0xFF 填充字节合法,推进一字节继续看真 marker
+            continue;
+        }
         if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
             at += 2;  // 无长度段的独立 marker
             continue;

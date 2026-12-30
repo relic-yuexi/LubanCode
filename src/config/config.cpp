@@ -2530,6 +2530,23 @@ std::expected<FileConfig, std::string> ParseFileConfigJson(const std::string& js
                 config.agent_parallel_read_concurrency = static_cast<int>(concurrency);
             }
         }
+        // 历史图片上下文保留策略:always / recent / current / adaptive。
+        if (agent.contains("history_image_policy") && agent["history_image_policy"].is_string()) {
+            std::string policy = agent["history_image_policy"].get<std::string>();
+            for (char& ch : policy) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (policy == "always" || policy == "recent" || policy == "current" || policy == "adaptive") {
+                config.agent_history_image_policy = policy;
+            }
+        }
+        if (agent.contains("history_image_recent_turns") &&
+            agent["history_image_recent_turns"].is_number_integer()) {
+            const long long turns = agent["history_image_recent_turns"].get<long long>();
+            if (turns >= 1 && turns <= kMaxHistoryImageRecentTurns) {
+                config.agent_history_image_recent_turns = static_cast<int>(turns);
+            }
+        }
     }
     if (parsed.contains("extra_body")) {
         auto extra_body_result = ParseExtraBodyConfig(parsed["extra_body"], file_path_for_error);
@@ -3655,6 +3672,24 @@ std::expected<ConfigResult, std::string> MergeConfig(const LubancodeEnvValues& l
     } else {
         result.config.agent.parallel_read_concurrency = kDefaultParallelReadConcurrency;
     }
+    if (lubancode_env.history_image_policy.has_value()) {
+        result.config.agent.history_image_policy = *lubancode_env.history_image_policy;
+    } else if (project_file.has_value() && project_file->agent_history_image_policy.has_value()) {
+        result.config.agent.history_image_policy = *project_file->agent_history_image_policy;
+    } else if (global_file.has_value() && global_file->agent_history_image_policy.has_value()) {
+        result.config.agent.history_image_policy = *global_file->agent_history_image_policy;
+    } else {
+        result.config.agent.history_image_policy = kDefaultHistoryImagePolicy;
+    }
+    if (lubancode_env.history_image_recent_turns.has_value()) {
+        result.config.agent.history_image_recent_turns = *lubancode_env.history_image_recent_turns;
+    } else if (project_file.has_value() && project_file->agent_history_image_recent_turns.has_value()) {
+        result.config.agent.history_image_recent_turns = *project_file->agent_history_image_recent_turns;
+    } else if (global_file.has_value() && global_file->agent_history_image_recent_turns.has_value()) {
+        result.config.agent.history_image_recent_turns = *global_file->agent_history_image_recent_turns;
+    } else {
+        result.config.agent.history_image_recent_turns = kDefaultHistoryImageRecentTurns;
+    }
     if (project_file.has_value() && project_file->status_panel.has_value()) {
         result.config.status_panel = *project_file->status_panel;
         result.sources.status_panel = Source::ProjectConfigFile;
@@ -4551,6 +4586,24 @@ std::expected<ConfigResult, std::string> LoadFromEnv() {
     lubancode_env.lao_model = GetEnv("LUBANCODE_LAO_MODEL");
     lubancode_env.think = GetEnv("LUBANCODE_THINK");
     lubancode_env.soul = GetEnv("LUBANCODE_SOUL");
+    if (const auto raw = GetEnv("LUBANCODE_HISTORY_IMAGE_POLICY"); raw.has_value()) {
+        std::string policy = *raw;
+        for (char& ch : policy) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (policy == "always" || policy == "recent" || policy == "current" || policy == "adaptive") {
+            lubancode_env.history_image_policy = policy;
+        }
+    }
+    if (const auto raw = GetEnv("LUBANCODE_HISTORY_IMAGE_RECENT_TURNS"); raw.has_value()) {
+        try {
+            const long long turns = std::stoll(*raw);
+            if (turns >= 1 && turns <= kMaxHistoryImageRecentTurns) {
+                lubancode_env.history_image_recent_turns = static_cast<int>(turns);
+            }
+        } catch (...) {
+        }
+    }
     if (const auto raw = GetEnv("LUBANCODE_MAX_CONTEXT"); raw.has_value()) {
         // 已死变量(字节轴裁剪拆除):读进来只为给 MergeConfig 打弃用提示
         // 留记号,值不参与合并;解析失败当没设置,不报错。

@@ -132,6 +132,14 @@ constexpr const char* kDefaultToolExecutionStrategy = "exclusive";
 constexpr int kDefaultParallelReadConcurrency = 4;
 constexpr int kMaxParallelReadConcurrency = 16;
 
+// 历史图片上下文保留策略(agent.history_image_policy / agent.history_image_recent_turns):
+// "always" / "recent"(默认,保留最近 3 轮原始图片) / "current" / "adaptive"。
+// 与 agent::HistoryImagePolicy / kDefaultHistoryImageRecentTurns /
+// kMaxHistoryImageRecentTurns 同值镜像。
+constexpr const char* kDefaultHistoryImagePolicy = "recent";
+constexpr int kDefaultHistoryImageRecentTurns = 3;
+constexpr int kMaxHistoryImageRecentTurns = 32;
+
 // 子代理派工治理(规格"递归派工不能再靠拿掉工具解决"):
 //   max_depth  前台派工的最大嵌套深度(main=0 层,子代理=1 层,孙代理=2
 //              层……)。默认 3:同级允许拆任务,但树不许无限长;用户可配
@@ -461,6 +469,8 @@ struct AgentRunConfig {
     int length_continuations = kDefaultLengthContinuations;
     std::string tool_execution = kDefaultToolExecutionStrategy;
     int parallel_read_concurrency = kDefaultParallelReadConcurrency;
+    std::string history_image_policy = kDefaultHistoryImagePolicy;
+    int history_image_recent_turns = kDefaultHistoryImageRecentTurns;
 };
 
 // 子代理(subagent)段的运行配置。max_steps_per_turn(旧配置名
@@ -976,6 +986,8 @@ struct FileConfig {
     // parallel_read_concurrency 正整数 1..16(1 = 调度不接管),坏值跳过。
     std::optional<std::string> agent_tool_execution;
     std::optional<int> agent_parallel_read_concurrency;
+    std::optional<std::string> agent_history_image_policy;
+    std::optional<int> agent_history_image_recent_turns;
     // extra_body/extra_headers:顶层"单 provider 配置"写法专用(不进
     // providers 数组的场景),整段有没有出现在 JSON 里(待遇同 hooks/
     // mcpServers——只从配置文件来,没有环境变量、没有内置默认值这两级)。
@@ -1059,6 +1071,8 @@ struct LubancodeEnvValues {
     std::optional<std::string> lao_model;             // LUBANCODE_LAO_MODEL
     std::optional<std::string> think;                 // LUBANCODE_THINK
     std::optional<std::string> soul;                  // LUBANCODE_SOUL
+    std::optional<std::string> history_image_policy;  // LUBANCODE_HISTORY_IMAGE_POLICY
+    std::optional<int> history_image_recent_turns;    // LUBANCODE_HISTORY_IMAGE_RECENT_TURNS
 };
 
 // 纯函数,不碰任何 IO:按优先级逐字段合并出最终配置,并记录每个字段的

@@ -287,6 +287,20 @@ public:
     int cache_epoch() const { return context_.cache_epoch(); }
     const StructuralCompressionStats& structural_stats() const { return context_.structural_stats(); }
     const ResultViewMemo& result_view_memo() const { return context_.result_view_memo(); }
+    const ImageRequestStats& last_image_stats() const { return context_.last_image_stats(); }
+    void SetHistoryImagePolicy(HistoryImagePolicy policy,
+                               int recent_turns = kDefaultHistoryImageRecentTurns) {
+        const int clamped = ClampHistoryImageRecentTurns(recent_turns);
+        profile_.runtime.history_image_policy = policy;
+        profile_.runtime.history_image_recent_turns = clamped;
+        HistoryImageOptions opts = context_.history_image_options();
+        opts.policy = policy;
+        opts.recent_turns = clamped;
+        if (opts.provider_key.empty()) {
+            opts.provider_key = profile_.provider;
+        }
+        context_.set_history_image_options(std::move(opts));
+    }
 
     // 请求级动态上下文(项目记忆召回、运行中子代理名册)。前缀缓存守恒单
     // 第五期起不再塞 system 尾巴——那会让分叉点落在全部旧历史之前,每条

@@ -74,6 +74,23 @@ TEST_CASE("Windows Terminal:粘贴/通知有据,OSC52 走 Win32 直写") {
     CHECK(caps.osc52.state == CapState::No);  // Win32 剪贴板直写,不走 OSC 52
 }
 
+TEST_CASE("macOS 本机终端:剪贴板走原生 NSPasteboard 直读写,SSH 下回退不知") {
+    CapabilityEnv env;
+    env.term = "xterm-256color";
+    env.term_program = "Apple_Terminal";
+    env.stdin_interactive = true;
+    env.vt_enabled = true;
+    env.ostype = "macos";
+
+    auto caps = ProbeTerminalCapabilities(env);
+    CHECK(caps.osc52.state == CapState::No);
+    CHECK(caps.osc52.note.find("NSPasteboard") != std::string::npos);
+
+    env.ssh_connection = "192.168.1.2 50000 192.168.1.3 22";
+    caps = ProbeTerminalCapabilities(env);
+    CHECK(caps.osc52.state == CapState::Unknown);
+}
+
 TEST_CASE("知名终端名录:mintty/kitty/WezTerm 的 OSC52 判支持") {
     CapabilityEnv env;
     env.stdin_interactive = true;
